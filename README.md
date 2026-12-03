@@ -16,11 +16,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 31 passed |
+| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 32 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`) | works |
 
-Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
+Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
 ## How Stage 1 behaves
 
@@ -30,6 +30,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+B` / `Cmd+I` bold / italic (Mark
 - **Errors:** read, write and settings errors show in the status bar.
 - **Live preview:** `src/markdown.rs` only reports byte ranges to style; it never rewrites the text, so Save writes exactly what was typed. Off for files over 256 KB. Images show a placeholder, not the picture. Differences from the design: markers are dimmed inline (not in a left gutter); with no bold face, `**strong**` is the accent colour and `*emphasis*` is underlined.
 - **Formatting toolbar:** Markdown files show a floating bar at the bottom of the editor (H1, H2, bold, italic, code, bullet, quote, link). Each button toggles the Markdown markers around the selection or on its lines as one edit and keeps the editor focused; `markdown::format` computes the change.
+- **Undo / Redo:** per open document, from the keyboard (with the focus anywhere in the window) or the Undo / Redo buttons in the editor header. A toolbar command is one step. The history starts empty when a file is opened or reloaded and survives Save; undoing back to the saved text makes the document clean.
 - **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.
 - **Project tree width:** drag the grip between the tree and the editor, 220 to 560 pt.
 - **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.

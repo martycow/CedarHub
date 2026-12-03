@@ -354,8 +354,30 @@ impl State {
         let Some(doc) = self.doc.as_mut() else { return };
         let (a, b) = doc.edit.range();
         let change = markdown::format(&doc.edit.text, a..b, format);
-        doc.edit.set_selection(change.range.start, change.range.end);
-        doc.edit.insert(&change.text);
-        doc.edit.set_selection(change.select.start, change.select.end);
+        // One history step, so a single Undo takes the whole command back.
+        doc.edit.undo_group(|e| {
+            e.set_selection(change.range.start, change.range.end);
+            e.insert(&change.text);
+            e.set_selection(change.select.start, change.select.end);
+        });
+    }
+
+    /// How many steps the open document can undo and redo.
+    pub fn history(&self) -> (usize, usize) {
+        self.doc.as_ref().map_or((0, 0), |d| d.edit.history_len())
+    }
+
+    /// Takes back the last typing group or command in the editor. Like typing, it only changes
+    /// the editor text; undoing back to the saved text makes the document clean again.
+    pub fn undo(&mut self) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.edit.undo();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.edit.redo();
+        }
     }
 }

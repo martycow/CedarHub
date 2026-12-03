@@ -395,3 +395,45 @@ fn live_preview_styles_markdown_without_changing_the_source() {
     assert!(f.rt.find("live-preview").is_none(), "plain text files have no live preview");
     assert!(f.rt.find("caret-pos").is_some());
 }
+
+#[test]
+fn undo_and_redo_cover_typing_and_formatting() {
+    let mut f = fixture();
+    let shift_z = KeyEvent { key: Key::Command('z'), mods: Mods { cmd: true, shift: true, ..Mods::default() } };
+    fs::write(f.root().join("notes/relay.md"), "wind\n").unwrap();
+    f.open_relay();
+    assert_eq!(f.rt.state.history(), (0, 0), "a freshly opened file has nothing to undo");
+    f.click("editor");
+    f.rt.update(|s, _| s.doc.as_mut().unwrap().edit.set_selection(0, 4));
+    f.rt.frame(0.0);
+    f.click("format:bold");
+    f.click("format:h1");
+    assert_eq!(f.doc_text(), "# **wind**\n");
+
+    f.cmd('z');
+    assert_eq!(f.doc_text(), "**wind**\n", "one Undo takes back one whole command");
+    f.click("undo");
+    assert_eq!(f.doc_text(), "wind\n");
+    assert!(!f.rt.state.dirty(), "undoing back to the saved text is clean");
+    f.rt.key(shift_z.clone());
+    f.rt.frame(0.0);
+    assert_eq!(f.doc_text(), "**wind**\n");
+    f.click("redo");
+    assert_eq!(f.doc_text(), "# **wind**\n");
+    assert_eq!(f.disk("notes/relay.md"), "wind\n", "undo and redo write nothing");
+
+    // Typing is undone too, also with the focus outside the editor, and Save keeps the history.
+    f.type_text("X");
+    f.cmd('s');
+    f.rt.update(|_, tx| tx.focus(path_key("tree", Path::new("notes")), true));
+    f.rt.frame(0.0);
+    f.cmd('z');
+    assert_eq!(f.doc_text(), "# **wind**\n");
+    assert!(f.rt.state.dirty());
+
+    // Another file starts with its own empty history.
+    f.rt.update(|s, _| s.open(Path::new("other.txt")));
+    f.rt.frame(0.0);
+    f.cmd('z');
+    assert_eq!(f.doc_text(), "other");
+}

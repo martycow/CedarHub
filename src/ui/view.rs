@@ -216,6 +216,7 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         .child(divider(t.ink, 22.0))
         .child(status)
         .child(spacer())
+        .child(history_buttons(s, t))
         .child(text("Cmd+S").font(t.body).color(t.ink_muted))
         .child(save);
     let field = text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink)
@@ -237,6 +238,21 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         inner = inner.child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
     }
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+/// Undo and Redo for the open document, in the editor header. A press keeps the editor focused.
+fn history_buttons(s: &State, t: &Theme) -> El {
+    let (undo, redo) = s.history();
+    let one = |key: &str, label: &str, name: &str, on: bool| {
+        el().key(key.to_string()).role("button").label(name.to_string()).help(name.to_string()).focusable(true).keyboard_focus_only()
+            .disabled(!on).opacity(if on { 1.0 } else { 0.45 })
+            .h(38.0).px(11.0).center().border(2.0, t.ink)
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(text(label.to_string()).font(t.body).color(t.ink))
+    };
+    row().gap(4.0).preserve_focus_on_press(true)
+        .child(one("undo", "Undo", "Undo (Cmd+Z)", undo > 0).on_press(|s: &mut State| s.undo()))
+        .child(one("redo", "Redo", "Redo (Cmd+Shift+Z)", redo > 0).on_press(|s: &mut State| s.redo()))
 }
 
 /// The floating formatting toolbar of a Markdown document. A press keeps the editor focused,
@@ -464,9 +480,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// Window-wide shortcuts: Cmd+S saves, Cmd+O chooses the project folder, and Cmd+B / Cmd+I
-/// make the selection of a Markdown document bold / italic.
+/// make the selection of a Markdown document bold / italic, Cmd+Z / Cmd+Shift+Z undo / redo.
 pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.prompt.is_some() || ev.mods.shift || ev.mods.alt {
+    if s.prompt.is_some() || ev.mods.alt {
+        return false;
+    }
+    // Undo and redo reach the document even when the focus is on the tree or a button.
+    if ev.is_command('z') && s.doc.is_some() && !s.settings_open {
+        if ev.mods.shift { s.redo() } else { s.undo() }
+        return true;
+    }
+    if ev.mods.shift {
         return false;
     }
     if ev.is_command('s') {
