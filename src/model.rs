@@ -197,6 +197,9 @@ fn gltf(bytes: &[u8], sibling: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Mesh,
     let mut colored = false;
     let identity: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let mut stack: Vec<(::gltf::Node, Mat)> = file.document.scenes().flat_map(|s| s.nodes().collect::<Vec<_>>()).map(|n| (n, identity)).collect();
+    // Where every node of the scenes stands, then the nodes that carry a mesh.
+    let mut worlds: Vec<Option<Mat>> = vec![None; file.document.nodes().len()];
+    let mut meshes = Vec::new();
     let mut visited = 0;
     while let Some((node, parent)) = stack.pop() {
         visited += 1;
@@ -207,6 +210,19 @@ fn gltf(bytes: &[u8], sibling: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Mesh,
         for child in node.children() {
             stack.push((child, world));
         }
+        worlds[node.index()] = Some(world);
+        if node.mesh().is_some() {
+            meshes.push((node, world));
+        }
+    }
+    for (node, world) in meshes {
+        // A skinned mesh stands where its skeleton puts it, not where its own node is: its
+        // rest pose is taken from the first joint (the pose is not animated here).
+        let world = node.skin().and_then(|skin| {
+            let joint = worlds.get(skin.joints().next()?.index()).copied().flatten()?;
+            let bind = skin.reader(|b| buffers.get(b.index()).map(Vec::as_slice)).read_inverse_bind_matrices().and_then(|mut m| m.next()).unwrap_or(identity);
+            Some(mul(&joint, &bind))
+        }).unwrap_or(world);
         let Some(m) = node.mesh() else { continue };
         for primitive in m.primitives().filter(|p| p.mode() == ::gltf::mesh::Mode::Triangles) {
             let reader = primitive.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
