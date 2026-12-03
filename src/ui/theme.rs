@@ -22,6 +22,8 @@ pub fn snap_size(pt: f32, scale: f32) -> f32 {
 }
 
 pub struct Theme {
+    /// The window scale the text styles were snapped for.
+    pub scale: f32,
     pub bg: Color,
     pub bar: Color,
     pub bar_line: Color,
@@ -62,6 +64,7 @@ impl Theme {
             TextStyle::new(size, 400.0).family(Family::Named(FAMILY)).lh(lh.max(size.ceil()))
         };
         Theme {
+            scale,
             bg: hex("#16292A"),
             bar: hex("#122222"),
             bar_line: hex("#2C4C48"),

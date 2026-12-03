@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use rune::{FileDialogOptions, FontSmoothing, TextEdit, Tx};
 
-use crate::settings::{Settings, Smoothing};
+use crate::markdown::{self, Format};
+use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::workspace::Root;
 
 /// One visible line of the project tree.
@@ -74,6 +75,8 @@ pub struct State {
     pub doc: Option<Doc>,
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
+    /// The settings dialog is open.
+    pub settings_open: bool,
     /// Target for editor events that arrive after the document closed.
     pub scratch: TextEdit,
 }
@@ -98,6 +101,7 @@ impl State {
             doc: None,
             notice: None,
             prompt: None,
+            settings_open: false,
             scratch: TextEdit::new(""),
         };
         if let Some(path) = root.or_else(|| s.settings.last_root.clone()) {
@@ -309,5 +313,49 @@ impl State {
         self.settings.font_smoothing = mode;
         tx.set_font_smoothing(rune_smoothing(mode));
         self.persist_settings();
+    }
+
+    /// Changes the size of Markdown headings of `level` (1 or 2) by `delta` steps, within limits.
+    pub fn step_heading(&mut self, level: u8, delta: i32) {
+        let (steps, limits) = match level {
+            1 => (&mut self.settings.h1_steps, H1_STEPS),
+            _ => (&mut self.settings.h2_steps, H2_STEPS),
+        };
+        let next = limits.clamp(*steps as i32 + delta);
+        if next != *steps {
+            *steps = next;
+            self.persist_settings();
+        }
+    }
+
+    /// Sets the project tree width within its limits. A drag calls this on every move and
+    /// [`State::commit_tree_width`] once at its end.
+    pub fn set_tree_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.settings.tree_width = TREE_WIDTH.clamp(width.round() as i32);
+        }
+    }
+
+    pub fn commit_tree_width(&mut self) {
+        self.persist_settings();
+    }
+
+    /// Whether the open document takes Markdown formatting commands.
+    pub fn can_format(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| markdown::is_markdown(&d.name))
+    }
+
+    /// Applies a toolbar command to the editor's selection as one edit. Like typing, it only
+    /// changes the editor text; nothing is written until Save.
+    pub fn format(&mut self, format: Format) {
+        if !self.can_format() {
+            return;
+        }
+        let Some(doc) = self.doc.as_mut() else { return };
+        let (a, b) = doc.edit.range();
+        let change = markdown::format(&doc.edit.text, a..b, format);
+        doc.edit.set_selection(change.range.start, change.range.end);
+        doc.edit.insert(&change.text);
+        doc.edit.set_selection(change.select.start, change.select.end);
     }
 }

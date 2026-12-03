@@ -7,6 +7,9 @@
 //! The scanner is deliberately small and conservative (ATX headings, lists, quotes, fenced
 //! code, inline code, `**strong**`, `*emphasis*`, links, block images). Anything it does not
 //! recognise stays plain text.
+//!
+//! [`format`] is the other direction: it computes the source change for a toolbar command
+//! (bold, heading, list and so on), which the app applies to the editor as one edit.
 
 use std::ops::Range;
 
@@ -221,9 +224,225 @@ fn inline(s: &str, at: usize, out: &mut Vec<Decoration>) {
     }
 }
 
+
+/// A formatting command of the editor toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    H1,
+    H2,
+    Bold,
+    Italic,
+    Code,
+    Bullet,
+    Quote,
+    Link,
+}
+
+impl Format {
+    pub const ALL: [Format; 8] =
+        [Format::H1, Format::H2, Format::Bold, Format::Italic, Format::Code, Format::Bullet, Format::Quote, Format::Link];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Format::H1 => "h1",
+            Format::H2 => "h2",
+            Format::Bold => "bold",
+            Format::Italic => "italic",
+            Format::Code => "code",
+            Format::Bullet => "bullet",
+            Format::Quote => "quote",
+            Format::Link => "link",
+        }
+    }
+
+    /// The accessible name, also shown as the tooltip.
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::H1 => "Heading 1",
+            Format::H2 => "Heading 2",
+            Format::Bold => "Bold (Cmd+B)",
+            Format::Italic => "Italic (Cmd+I)",
+            Format::Code => "Inline code",
+            Format::Bullet => "Bullet list",
+            Format::Quote => "Quote",
+            Format::Link => "Link",
+        }
+    }
+}
+
+/// One replacement of the source and the selection to leave after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub range: Range<usize>,
+    pub text: String,
+    pub select: Range<usize>,
+}
+
+/// The change that applies `format` to the selection `sel` of `text`, or takes it off when
+/// it is already there. `sel` must lie on character boundaries.
+pub fn format(text: &str, sel: Range<usize>, format: Format) -> Change {
+    let end = sel.end.min(text.len());
+    let sel = sel.start.min(end)..end;
+    match format {
+        Format::H1 => lines(text, sel, |all| heading(all, 1)),
+        Format::H2 => lines(text, sel, |all| heading(all, 2)),
+        Format::Bold => wrap(text, sel, b'*', 2),
+        Format::Italic => wrap(text, sel, b'*', 1),
+        Format::Code => wrap(text, sel, b'`', 1),
+        Format::Bullet => lines(text, sel, |all| prefix(all, "- ")),
+        Format::Quote => lines(text, sel, |all| prefix(all, "> ")),
+        Format::Link => {
+            let label = if sel.is_empty() { "text" } else { &text[sel.clone()] };
+            let select = if sel.is_empty() { sel.start + 1..sel.start + 1 + label.len() } else { sel.start + label.len() + 3..sel.start + label.len() + 6 };
+            Change { range: sel, text: format!("[{label}](url)"), select }
+        }
+    }
+}
+
+/// Whether a run of `run` delimiter characters carries an `n`-character mark: `*` alone is
+/// emphasis, `**` strong and `***` both.
+fn marked(c: u8, n: usize, run: usize) -> bool {
+    if c == b'*' && n == 1 { run == 1 || run == 3 } else { run >= n }
+}
+
+fn wrap(text: &str, sel: Range<usize>, c: u8, n: usize) -> Change {
+    let bytes = text.as_bytes();
+    let before = bytes[..sel.start].iter().rev().take_while(|b| **b == c).count();
+    let after = bytes[sel.end..].iter().take_while(|b| **b == c).count();
+    let inner = &text[sel.clone()];
+    if marked(c, n, before.min(after)) {
+        // The delimiters sit just outside the selection.
+        return Change { range: sel.start - n..sel.end + n, text: inner.to_string(), select: sel.start - n..sel.end - n };
+    }
+    let lead = inner.bytes().take_while(|b| *b == c).count();
+    let trail = inner.bytes().rev().take_while(|b| *b == c).count();
+    if inner.len() > 2 * n && lead + trail < inner.len() && marked(c, n, lead.min(trail)) {
+        // The selection includes the delimiters.
+        return Change { range: sel.clone(), text: inner[n..inner.len() - n].to_string(), select: sel.start..sel.end - 2 * n };
+    }
+    let delim = (c as char).to_string().repeat(n);
+    Change { range: sel.clone(), text: format!("{delim}{inner}{delim}"), select: sel.start + n..sel.end + n }
+}
+
+/// Rewrites the whole lines `sel` touches with `edit`, keeping the caret at its place in the
+/// line, or selecting the rewritten lines when there was a selection.
+fn lines(text: &str, sel: Range<usize>, edit: impl Fn(&[&str]) -> Vec<String>) -> Change {
+    let start = text[..sel.start].rfind('\n').map_or(0, |i| i + 1);
+    // A selection that ends at the start of a line does not touch that line.
+    let last = if sel.end > sel.start && text[..sel.end].ends_with('\n') { sel.end - 1 } else { sel.end };
+    let end = text[last..].find('\n').map_or(text.len(), |i| last + i);
+    let old: Vec<&str> = text[start..end].split('\n').collect();
+    let new = edit(&old).join("\n");
+    let select = if sel.is_empty() {
+        let from_end = end - sel.start;
+        let caret = start + new.len().saturating_sub(from_end);
+        caret..caret
+    } else {
+        start..start + new.len()
+    };
+    Change { range: start..end, text: new, select }
+}
+
+/// The heading level of `line` and its text without the `#` marker.
+fn heading_of(line: &str) -> (usize, &str) {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    match line.as_bytes().get(hashes) {
+        _ if !(1..=6).contains(&hashes) => (0, line),
+        None => (hashes, ""),
+        Some(b' ') => (hashes, &line[hashes + 1..]),
+        Some(_) => (0, line),
+    }
+}
+
+/// The lines a block command applies to: the ones with text, or the only line.
+fn applies(all: &[&str], line: &str) -> bool {
+    all.len() == 1 || !line.trim().is_empty()
+}
+
+fn heading(all: &[&str], level: usize) -> Vec<String> {
+    let on = all.iter().filter(|l| applies(all, l)).all(|l| heading_of(l).0 == level);
+    all.iter()
+        .map(|l| match (applies(all, l), on) {
+            (false, _) => l.to_string(),
+            (true, true) => heading_of(l).1.to_string(),
+            (true, false) => format!("{} {}", "#".repeat(level), heading_of(l).1),
+        })
+        .collect()
+}
+
+fn prefix(all: &[&str], prefix: &str) -> Vec<String> {
+    let on = all.iter().filter(|l| applies(all, l)).all(|l| l.starts_with(prefix));
+    all.iter()
+        .map(|l| match (applies(all, l), on) {
+            (false, _) => l.to_string(),
+            (true, true) => l[prefix.len()..].to_string(),
+            (true, false) if l.starts_with(prefix) => l.to_string(),
+            (true, false) => format!("{prefix}{l}"),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Applies `f` to `text`, where `{` and `}` mark the selection (or `|` the caret), and
+    /// returns the result marked the same way.
+    fn apply(text: &str, f: Format) -> String {
+        let (plain, sel) = match text.find('|') {
+            Some(i) => (text.replacen('|', "", 1), i..i),
+            None => {
+                let a = text.find('{').unwrap();
+                let b = text.find('}').unwrap() - 1;
+                (text.replacen('{', "", 1).replacen('}', "", 1), a..b)
+            }
+        };
+        let c = format(&plain, sel, f);
+        let mut out = plain.clone();
+        out.replace_range(c.range.clone(), &c.text);
+        assert!(out.is_char_boundary(c.select.start) && out.is_char_boundary(c.select.end) && c.select.end <= out.len());
+        if c.select.is_empty() {
+            out.insert(c.select.start, '|');
+        } else {
+            out.insert(c.select.end, '}');
+            out.insert(c.select.start, '{');
+        }
+        out
+    }
+
+    #[test]
+    fn inline_formats_toggle() {
+        assert_eq!(apply("a {b c} d", Format::Bold), "a **{b c}** d");
+        assert_eq!(apply("a **{b c}** d", Format::Bold), "a {b c} d");
+        assert_eq!(apply("a {**b c**} d", Format::Bold), "a {b c} d");
+        assert_eq!(apply("a| b", Format::Bold), "a**|** b");
+        assert_eq!(apply("a**|** b", Format::Bold), "a| b");
+        assert_eq!(apply("{ветер}", Format::Italic), "*{ветер}*");
+        assert_eq!(apply("*{ветер}*", Format::Italic), "{ветер}");
+        // Emphasis inside strong is added, not mistaken for it.
+        assert_eq!(apply("**{a}**", Format::Italic), "***{a}***");
+        assert_eq!(apply("***{a}***", Format::Bold), "*{a}*");
+        assert_eq!(apply("***{a}***", Format::Italic), "**{a}**");
+        assert_eq!(apply("run {cargo test}", Format::Code), "run `{cargo test}`");
+        assert_eq!(apply("run `{cargo test}`", Format::Code), "run {cargo test}");
+        assert_eq!(apply("see {docs}.", Format::Link), "see [docs]({url}).");
+        assert_eq!(apply("see |", Format::Link), "see [{text}](url)");
+    }
+
+    #[test]
+    fn block_formats_toggle_whole_lines() {
+        assert_eq!(apply("a\nNor|th\nb", Format::H1), "a\n# Nor|th\nb");
+        assert_eq!(apply("a\n# Nor|th\nb", Format::H1), "a\nNor|th\nb");
+        assert_eq!(apply("# Nor|th", Format::H2), "## Nor|th");
+        assert_eq!(apply("### |North", Format::H2), "## |North");
+        assert_eq!(apply("|", Format::H1), "# |");
+        assert_eq!(apply("#|", Format::H1), "|");
+        assert_eq!(apply("x\n{a\n\nb\n}c", Format::Bullet), "x\n{- a\n\n- b}\nc");
+        assert_eq!(apply("{- a\nb}", Format::Bullet), "{- a\n- b}");
+        assert_eq!(apply("{- a\n- b}", Format::Bullet), "{a\nb}");
+        assert_eq!(apply("wi|nd", Format::Quote), "> wi|nd");
+        assert_eq!(apply(">| wind", Format::Quote), "|wind");
+    }
 
     fn kinds(text: &str) -> Vec<(&str, Kind)> {
         decorate(text).into_iter().map(|d| (&text[d.range], d.kind)).collect()

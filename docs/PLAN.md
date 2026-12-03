@@ -23,7 +23,7 @@ Acceptance criteria (each covered by `tests/stage1.rs` or `src/workspace.rs` tes
 
 Not verified by tests: the native folder dialog and the look of each font smoothing mode in a real window (check by hand).
 
-Also implemented: Bear-like live preview for Markdown files (source stays raw; decorations only).
+Also implemented: Bear-like live preview for Markdown files (source stays raw; decorations only). Settings dialog (font smoothing, H1/H2 sizes), resizable project tree, floating Markdown formatting toolbar.
 
 Left for later: real inline images, Markdown markers in a left gutter, custom title bar, creating/renaming/deleting files, the pixel-art header image.
 

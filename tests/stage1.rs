@@ -239,18 +239,120 @@ fn crlf_line_ends_survive_a_save() {
 }
 
 #[test]
-fn font_smoothing_applies_and_persists() {
+fn font_smoothing_is_off_by_default_applies_and_persists() {
     let mut f = fixture();
-    assert_eq!(f.rt.state.settings.font_smoothing, Smoothing::Default);
-    f.click("smoothing:off");
-    assert_eq!(f.rt.font_smoothing(), FontSmoothing::Off);
-    assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Off);
+    assert_eq!(f.rt.state.settings.font_smoothing, Smoothing::Off);
+    assert!(f.rt.find("smoothing:hinted").is_none(), "the modes live in the settings dialog");
+    f.click("settings");
     f.click("smoothing:hinted");
     assert_eq!(f.rt.font_smoothing(), FontSmoothing::Hinted);
     assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Hinted);
     f.click("smoothing:default");
     assert_eq!(f.rt.font_smoothing(), FontSmoothing::default());
     assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Default);
+    f.click("smoothing:off");
+    assert_eq!(f.rt.font_smoothing(), FontSmoothing::Off);
+    assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Off);
+    f.click("settings-close");
+    assert!(f.rt.find("settings-dialog").is_none());
+}
+
+#[test]
+fn top_bar_starts_after_the_window_buttons() {
+    let mut f = fixture();
+    let free = f.rt.find("logo-icon").unwrap().0;
+    f.rt.set_titlebar_inset(78.0);
+    f.rt.frame(0.0);
+    // `find` gives the centre of the 22 pt icon.
+    let (x, _) = f.rt.find("logo-icon").unwrap();
+    assert!(x > free && x - 11.0 > 78.0, "the logo starts right of the macOS window buttons: {x}");
+}
+
+#[test]
+fn heading_sizes_change_within_limits_and_persist() {
+    use cedarhub::settings::{H1_STEPS, H2_STEPS};
+    let mut f = fixture();
+    f.open_relay();
+    f.click("settings");
+    f.click("h1-inc");
+    f.click("h2-dec");
+    assert_eq!((f.rt.state.settings.h1_steps, f.rt.state.settings.h2_steps), (H1_STEPS.default + 1, H2_STEPS.default - 1));
+    let saved = Settings::load(&f.settings());
+    assert_eq!((saved.h1_steps, saved.h2_steps), (H1_STEPS.default + 1, H2_STEPS.default - 1));
+    for _ in 0..12 {
+        f.click("h1-inc");
+        f.click("h2-dec");
+    }
+    assert_eq!((f.rt.state.settings.h1_steps, f.rt.state.settings.h2_steps), (H1_STEPS.max, H2_STEPS.min));
+    assert_eq!(f.doc_text(), "# Relay\n", "heading sizes are display only");
+    assert!(!f.rt.state.dirty());
+}
+
+#[test]
+fn project_tree_resizes_within_limits() {
+    use cedarhub::settings::TREE_WIDTH;
+    let mut f = fixture();
+    let drag = |f: &mut Fixture, dx: f32| {
+        let (x, y) = f.rt.find("tree-resize").unwrap();
+        f.rt.pointer_down(x, y);
+        f.rt.pointer_move(x + dx / 2.0, y);
+        f.rt.pointer_move(x + dx, y);
+        f.rt.pointer_up(x + dx, y);
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+    };
+    drag(&mut f, 80.0);
+    assert_eq!(f.rt.state.settings.tree_width, TREE_WIDTH.default + 80);
+    assert_eq!(Settings::load(&f.settings()).tree_width, TREE_WIDTH.default + 80);
+    drag(&mut f, 2000.0);
+    assert_eq!(f.rt.state.settings.tree_width, TREE_WIDTH.max);
+    drag(&mut f, -2000.0);
+    assert_eq!(f.rt.state.settings.tree_width, TREE_WIDTH.min);
+    assert_eq!(Settings::load(&f.settings()).tree_width, TREE_WIDTH.min);
+
+    // The grip also works from the keyboard.
+    f.rt.update(|_, tx| tx.focus("tree-resize", true));
+    f.rt.frame(0.0);
+    f.rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.settings.tree_width, TREE_WIDTH.min + 22);
+}
+
+#[test]
+fn formatting_toolbar_edits_the_selection_and_only_for_markdown() {
+    let mut f = fixture();
+    fs::write(f.root().join("notes/relay.md"), "wind\n").unwrap();
+    f.open_relay();
+    assert!(f.rt.find("format-bar").is_some());
+    f.click("editor");
+    f.rt.update(|s, _| s.doc.as_mut().unwrap().edit.set_selection(0, 4));
+    f.rt.frame(0.0);
+    f.click("format:bold");
+    assert_eq!(f.doc_text(), "**wind**\n");
+    // The editor keeps the focus, so typing replaces the still selected word.
+    f.rt.ime(Ime::Commit("gale".to_string()));
+    f.rt.frame(0.0);
+    assert_eq!(f.doc_text(), "**gale**\n");
+    f.click("format:h2");
+    assert_eq!(f.doc_text(), "## **gale**\n");
+    f.click("format:h1");
+    assert_eq!(f.doc_text(), "# **gale**\n");
+    f.click("format:bullet");
+    assert_eq!(f.doc_text(), "- # **gale**\n");
+    f.click("format:bullet");
+    f.click("format:h1");
+    f.rt.update(|s, _| s.doc.as_mut().unwrap().edit.set_selection(2, 6));
+    f.cmd('b');
+    f.cmd('i');
+    assert_eq!(f.doc_text(), "*gale*\n");
+    assert!(f.rt.state.dirty());
+    assert_eq!(f.disk("notes/relay.md"), "wind\n", "formatting writes nothing before Save");
+
+    f.rt.update(|s, _| s.open(Path::new("other.txt")));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("format-bar").is_none(), "plain text has no formatting toolbar");
+    f.cmd('b');
+    assert_eq!(f.doc_text(), "other");
 }
 
 #[test]

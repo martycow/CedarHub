@@ -27,8 +27,9 @@ fn init() -> State {
 }
 
 /// Headless snapshot scenes (`--snap out.png --scene dirty`): the first file of the open root,
-/// optionally edited and with the unsaved-changes prompt.
-fn scene(s: &mut State, edit: bool, prompt: bool) {
+/// optionally edited, with the unsaved-changes prompt or with the settings dialog.
+fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
+    s.settings_open = settings;
     while let Some(dir) = s.rows.iter().find(|r| r.is_dir && !r.open).map(|r| r.rel.clone()) {
         s.set_dir_open(&dir, true);
     }
@@ -48,7 +49,12 @@ pub fn build() -> App<State> {
         fonts: &[ui::theme::FONT],
         families: (ui::theme::FAMILY, ui::theme::FAMILY),
         min_size: Some((960.0, 600.0)),
-        scenes: &[("doc", |s| scene(s, false, false)), ("dirty", |s| scene(s, true, false)), ("prompt", |s| scene(s, true, true))],
+        scenes: &[
+            ("doc", |s| scene(s, false, false, false)),
+            ("dirty", |s| scene(s, true, false, false)),
+            ("prompt", |s| scene(s, true, true, false)),
+            ("settings", |s| scene(s, false, false, true)),
+        ],
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
     App::new(spec)

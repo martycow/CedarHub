@@ -16,11 +16,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 25 passed |
+| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 31 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`) | works |
 
-Keys: `Cmd+O` choose folder, `Cmd+S` save, arrows / Return in the tree, `Tab` between controls.
+Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
 ## How Stage 1 behaves
 
@@ -29,8 +29,11 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, arrows / Return in the tree, `Tab` be
 - **External changes:** Save asks Overwrite / Reload / Cancel when the file changed on disk since it was opened.
 - **Errors:** read, write and settings errors show in the status bar.
 - **Live preview:** `src/markdown.rs` only reports byte ranges to style; it never rewrites the text, so Save writes exactly what was typed. Off for files over 256 KB. Images show a placeholder, not the picture. Differences from the design: markers are dimmed inline (not in a left gutter); with no bold face, `**strong**` is the accent colour and `*emphasis*` is underlined.
+- **Formatting toolbar:** Markdown files show a floating bar at the bottom of the editor (H1, H2, bold, italic, code, bullet, quote, link). Each button toggles the Markdown markers around the selection or on its lines as one edit and keeps the editor focused; `markdown::format` computes the change.
+- **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.
+- **Project tree width:** drag the grip between the tree and the editor, 220 to 560 pt.
 - **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.
-- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`default` / `off` / `hinted`, switched in the top bar) and `last_root`. `CEDARHUB_CONFIG_DIR` overrides the directory.
+- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width` and `last_root`. The Settings button in the top bar edits smoothing and heading sizes. `CEDARHUB_CONFIG_DIR` overrides the directory.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
 
 ## Code layout

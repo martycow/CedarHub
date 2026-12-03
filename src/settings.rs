@@ -12,8 +12,9 @@ const FILE: &str = "settings.toml";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Smoothing {
     /// The platform default (on macOS: CoreText-like smoothing with dilation).
-    #[default]
     Default,
+    /// No smoothing: the crispest pixel text, and the default.
+    #[default]
     Off,
     Hinted,
 }
@@ -42,11 +43,60 @@ impl Smoothing {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Heading sizes move in steps of half the font's 11 px grid, so they stay crisp at scale 2.
+pub const SIZE_STEP: f32 = 5.5;
+
+/// A value a setting may take: `min..=max` with a default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub min: u16,
+    pub max: u16,
+    pub default: u16,
+}
+
+impl Limits {
+    pub fn clamp(self, v: i32) -> u16 {
+        v.clamp(self.min as i32, self.max as i32) as u16
+    }
+}
+
+/// Heading 1 size in [`SIZE_STEP`]s: 22 to 55 pt, 33 pt by default.
+pub const H1_STEPS: Limits = Limits { min: 4, max: 10, default: 6 };
+/// Heading 2 size in [`SIZE_STEP`]s: 16.5 to 44 pt, 22 pt by default.
+pub const H2_STEPS: Limits = Limits { min: 3, max: 8, default: 4 };
+/// Project tree panel width in points.
+pub const TREE_WIDTH: Limits = Limits { min: 220, max: 560, default: 320 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub font_smoothing: Smoothing,
     /// The project root opened last, reopened on launch.
     pub last_root: Option<PathBuf>,
+    /// Markdown heading sizes in [`SIZE_STEP`]s, within [`H1_STEPS`] and [`H2_STEPS`].
+    pub h1_steps: u16,
+    pub h2_steps: u16,
+    /// Project tree panel width in points, within [`TREE_WIDTH`].
+    pub tree_width: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            font_smoothing: Smoothing::default(),
+            last_root: None,
+            h1_steps: H1_STEPS.default,
+            h2_steps: H2_STEPS.default,
+            tree_width: TREE_WIDTH.default,
+        }
+    }
+}
+
+/// A heading size in points from a settings value, falling back to the default.
+fn parse_steps(value: &str, limits: Limits) -> u16 {
+    match value.parse::<f32>() {
+        Ok(pt) if pt.is_finite() => limits.clamp((pt / SIZE_STEP).round() as i32),
+        _ => limits.default,
+    }
 }
 
 /// The settings file path: `$CEDARHUB_CONFIG_DIR` when set, else the OS config directory.
@@ -96,6 +146,9 @@ impl Settings {
             match key.trim() {
                 "font_smoothing" => s.font_smoothing = Smoothing::parse(&value).unwrap_or_default(),
                 "last_root" => s.last_root = Some(PathBuf::from(value)),
+                "h1_size" => s.h1_steps = parse_steps(&value, H1_STEPS),
+                "h2_size" => s.h2_steps = parse_steps(&value, H2_STEPS),
+                "tree_width" => s.tree_width = value.parse::<f32>().ok().filter(|w| w.is_finite()).map_or(TREE_WIDTH.default, |w| TREE_WIDTH.clamp(w.round() as i32)),
                 _ => {}
             }
         }
@@ -112,13 +165,16 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width")))
             .map(str::to_string)
             .collect();
         lines.push(format!("font_smoothing = {}", quote(self.font_smoothing.id())));
         if let Some(root) = &self.last_root {
             lines.push(format!("last_root = {}", quote(&root.to_string_lossy())));
         }
+        lines.push(format!("h1_size = {}", quote(&(self.h1_steps as f32 * SIZE_STEP).to_string())));
+        lines.push(format!("h2_size = {}", quote(&(self.h2_steps as f32 * SIZE_STEP).to_string())));
+        lines.push(format!("tree_width = {}", quote(&self.tree_width.to_string())));
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -136,19 +192,24 @@ mod tests {
         let path = tmp.path().join("nested/settings.toml");
         assert_eq!(Settings::load(&path), Settings::default());
 
-        let s = Settings { font_smoothing: Smoothing::Hinted, last_root: Some(PathBuf::from("/tmp/a \"b\"\\c")) };
+        let s = Settings { font_smoothing: Smoothing::Hinted, last_root: Some(PathBuf::from("/tmp/a \"b\"\\c")), h1_steps: 8, h2_steps: 3, tree_width: 400 };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
 
         fs::write(&path, "# note\nfuture_key = \"1\"\nfont_smoothing = \"hinted\"\n").unwrap();
-        Settings { font_smoothing: Smoothing::Off, last_root: None }.save(&path).unwrap();
+        Settings { font_smoothing: Smoothing::Default, ..Settings::default() }.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert_eq!(text, "# note\nfuture_key = \"1\"\nfont_smoothing = \"off\"\n");
+        assert_eq!(text, "# note\nfuture_key = \"1\"\nfont_smoothing = \"default\"\nh1_size = \"33\"\nh2_size = \"22\"\ntree_width = \"320\"\n");
     }
 
     #[test]
     fn bad_values_fall_back_to_default() {
-        assert_eq!(Settings::parse("font_smoothing = \"lcd\"\ngarbage").font_smoothing, Smoothing::Default);
-        assert_eq!(Settings::parse("font_smoothing = off").font_smoothing, Smoothing::Default);
+        assert_eq!(Settings::default().font_smoothing, Smoothing::Off);
+        assert_eq!(Settings::parse("font_smoothing = \"lcd\"\ngarbage").font_smoothing, Smoothing::Off);
+        assert_eq!(Settings::parse("font_smoothing = default").font_smoothing, Smoothing::Off);
+        let s = Settings::parse("h1_size = \"900\"\nh2_size = \"16.5\"\ntree_width = \"10\"");
+        assert_eq!((s.h1_steps, s.h2_steps, s.tree_width), (H1_STEPS.max, 3, TREE_WIDTH.min));
+        let s = Settings::parse("h1_size = \"big\"\ntree_width = \"NaN\"");
+        assert_eq!((s.h1_steps, s.tree_width), (H1_STEPS.default, TREE_WIDTH.default));
     }
 }
