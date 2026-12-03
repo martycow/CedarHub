@@ -1,0 +1,68 @@
+# CedarHub
+
+CedarHub is a personal desktop project manager built exclusively for making the game **Cedar Station**. Designed for one or two people.
+
+## Current state
+
+- **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
+- Everything else under "Desired capabilities" is still a wish, not existing behavior.
+- The editor is plain text for now. The Bear-like live preview from the design reference is not built yet.
+
+## Build, run, test
+
+Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm64, 2026-12-03.
+
+| Command | What it does | Last result |
+|---|---|---|
+| `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
+| `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
+| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 20 passed |
+| `cargo clippy --all-targets` | Lints | no warnings |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`) | works |
+
+Keys: `Cmd+O` choose folder, `Cmd+S` save, arrows / Return in the tree, `Tab` between controls.
+
+## How Stage 1 behaves
+
+- **Root boundary:** every read and write goes through `workspace::Root`, which refuses `..`, absolute paths and symlinks that resolve outside the chosen root. Save never creates files.
+- **Unsaved changes:** switching file, changing folder, closing or quitting with unsaved edits asks Save / Discard / Cancel.
+- **External changes:** Save asks Overwrite / Reload / Cancel when the file changed on disk since it was opened.
+- **Errors:** read, write and settings errors show in the status bar.
+- **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.
+- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`default` / `off` / `hinted`, switched in the top bar) and `last_root`. `CEDARHUB_CONFIG_DIR` overrides the directory.
+- **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
+
+## Code layout
+
+- `src/workspace.rs`, `src/settings.rs`: core logic, no UI.
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files screen).
+- `tests/stage1.rs`: acceptance tests driven through a headless Rune runtime.
+
+## CedarHub ≠ Cedar Station
+
+- **CedarHub** — this repository, the tool application.
+- **Cedar Station** — a separate game project that CedarHub will manage. Its path is **not yet known** and must not be guessed.
+
+## Confirmed direction
+
+- Stack: **Rust + Rune**. Rune is the Rust UI framework https://github.com/anomalyco/rune (`dev` branch), pinned in `Cargo.toml` to rev `db60aab` with its `[patch.crates-io]` list.
+- UI: a beautiful **16-bit video game** style interface, drawn with Rune and the Departure Mono pixel font.
+
+## Desired capabilities (scope)
+
+- **Files and documents:** browse and manage project files and assets; view and edit text documents.
+- **Design blocks and design documents:** reusable design/content blocks describing specific parts of Cedar Station (e.g. controls, characters, mechanics); a design-document builder where the user selects and arranges blocks and AI formats/processes them into a human-readable design document.
+- **Lens reviews:** a workflow connecting the user's own *The Art of Game Design* lens cards by Jesse Schell (user-described as the Tenth Anniversary Edition / 3rd edition) to CedarHub blocks, mechanics and documents. No card content has been supplied; lens content is user-entered, never bundled or fabricated.
+- **Tasks and statistics:** tasks linked to other project entities; a statistics screen.
+- **AI and integrations:** AI assistant via ChatGPT/Codex, Claude/Claude Code and local Qwen via LM Studio; built-in MCP server; Unity and Blender integration.
+- **Settings and context:** extended settings with checkboxes, input fields and buttons for managing `AGENTS.md` and other context files.
+- **Generation:** ideas, hypotheses, names, gameplay; music snippets, sounds; concept art, level maps, 3D models, textures.
+- **Diagrams:** drawing and viewing draw.io-style diagrams.
+
+## Documentation
+
+All project documentation is written in English (see [AGENTS.md](AGENTS.md)).
+
+- [AGENTS.md](AGENTS.md) — development rules for all AI agents.
+- [CLAUDE.md](CLAUDE.md) — Claude Code entry point.
+- [docs/PLAN.md](docs/PLAN.md) — proposed implementation plan, proposed designs and open questions.

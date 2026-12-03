@@ -1,0 +1,65 @@
+# Implementation plan (proposal)
+
+> This is a **proposal**, not a user-approved final scope. Technologies mentioned as options are not requirements.
+
+## Stage 0 — decisions before code (done)
+
+1. Rune's role: it is the Rust UI framework (https://github.com/anomalyco/rune), used directly from Rust. Validated by a spike.
+2. 16-bit style is feasible in Rune with Departure Mono, given two rules: font sizes on the 11 px grid and an integer window scale.
+3. Target platform: macOS (arm64). The Cedar Station root is chosen by the user at run time, never hardcoded.
+
+## Stage 1 — first local vertical slice (implemented)
+
+Launch the app, choose a project root, browse files, open and edit a text document with explicit saving.
+
+Acceptance criteria (each covered by `tests/stage1.rs` or `src/workspace.rs` tests against a temporary fixture directory):
+
+- The app launches and lets the user choose a root folder.
+- The file tree shows the contents of the chosen root.
+- A text file opens, can be edited, and is saved only on an explicit Save action.
+- No writes outside the chosen root, including escapes via symlinks and `..`.
+- Unsaved changes are never lost silently: there is a warning on close/switch.
+- Read/write errors are visible to the user.
+
+Not verified by tests: the native folder dialog and the look of each font smoothing mode in a real window (check by hand).
+
+Left for later: Bear-like live preview editing, custom title bar, creating/renaming/deleting files, the pixel-art header image.
+
+## Later stages
+
+- **Stage 2:** asset viewing; tasks with stable references to entities; design blocks (manual create/edit, stable references, links to tasks/assets).
+- **Stage 3:** one AI provider; MCP server read-only first, future writes only through an explicit gate; design-document builder with source-only assembly/formatting; lens reviews with user-entered lens references.
+- **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
+- **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
+
+## Proposed design: blocks and design documents
+
+Proposed, not implemented and not final architecture.
+
+- **Design block:** a reusable unit describing one part of Cedar Station (control scheme, character, mechanic, etc.). Has a stable reference (survives renames), editable content, a status, and links to tasks, assets and other entities.
+- **Design-document builder:** the user picks a template (optional) and an ordered selection of blocks; CedarHub assembles them into a human-readable document.
+- **Two distinct AI modes:**
+  - *Source-only assembly/formatting* — AI restructures and formats only what the selected blocks say; no new design content.
+  - *Creative suggestions* — optional, clearly labeled; any change to source blocks is proposed and applied only after user review.
+- **Traceability:** each document section records which block and block version it came from; a document is flagged stale when a source block changes.
+
+## Proposed design: lens reviews
+
+Proposed, not implemented. Based on the user's own copy of *The Art of Game Design* lens cards (user-described as Tenth Anniversary Edition / 3rd edition); card counts, IDs and exact text are not assumed.
+
+- A lens review applies one or more user-selected lenses to blocks, a mechanic, or a chosen document.
+- It records: the lenses used, user answers, AI questions, findings, decisions, and optional linked follow-up tasks.
+- Findings are suggestions to the designer, not objective scores or authoritative design decisions.
+- First version: lens references/notes are entered by the user. No bundled deck, no silent import, no assumed integration with an official external app/API.
+
+## Open questions
+
+- Storage: where and how to store tasks, references, settings, blocks and documents.
+- Entity IDs and reference semantics; behavior when files are moved/renamed.
+- Block versioning granularity and how stale documents are surfaced/updated.
+- Document templates: format and who defines them.
+- Lens metadata, import format, licensing constraints, and how much of the review can be automated.
+- Concurrency and sharing for two people.
+- Adapter boundaries: API vs CLI; credential storage and authentication.
+- Which generation providers to use for each content type.
+- Metric definitions for the statistics screen.

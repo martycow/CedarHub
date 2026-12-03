@@ -1,0 +1,63 @@
+//! Pixel icons from the design reference, drawn as filled rectangles on a pixel grid.
+//! Each path is a list of `M<x> <y>h<w>v<h>h-<w>z` rectangles.
+
+use rune::{Color, El, el};
+
+pub const TREE: &str = "M5 0h1v1h-1zM4 1h3v1h-3zM3 2h5v1h-5zM4 3h3v1h-3zM2 4h7v1h-7zM1 5h9v1h-9zM4 6h3v1h-3zM4 7h3v1h-3z";
+pub const FOLDER: &str = "M1 1h4v1h-4zM0 2h11v5h-11z";
+pub const FOLDER_SHADE: &str = "M0 7h11v1h-11z";
+pub const FOLDER_OUTLINE: &str = "M1 1h4v1h-4zM0 2h1v5h-1zM5 2h4v1h-4zM10 3h1v4h-1zM0 7h11v1h-11z";
+pub const FILE: &str = "M1 0h6v1h-6zM1 1h1v8h-1zM6 1h2v1h-2zM7 2h2v1h-2zM3 3h2v1h-2zM7 3h1v1h-1zM8 4h1v5h-1zM3 5h4v1h-4zM3 7h4v1h-4zM1 9h8v1h-8z";
+pub const ASSETS: &str = "M0 0h11v1h-11zM0 1h1v6h-1zM10 1h1v6h-1zM7 2h2v2h-2zM3 4h1v1h-1zM2 5h3v1h-3zM8 5h1v1h-1zM1 6h6v1h-6zM8 6h2v1h-2zM0 7h11v1h-11z";
+pub const BLOCKS: &str = "M4 0h3v1h-3zM4 1h1v1h-1zM6 1h1v1h-1zM4 2h3v1h-3zM0 4h3v1h-3zM8 4h3v1h-3zM0 5h1v1h-1zM2 5h1v1h-1zM8 5h1v1h-1zM10 5h1v1h-1zM0 6h3v1h-3zM8 6h3v1h-3z";
+pub const CHEVRON_DOWN: &str = "M0 0h5v1h-5zM1 1h3v1h-3zM2 2h1v1h-1z";
+pub const CHEVRON_RIGHT: &str = "M0 0h1v5h-1zM1 1h1v3h-1zM2 2h1v1h-1z";
+
+fn rects(path: &str) -> impl Iterator<Item = [f32; 4]> + '_ {
+    path.split('M').filter(|s| !s.is_empty()).filter_map(|sub| {
+        let (xy, rest) = sub.split_once('h')?;
+        let (x, y) = xy.split_once(' ')?;
+        let (w, rest) = rest.split_once('v')?;
+        let (h, _) = rest.split_once('h')?;
+        Some([x.parse().ok()?, y.parse().ok()?, w.parse().ok()?, h.parse().ok()?])
+    })
+}
+
+/// A `grid`-pixel icon with `px` points per pixel, drawn from `(path, colour)` layers.
+pub fn layered(layers: &[(&str, Color)], grid: (f32, f32), px: f32) -> El {
+    let mut icon = el().size(grid.0 * px, grid.1 * px).a11y_hidden();
+    for (path, color) in layers {
+        for [x, y, w, h] in rects(path) {
+            icon = icon.child(el().absolute(x * px, y * px).size(w * px, h * px).fill(*color));
+        }
+    }
+    icon
+}
+
+pub fn icon(path: &str, grid: (f32, f32), px: f32, color: Color) -> El {
+    layered(&[(path, color)], grid, px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_parses_inside_its_grid() {
+        for (path, grid, count) in [
+            (TREE, (11.0, 8.0), 8),
+            (FOLDER, (11.0, 8.0), 2),
+            (FOLDER_SHADE, (11.0, 8.0), 1),
+            (FOLDER_OUTLINE, (11.0, 8.0), 5),
+            (FILE, (11.0, 10.0), 10),
+            (ASSETS, (11.0, 8.0), 10),
+            (BLOCKS, (11.0, 7.0), 12),
+            (CHEVRON_DOWN, (5.0, 3.0), 3),
+            (CHEVRON_RIGHT, (3.0, 5.0), 3),
+        ] {
+            let all: Vec<_> = rects(path).collect();
+            assert_eq!(all.len(), count, "{path}");
+            assert!(all.iter().all(|[x, y, w, h]| *w > 0.0 && *h > 0.0 && x + w <= grid.0 && y + h <= grid.1), "{path}");
+        }
+    }
+}

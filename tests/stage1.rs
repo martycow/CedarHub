@@ -1,0 +1,270 @@
+//! Stage 1 acceptance criteria (docs/PLAN.md), driven headlessly against a temp fixture.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use cedarhub::app::{Intent, Notice, Prompt, State};
+use cedarhub::settings::{Settings, Smoothing};
+use cedarhub::ui::view::path_key;
+use rune::{Env, FontSmoothing, Ime, Key, KeyEvent, Mods, Runtime};
+
+struct Fixture {
+    tmp: tempfile::TempDir,
+    rt: Runtime<State>,
+}
+
+impl Fixture {
+    fn root(&self) -> PathBuf {
+        self.tmp.path().join("project")
+    }
+    fn settings(&self) -> PathBuf {
+        self.tmp.path().join("config/settings.toml")
+    }
+    fn disk(&self, rel: &str) -> String {
+        fs::read_to_string(self.root().join(rel)).unwrap()
+    }
+    fn click(&mut self, key: &str) {
+        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+        self.rt.pointer_down(x, y);
+        self.rt.pointer_up(x, y);
+        // Advance the virtual clock so the next click is a new click and layout has settled.
+        self.rt.frame(0.5);
+        self.rt.frame(0.5);
+    }
+    fn click_path(&mut self, rel: &str) {
+        self.click(&path_key("tree", Path::new(rel)));
+    }
+    fn type_text(&mut self, text: &str) {
+        self.click("editor");
+        self.rt.ime(Ime::Commit(text.to_string()));
+        self.rt.frame(0.0);
+    }
+    fn cmd(&mut self, c: char) {
+        self.rt.key(KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ..Mods::default() } });
+        self.rt.frame(0.0);
+    }
+    fn open_relay(&mut self) {
+        self.click_path("notes");
+        self.click_path("notes/relay.md");
+    }
+    fn doc_text(&self) -> String {
+        self.rt.state.doc.as_ref().expect("a document is open").edit.text.clone()
+    }
+    fn error(&self) -> Option<String> {
+        match &self.rt.state.notice {
+            Some(Notice::Error(e)) => Some(e.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(root.join("notes/relay.md"), "# Relay\n").unwrap();
+    fs::write(root.join("other.txt"), "other").unwrap();
+    fs::write(root.join("win.txt"), "a\r\nb\r\n").unwrap();
+    fs::write(root.join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+    fs::write(tmp.path().join("secret.txt"), "secret").unwrap();
+    let (settings, project) = (tmp.path().join("config/settings.toml"), root.clone());
+    let mut rt = cedarhub::build()
+        .init(move || State::new(Settings::default(), Some(settings), Some(project)))
+        .headless_runtime(cedarhub::WINDOW_SIZE, Env::new(true, 2.0));
+    rt.frame(0.0);
+    Fixture { tmp, rt }
+}
+
+#[test]
+fn tree_shows_the_chosen_root_and_expands_folders() {
+    let mut f = fixture();
+    let names: Vec<_> = f.rt.state.rows.iter().map(|r| r.name.clone()).collect();
+    assert_eq!(names, ["notes", "blob.bin", "other.txt", "win.txt"]);
+    assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_none());
+    f.click_path("notes");
+    assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_some());
+    f.click_path("notes");
+    assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_none());
+    // The chosen root is remembered for the next launch.
+    assert_eq!(Settings::load(&f.settings()).last_root, Some(fs::canonicalize(f.root()).unwrap()));
+}
+
+#[test]
+fn edits_reach_disk_only_on_explicit_save() {
+    let mut f = fixture();
+    f.open_relay();
+    assert_eq!(f.doc_text(), "# Relay\n");
+    f.type_text("X");
+    assert!(f.rt.state.dirty());
+    assert!(f.doc_text().contains('X'));
+    assert_eq!(f.disk("notes/relay.md"), "# Relay\n", "typing must not write");
+
+    f.cmd('s');
+    assert!(!f.rt.state.dirty());
+    assert_eq!(f.disk("notes/relay.md"), f.doc_text());
+
+    f.type_text("Y");
+    f.click("save");
+    assert!(!f.rt.state.dirty());
+    assert_eq!(f.disk("notes/relay.md"), f.doc_text());
+}
+
+#[test]
+fn switching_files_with_unsaved_changes_asks_first() {
+    let mut f = fixture();
+    f.open_relay();
+    f.type_text("X");
+    let edited = f.doc_text();
+
+    f.click_path("other.txt");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(Intent::Open("other.txt".into()))));
+    assert!(f.rt.find("prompt").is_some(), "the prompt is on screen");
+    f.click("prompt-cancel");
+    assert_eq!(f.rt.state.prompt, None);
+    assert_eq!(f.doc_text(), edited, "Cancel keeps the edits");
+
+    f.click_path("other.txt");
+    f.click("prompt-save");
+    assert_eq!(f.disk("notes/relay.md"), edited);
+    assert_eq!(f.doc_text(), "other");
+
+    f.type_text("Z");
+    f.click_path("notes/relay.md");
+    f.click("prompt-discard");
+    assert_eq!(f.doc_text(), edited);
+    assert_eq!(f.disk("other.txt"), "other", "Discard must not write");
+}
+
+#[test]
+fn closing_or_changing_root_with_unsaved_changes_asks_first() {
+    let mut f = fixture();
+    f.open_relay();
+    f.type_text("X");
+    for intent in [Intent::Close, Intent::Quit, Intent::ChooseRoot] {
+        let asked = intent.clone();
+        f.rt.update(move |s, tx| s.request(asked, tx));
+        f.rt.frame(0.0);
+        assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(intent)));
+        f.click("prompt-cancel");
+        assert!(f.rt.state.dirty());
+    }
+    f.cmd('o');
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(Intent::ChooseRoot)));
+}
+
+#[test]
+fn read_errors_are_visible_and_keep_the_document() {
+    let mut f = fixture();
+    f.open_relay();
+    f.click_path("blob.bin");
+    assert!(f.error().unwrap().contains("not UTF-8"));
+    assert!(f.rt.find("notice-error").is_some(), "the error is on screen");
+    assert_eq!(f.doc_text(), "# Relay\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_errors_are_visible_and_keep_the_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = fixture();
+    f.open_relay();
+    f.type_text("X");
+    let file = f.root().join("notes/relay.md");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    f.cmd('s');
+    assert!(f.error().unwrap().contains("Cannot save"));
+    assert!(f.rt.find("notice-error").is_some());
+    assert!(f.rt.state.dirty(), "a failed save keeps the edits");
+    assert_eq!(f.disk("notes/relay.md"), "# Relay\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_out_of_the_root_cannot_be_opened_or_written() {
+    let mut f = fixture();
+    let secret = f.tmp.path().join("secret.txt");
+    std::os::unix::fs::symlink(&secret, f.root().join("link.txt")).unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    f.click_path("link.txt");
+    assert!(f.error().unwrap().contains("outside the project root"));
+    assert!(f.rt.state.doc.is_none());
+
+    // A file that turns into an escaping link after it was opened is not written either.
+    f.click_path("other.txt");
+    f.type_text("X");
+    fs::remove_file(f.root().join("other.txt")).unwrap();
+    std::os::unix::fs::symlink(&secret, f.root().join("other.txt")).unwrap();
+    f.cmd('s');
+    assert!(f.error().unwrap().contains("outside the project root"));
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
+}
+
+#[test]
+fn a_file_changed_on_disk_is_not_overwritten_silently() {
+    let mut f = fixture();
+    f.open_relay();
+    f.type_text("X");
+    let edited = f.doc_text();
+    fs::write(f.root().join("notes/relay.md"), "theirs").unwrap();
+
+    f.cmd('s');
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Conflict));
+    assert_eq!(f.disk("notes/relay.md"), "theirs");
+    f.click("prompt-cancel");
+    assert_eq!(f.doc_text(), edited);
+
+    f.cmd('s');
+    f.click("prompt-overwrite");
+    assert_eq!(f.disk("notes/relay.md"), edited);
+    assert!(!f.rt.state.dirty());
+
+    f.type_text("Y");
+    fs::write(f.root().join("notes/relay.md"), "theirs again").unwrap();
+    f.cmd('s');
+    f.click("prompt-reload");
+    assert_eq!(f.doc_text(), "theirs again");
+}
+
+#[test]
+fn crlf_line_ends_survive_a_save() {
+    let mut f = fixture();
+    f.click_path("win.txt");
+    assert_eq!(f.doc_text(), "a\nb\n");
+    assert!(!f.rt.state.dirty());
+    f.type_text("X");
+    f.cmd('s');
+    let disk = f.disk("win.txt");
+    assert!(disk.contains('X') && disk.matches("\r\n").count() == 2 && !disk.replace("\r\n", "").contains('\n'), "{disk:?}");
+}
+
+#[test]
+fn font_smoothing_applies_and_persists() {
+    let mut f = fixture();
+    assert_eq!(f.rt.state.settings.font_smoothing, Smoothing::Default);
+    f.click("smoothing:off");
+    assert_eq!(f.rt.font_smoothing(), FontSmoothing::Off);
+    assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Off);
+    f.click("smoothing:hinted");
+    assert_eq!(f.rt.font_smoothing(), FontSmoothing::Hinted);
+    assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Hinted);
+    f.click("smoothing:default");
+    assert_eq!(f.rt.font_smoothing(), FontSmoothing::default());
+    assert_eq!(Settings::load(&f.settings()).font_smoothing, Smoothing::Default);
+}
+
+#[test]
+fn tree_is_reachable_from_the_keyboard() {
+    let mut f = fixture();
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+    f.rt.update(|_, tx| tx.focus(path_key("tree", Path::new("notes")), true));
+    f.rt.frame(0.0);
+    f.rt.key(key(Key::Right));
+    f.rt.frame(0.0);
+    assert!(f.rt.state.rows.iter().any(|r| r.rel == Path::new("notes/relay.md")), "Right opens a folder");
+    f.rt.key(key(Key::Down));
+    f.rt.frame(0.0);
+    f.rt.key(key(Key::Enter));
+    f.rt.frame(0.0);
+    assert_eq!(f.doc_text(), "# Relay\n", "Down then Return opens the file");
+}
