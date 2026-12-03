@@ -170,4 +170,16 @@ pub(crate) mod tests {
         assert!(program.ends_with("sh"));
         assert_eq!(args, ["-c", "$(rm)"]);
     }
+
+    /// The real server, by hand: `cargo test real_blender_mcp -- --ignored --nocapture`.
+    /// It only asks for the add-on's status; nothing in Blender changes.
+    #[test]
+    #[ignore = "needs uvx and the Blender MCP server"]
+    fn real_blender_mcp_server_answers_a_read_only_call() {
+        let (program, args) = command(crate::blender::MCP_COMMAND).unwrap();
+        let mut client = Client::start(&program, &args).unwrap();
+        // With Blender closed this is the server's own "cannot connect" text, which still
+        // shows that the handshake and the call went through.
+        println!("{:?}", client.call("get_addon_status", json!({}), Duration::from_secs(30)));
+    }
 }
