@@ -11,6 +11,7 @@ pub const FILE: &str = "M1 0h6v1h-6zM1 1h1v8h-1zM6 1h2v1h-2zM7 2h2v1h-2zM3 3h2v1
 pub const ASSETS: &str = "M0 0h11v1h-11zM0 1h1v6h-1zM10 1h1v6h-1zM7 2h2v2h-2zM3 4h1v1h-1zM2 5h3v1h-3zM8 5h1v1h-1zM1 6h6v1h-6zM8 6h2v1h-2zM0 7h11v1h-11z";
 pub const BLOCKS: &str = "M4 0h3v1h-3zM4 1h1v1h-1zM6 1h1v1h-1zM4 2h3v1h-3zM0 4h3v1h-3zM8 4h3v1h-3zM0 5h1v1h-1zM2 5h1v1h-1zM8 5h1v1h-1zM10 5h1v1h-1zM0 6h3v1h-3zM8 6h3v1h-3z";
 pub const CHEVRON_DOWN: &str = "M0 0h5v1h-5zM1 1h3v1h-3zM2 2h1v1h-1z";
+pub const CHECK: &str = "M0 0h8v1h-8zM0 1h1v6h-1zM7 1h1v6h-1zM0 7h8v1h-8zM2 4h1v1h-1zM3 5h1v1h-1zM4 4h1v1h-1zM5 3h1v1h-1z";
 pub const PLUS: &str = "M2 0h1v5h-1zM0 2h5v1h-5z";
 pub const PENCIL: &str = "M5 0h2v2h-2zM4 1h2v2h-2zM3 2h2v2h-2zM2 3h2v2h-2zM1 4h2v2h-2zM0 6h2v1h-2z";
 pub const TRASH: &str = "M2 0h3v1h-3zM0 1h7v1h-7zM1 3h1v5h-1zM3 3h1v4h-1zM5 3h1v5h-1zM2 7h3v1h-3z";
@@ -57,6 +58,7 @@ mod tests {
             (BLOCKS, (11.0, 7.0), 12),
             (CHEVRON_DOWN, (5.0, 3.0), 3),
             (CHEVRON_RIGHT, (3.0, 5.0), 3),
+            (CHECK, (8.0, 8.0), 8),
             (PLUS, (5.0, 5.0), 2),
             (PENCIL, (7.0, 7.0), 6),
             (TRASH, (7.0, 8.0), 6),

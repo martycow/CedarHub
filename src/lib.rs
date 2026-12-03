@@ -8,6 +8,7 @@
 pub mod app;
 pub mod markdown;
 pub mod settings;
+pub mod store;
 pub mod ui;
 pub mod workspace;
 
@@ -46,6 +47,33 @@ fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
     }
 }
 
+/// Snapshot scenes of Tasks and Blocks. They write sample records to the project database of
+/// the folder given on the command line when it has none, so point them at a scratch folder.
+fn records_scene(s: &mut State, tab: app::Tab) {
+    use store::Kind;
+    if s.tasks.is_empty() && s.blocks.is_empty() {
+        let block = s.create_record(Kind::Block, "Relay tower controls");
+        let _ = s.create_record(Kind::Block, "Night watch mechanic");
+        let task = s.create_record(Kind::Task, "Record wind in the guy wires");
+        let _ = s.create_record(Kind::Task, "Sketch the gate");
+        if let (Some(block), Some(task)) = (block, task) {
+            s.set_tab(app::Tab::Tasks);
+            s.open_record(Kind::Task, &task);
+            s.set_priority(&task, 3);
+            s.ask_link();
+            s.link_to(Some(block), None);
+        }
+    }
+    s.set_tab(tab);
+    let first = match tab {
+        app::Tab::Tasks => s.tasks.first().map(|t| (Kind::Task, t.id.clone())),
+        _ => s.blocks.first().map(|b| (Kind::Block, b.id.clone())),
+    };
+    if let Some((kind, id)) = first {
+        s.open_record(kind, &id);
+    }
+}
+
 /// The app without its state: tests give it a state with [`App::init`].
 pub fn build() -> App<State> {
     let spec = AppSpec::<State> {
@@ -62,6 +90,8 @@ pub fn build() -> App<State> {
                 s.selected = s.doc.as_ref().map(|d| d.rel.clone());
                 s.ask_rename();
             }),
+            ("tasks", |s| records_scene(s, app::Tab::Tasks)),
+            ("blocks", |s| records_scene(s, app::Tab::Blocks)),
             ("image", |s| {
                 scene(s, false, false, false);
                 if let Some(image) = s.rows.iter().find(|r| !r.is_dir && app::is_image(&r.name)).map(|r| r.rel.clone()) {

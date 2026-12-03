@@ -12,7 +12,7 @@
 
 Launch the app, choose a project root, browse files, open and edit a text document with explicit saving.
 
-Acceptance criteria (each covered by `tests/stage1.rs` or `src/workspace.rs` tests against a temporary fixture directory):
+Acceptance criteria (each covered by `tests/acceptance.rs` or `src/workspace.rs` tests against a temporary fixture directory):
 
 - The app launches and lets the user choose a root folder.
 - The file tree shows the contents of the chosen root.
@@ -29,7 +29,7 @@ Left for later: Markdown markers in a left gutter, custom title bar, the pixel-a
 
 ## Later stages
 
-- **Stage 2 (in progress):** done: creating/renaming/deleting files and folders, image viewing, inline images in Markdown. Remaining: other asset kinds; tasks with stable references to entities; design blocks (manual create/edit, stable references, links to tasks/assets).
+- **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), a block version history view, finding files moved outside CedarHub.
 - **Stage 3:** one AI provider; MCP server read-only first, future writes only through an explicit gate; design-document builder with source-only assembly/formatting; lens reviews with user-entered lens references.
 - **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
@@ -56,7 +56,7 @@ Proposed, not implemented. Based on the user's own copy of *The Art of Game Desi
 
 ## Open questions
 
-- Storage: where and how to store tasks, references, settings, blocks and documents.
+- Storage: decided for tasks, blocks and links (SQLite in `.cedarhub/cedarhub.db` inside the project, Markdown text). Open for design documents.
 - Entity IDs and reference semantics; behavior when files are moved/renamed.
 - Block versioning granularity and how stale documents are surfaced/updated.
 - Document templates: format and who defines them.

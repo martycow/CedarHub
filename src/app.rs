@@ -9,6 +9,7 @@ use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, TextEdit, Tx};
 
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
+use crate::store::{Block, Kind, Linked, Store, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -44,6 +45,54 @@ impl Doc {
     }
 }
 
+/// The sections of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Files,
+    Tasks,
+    Blocks,
+}
+
+impl Tab {
+    /// The kind of record a section lists.
+    pub fn kind(self) -> Option<Kind> {
+        match self {
+            Tab::Files => None,
+            Tab::Tasks => Some(Kind::Task),
+            Tab::Blocks => Some(Kind::Block),
+        }
+    }
+}
+
+/// The task or block open for editing. Its text fields reach the database on Save; status
+/// and priority are written when they are picked.
+pub struct Draft {
+    pub id: String,
+    pub kind: Kind,
+    pub title: TextEdit,
+    /// Task notes or block body, Markdown.
+    pub body: TextEdit,
+    /// Task: the due date (`YYYY-MM-DD` or empty). Block: the category.
+    pub extra: TextEdit,
+    baseline: [String; 3],
+    pub links: Vec<Linked>,
+}
+
+impl Draft {
+    fn new(id: &str, kind: Kind, title: &str, body: &str, extra: &str) -> Draft {
+        let edit = |text: &str| {
+            let mut e = TextEdit::new(text);
+            e.set_selection(0, 0);
+            e
+        };
+        Draft { id: id.to_string(), kind, title: edit(title), body: edit(body), extra: edit(extra), baseline: [title.to_string(), body.to_string(), extra.to_string()], links: Vec::new() }
+    }
+
+    pub fn dirty(&self) -> bool {
+        [&self.title.text, &self.body.text, &self.extra.text] != [&self.baseline[0], &self.baseline[1], &self.baseline[2]]
+    }
+}
+
 /// The open image.
 pub struct Asset {
     pub rel: PathBuf,
@@ -75,6 +124,8 @@ pub enum NameOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Intent {
     Open(PathBuf),
+    /// Open this task or block for editing.
+    Record(Kind, String),
     ChooseRoot,
     Close,
     Quit,
@@ -90,6 +141,10 @@ pub enum Prompt {
     Name(NameOp),
     /// Waits for Delete or Cancel before deleting this entry.
     Delete(PathBuf),
+    /// Waits for Delete or Cancel before deleting this task or block.
+    DeleteRecord(Kind, String),
+    /// Waits for a pick of what to link the open task or block to.
+    Link,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +173,15 @@ pub struct State {
     images: ImageCache,
     /// Images of the open Markdown document by project path; `None` when one cannot be shown.
     inline: RefCell<HashMap<PathBuf, Option<Image>>>,
+    pub tab: Tab,
+    /// The project database; `None` until the project has one (it is created on first write).
+    store: Option<Store>,
+    pub tasks: Vec<Task>,
+    pub blocks: Vec<Block>,
+    pub task_draft: Option<Draft>,
+    pub block_draft: Option<Draft>,
+    /// The "new task" / "new block" title field.
+    pub new_title: TextEdit,
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
@@ -152,6 +216,13 @@ impl State {
             // Decoding is waited for where an image is opened, so nothing needs waking.
             images: ImageCache::new(Arc::new(|| {})),
             inline: RefCell::new(HashMap::new()),
+            tab: Tab::Files,
+            store: None,
+            tasks: Vec::new(),
+            blocks: Vec::new(),
+            task_draft: None,
+            block_draft: None,
+            new_title: TextEdit::new(""),
             notice: None,
             prompt: None,
             settings_open: false,
@@ -163,8 +234,34 @@ impl State {
         s
     }
 
+    /// Whether anything has unsaved edits: the document, the open task or the open block.
     pub fn dirty(&self) -> bool {
+        self.doc_dirty() || self.task_draft.as_ref().is_some_and(Draft::dirty) || self.block_draft.as_ref().is_some_and(Draft::dirty)
+    }
+
+    pub fn doc_dirty(&self) -> bool {
         self.doc.as_ref().is_some_and(Doc::dirty)
+    }
+
+    /// The open record of `kind`.
+    pub fn draft(&self, kind: Kind) -> Option<&Draft> {
+        match kind {
+            Kind::Task => self.task_draft.as_ref(),
+            Kind::Block => self.block_draft.as_ref(),
+            Kind::File => None,
+        }
+    }
+
+    fn draft_slot(&mut self, kind: Kind) -> &mut Option<Draft> {
+        if kind == Kind::Task { &mut self.task_draft } else { &mut self.block_draft }
+    }
+
+    /// The Markdown text field of the current section: the document, or the open record's body.
+    fn active_edit(&mut self) -> Option<&mut TextEdit> {
+        match self.tab.kind() {
+            None => self.doc.as_mut().map(|d| &mut d.edit),
+            Some(kind) => self.draft_slot(kind).as_mut().map(|d| &mut d.body),
+        }
     }
 
     fn error(&mut self, e: impl ToString) {
@@ -193,6 +290,16 @@ impl State {
                 self.notice = None;
                 self.rebuild_rows();
                 self.persist_settings();
+                self.task_draft = None;
+                self.block_draft = None;
+                self.store = None;
+                if let Some(root) = &self.root {
+                    match Store::open(root) {
+                        Ok(store) => self.store = store,
+                        Err(e) => self.error(e),
+                    }
+                }
+                self.reload_records();
             }
             Err(e) => self.error(e),
         }
@@ -245,7 +352,16 @@ impl State {
         if matches!(&intent, Intent::Open(rel) if self.open_rel() == Some(rel.as_path())) {
             return;
         }
-        if self.dirty() {
+        // Only edits the intent would drop need an answer first.
+        let at_risk = match &intent {
+            Intent::Open(_) => self.doc_dirty(),
+            Intent::Record(kind, id) => match self.draft(*kind) {
+                Some(open) if &open.id == id => return,
+                open => open.is_some_and(Draft::dirty),
+            },
+            _ => self.dirty(),
+        };
+        if at_risk {
             self.prompt = Some(Prompt::Unsaved(intent));
         } else {
             self.perform(intent, tx);
@@ -255,6 +371,7 @@ impl State {
     fn perform(&mut self, intent: Intent, tx: &mut Tx) {
         match intent {
             Intent::Open(rel) => self.load(&rel),
+            Intent::Record(kind, id) => self.open_record(kind, &id),
             Intent::ChooseRoot => {
                 let options = FileDialogOptions {
                     title: "Choose project folder".into(),
@@ -345,6 +462,14 @@ impl State {
     /// Explicit Save. Returns whether the document is now saved; asks first when the file
     /// changed on disk since it was loaded.
     pub fn save(&mut self) -> bool {
+        match self.tab.kind() {
+            None => self.save_doc(),
+            Some(kind) => self.save_record(kind),
+        }
+    }
+
+    /// Saves the document; see [`State::save`].
+    pub fn save_doc(&mut self) -> bool {
         let (Some(root), Some(doc)) = (&self.root, &self.doc) else { return false };
         if !doc.dirty() {
             return true;
@@ -382,7 +507,17 @@ impl State {
     /// Unsaved prompt: save, then go on with what was asked.
     pub fn prompt_save(&mut self, tx: &mut Tx) {
         let Some(Prompt::Unsaved(intent)) = self.prompt.take() else { return };
-        if self.save() {
+        let saved = match &intent {
+            Intent::Open(_) => self.save_doc(),
+            Intent::Record(kind, _) => self.save_record(*kind),
+            // Closing or changing the project: everything must be saved first.
+            _ => {
+                (!self.doc_dirty() || self.save_doc())
+                    && (!self.task_draft.as_ref().is_some_and(Draft::dirty) || self.save_record(Kind::Task))
+                    && (!self.block_draft.as_ref().is_some_and(Draft::dirty) || self.save_record(Kind::Block))
+            }
+        };
+        if saved {
             self.perform(intent, tx);
         }
     }
@@ -445,9 +580,12 @@ impl State {
         self.persist_settings();
     }
 
-    /// Whether the open document takes Markdown formatting commands.
+    /// Whether the current section has a Markdown text that takes formatting commands.
     pub fn can_format(&self) -> bool {
-        self.doc.as_ref().is_some_and(|d| markdown::is_markdown(&d.name))
+        match self.tab.kind() {
+            None => self.doc.as_ref().is_some_and(|d| markdown::is_markdown(&d.name)),
+            Some(kind) => self.draft(kind).is_some(),
+        }
     }
 
     /// Applies a toolbar command to the editor's selection as one edit. Like typing, it only
@@ -456,33 +594,36 @@ impl State {
         if !self.can_format() {
             return;
         }
-        let Some(doc) = self.doc.as_mut() else { return };
-        let (a, b) = doc.edit.range();
-        let change = markdown::format(&doc.edit.text, a..b, format);
+        let Some(edit) = self.active_edit() else { return };
+        let (a, b) = edit.range();
+        let change = markdown::format(&edit.text, a..b, format);
         // One history step, so a single Undo takes the whole command back.
-        doc.edit.undo_group(|e| {
+        edit.undo_group(|e| {
             e.set_selection(change.range.start, change.range.end);
             e.insert(&change.text);
             e.set_selection(change.select.start, change.select.end);
         });
     }
 
-    /// How many steps the open document can undo and redo.
+    /// How many steps the current section's text can undo and redo.
     pub fn history(&self) -> (usize, usize) {
-        self.doc.as_ref().map_or((0, 0), |d| d.edit.history_len())
+        match self.tab.kind() {
+            None => self.doc.as_ref().map_or((0, 0), |d| d.edit.history_len()),
+            Some(kind) => self.draft(kind).map_or((0, 0), |d| d.body.history_len()),
+        }
     }
 
     /// Takes back the last typing group or command in the editor. Like typing, it only changes
     /// the editor text; undoing back to the saved text makes the document clean again.
     pub fn undo(&mut self) {
-        if let Some(doc) = self.doc.as_mut() {
-            doc.edit.undo();
+        if let Some(edit) = self.active_edit() {
+            edit.undo();
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(doc) = self.doc.as_mut() {
-            doc.edit.redo();
+        if let Some(edit) = self.active_edit() {
+            edit.redo();
         }
     }
 
@@ -562,7 +703,12 @@ impl State {
                 }
             }
             NameOp::Rename(old) => {
+                // File references in the database follow the rename.
+                if let Some(Err(e)) = self.store.as_ref().map(|store| store.rename_path(&old, &new)) {
+                    self.error(e);
+                }
                 self.moved(&old, &new);
+                self.reload_records();
                 self.rebuild_rows();
             }
         }
@@ -618,5 +764,220 @@ impl State {
             Err(e) => self.error(e),
         }
         self.rebuild_rows();
+    }
+
+    // ── Tasks and design blocks ────────────────────────────────────────────────────────────
+
+    /// The project database, created on the first write to it.
+    fn store_for_write(&mut self) -> Option<&Store> {
+        if self.store.is_none() {
+            let root = self.root.clone()?;
+            match Store::create(&root) {
+                Ok(store) => self.store = Some(store),
+                Err(e) => self.error(e),
+            }
+        }
+        self.store.as_ref()
+    }
+
+    /// Runs `f` on the database and shows its error; `None` when there was one.
+    fn db<T>(&mut self, f: impl FnOnce(&Store) -> Result<T, crate::store::StoreError>) -> Option<T> {
+        let done = f(self.store_for_write()?);
+        match done {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.error(e);
+                None
+            }
+        }
+    }
+
+    /// Re-reads the task and block lists and the links of the open records.
+    fn reload_records(&mut self) {
+        let (mut tasks, mut blocks, mut failed) = (Vec::new(), Vec::new(), None);
+        if let Some(store) = &self.store {
+            match (store.tasks(), store.blocks()) {
+                (Ok(t), Ok(b)) => (tasks, blocks) = (t, b),
+                (Err(e), _) | (_, Err(e)) => failed = Some(e.to_string()),
+            }
+            for draft in [&mut self.task_draft, &mut self.block_draft].into_iter().flatten() {
+                match store.linked(&draft.id) {
+                    Ok(links) => draft.links = links,
+                    Err(e) => failed = Some(e.to_string()),
+                }
+            }
+        }
+        (self.tasks, self.blocks) = (tasks, blocks);
+        if let Some(e) = failed {
+            self.error(e);
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.new_title = TextEdit::new("");
+    }
+
+    /// Creates a task or block (by the current section) titled as the "new" field says, and
+    /// opens it.
+    pub fn add_record(&mut self, tx: &mut Tx) {
+        let Some(kind) = self.tab.kind() else { return };
+        let title = self.new_title.text.clone();
+        if let Some(id) = self.create_record(kind, &title) {
+            self.new_title = TextEdit::new("");
+            self.request(Intent::Record(kind, id), tx);
+        }
+    }
+
+    /// Creates a task or block and returns its id; the first one creates the project database.
+    pub fn create_record(&mut self, kind: Kind, title: &str) -> Option<String> {
+        let id = self.db(|store| if kind == Kind::Task { store.add_task(title) } else { store.add_block(title) })?;
+        self.notice = None;
+        self.reload_records();
+        Some(id)
+    }
+
+    /// Opens a task or block for editing, replacing the open one without asking.
+    pub fn open_record(&mut self, kind: Kind, id: &str) {
+        let draft = match kind {
+            Kind::Task => self.tasks.iter().find(|t| t.id == id).map(|t| Draft::new(id, kind, &t.title, &t.notes_md, t.due_date.as_deref().unwrap_or(""))),
+            Kind::Block => self.blocks.iter().find(|b| b.id == id).map(|b| Draft::new(id, kind, &b.title, &b.body_md, &b.category)),
+            Kind::File => return,
+        };
+        if draft.is_some() {
+            *self.draft_slot(kind) = draft;
+            self.notice = None;
+            self.reload_records();
+        }
+    }
+
+    /// Explicit Save of the open task or block. Returns whether it is now saved.
+    pub fn save_record(&mut self, kind: Kind) -> bool {
+        let Some(draft) = self.draft(kind) else { return false };
+        if !draft.dirty() {
+            return true;
+        }
+        let (id, texts) = (draft.id.clone(), [draft.title.text.clone(), draft.body.text.clone(), draft.extra.text.clone()]);
+        let [title, body, extra] = texts.clone();
+        let saved = match kind {
+            Kind::Task => {
+                let Some(mut task) = self.tasks.iter().find(|t| t.id == id).cloned() else { return false };
+                (task.title, task.notes_md, task.due_date) = (title, body, Some(extra).filter(|d| !d.trim().is_empty()));
+                self.db(|store| store.save_task(&task)).is_some()
+            }
+            _ => {
+                let Some(mut block) = self.blocks.iter().find(|b| b.id == id).cloned() else { return false };
+                (block.title, block.body_md, block.category) = (title, body, extra);
+                self.db(|store| store.save_block(&block)).is_some()
+            }
+        };
+        if saved {
+            if let Some(draft) = self.draft_slot(kind).as_mut() {
+                draft.baseline = texts;
+            }
+            self.notice = Some(Notice::Info("Saved".to_string()));
+            self.reload_records();
+        }
+        saved
+    }
+
+    /// Writes a new status of a task or block at once; unsaved text edits stay in the editor.
+    pub fn set_status(&mut self, kind: Kind, id: &str, status: &str) {
+        let done = match kind {
+            Kind::Task => self.tasks.iter().find(|t| t.id == id).cloned().and_then(|mut task| {
+                task.status = status.to_string();
+                self.db(|store| store.save_task(&task))
+            }),
+            _ => self.blocks.iter().find(|b| b.id == id).cloned().and_then(|mut block| {
+                block.status = status.to_string();
+                self.db(|store| store.save_block(&block).map(|_| ()))
+            }),
+        };
+        if done.is_some() {
+            self.reload_records();
+        }
+    }
+
+    /// Writes a new priority (0 to 3) of a task at once.
+    pub fn set_priority(&mut self, id: &str, priority: i64) {
+        if let Some(mut task) = self.tasks.iter().find(|t| t.id == id).cloned() {
+            task.priority = priority;
+            if self.db(|store| store.save_task(&task)).is_some() {
+                self.reload_records();
+            }
+        }
+    }
+
+    pub fn ask_delete_record(&mut self, kind: Kind) {
+        if let (Some(draft), None) = (self.draft(kind), &self.prompt) {
+            self.prompt = Some(Prompt::DeleteRecord(kind, draft.id.clone()));
+        }
+    }
+
+    /// Delete prompt of a task or block: delete it with its links and versions.
+    pub fn delete_record_confirm(&mut self) {
+        let Some(Prompt::DeleteRecord(kind, id)) = self.prompt.take() else { return };
+        if self.db(|store| store.delete(&id)).is_some() {
+            if self.draft(kind).is_some_and(|d| d.id == id) {
+                *self.draft_slot(kind) = None;
+            }
+            self.notice = Some(Notice::Info("Deleted".to_string()));
+            self.reload_records();
+        }
+    }
+
+    /// The project file a link can be made to: the open document or image, else the selected
+    /// tree row when it is a file.
+    pub fn link_file_candidate(&self) -> Option<PathBuf> {
+        self.open_rel().map(Path::to_path_buf).or_else(|| self.selected.clone().filter(|rel| self.rows.iter().any(|r| &r.rel == rel && !r.is_dir)))
+    }
+
+    pub fn ask_link(&mut self) {
+        if self.tab.kind().and_then(|kind| self.draft(kind)).is_some() && self.prompt.is_none() {
+            self.prompt = Some(Prompt::Link);
+        }
+    }
+
+    /// Link prompt: link the open record of the current section to the entity `other`, or to
+    /// the project file `file`.
+    pub fn link_to(&mut self, other: Option<String>, file: Option<PathBuf>) {
+        if self.prompt.take() != Some(Prompt::Link) {
+            return;
+        }
+        let Some(id) = self.tab.kind().and_then(|kind| self.draft(kind)).map(|d| d.id.clone()) else { return };
+        let done = self.db(|store| {
+            let other = match (other, file) {
+                (Some(other), _) => other,
+                (None, Some(rel)) => store.file_ref(&rel)?,
+                (None, None) => return Ok(()),
+            };
+            store.link(&id, &other)
+        });
+        if done.is_some() {
+            self.reload_records();
+        }
+    }
+
+    /// Removes the link between the open record of the current section and `other`.
+    pub fn unlink(&mut self, other: &str) {
+        let Some(id) = self.tab.kind().and_then(|kind| self.draft(kind)).map(|d| d.id.clone()) else { return };
+        if self.db(|store| store.unlink(&id, other)).is_some() {
+            self.reload_records();
+        }
+    }
+
+    /// Goes to a linked task, block or file.
+    pub fn follow(&mut self, link: &Linked, tx: &mut Tx) {
+        match link.kind {
+            Kind::Task | Kind::Block => {
+                self.set_tab(if link.kind == Kind::Task { Tab::Tasks } else { Tab::Blocks });
+                self.request(Intent::Record(link.kind, link.id.clone()), tx);
+            }
+            Kind::File => {
+                self.set_tab(Tab::Files);
+                self.selected = Some(PathBuf::from(&link.title));
+                self.request(Intent::Open(PathBuf::from(&link.title)), tx);
+            }
+        }
     }
 }

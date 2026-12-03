@@ -1,0 +1,536 @@
+//! The project database: tasks, design blocks, file references and links between them.
+//!
+//! It is one SQLite file, `.cedarhub/cedarhub.db` inside the project root (user decision,
+//! 2026-12-03). It is created on the first write, never by just opening a folder. The SQL
+//! stays portable (text ids, text timestamps, no SQLite-only types) in case the data moves to
+//! a server database for two-person work.
+//!
+//! Every task, block and file reference is an `entity` with a stable id, so links survive
+//! renames. Block and task text is Markdown.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::workspace::Root;
+
+pub const DIR: &str = ".cedarhub";
+pub const FILE: &str = "cedarhub.db";
+
+const SCHEMA_VERSION: i64 = 1;
+const SCHEMA: &str = "
+CREATE TABLE entity (
+    id         TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL CHECK (kind IN ('task', 'block', 'file')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE block (
+    id       TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    title    TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    status   TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'review', 'final')),
+    body_md  TEXT NOT NULL DEFAULT '',
+    version  INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE block_version (
+    block_id   TEXT NOT NULL REFERENCES block (id) ON DELETE CASCADE,
+    version    INTEGER NOT NULL,
+    title      TEXT NOT NULL,
+    body_md    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (block_id, version)
+);
+CREATE TABLE task (
+    id       TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    title    TEXT NOT NULL,
+    status   TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'doing', 'done')),
+    notes_md TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 3),
+    due_date TEXT
+);
+CREATE TABLE file_ref (
+    id           TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE link (
+    from_id    TEXT NOT NULL REFERENCES entity (id) ON DELETE CASCADE,
+    to_id      TEXT NOT NULL REFERENCES entity (id) ON DELETE CASCADE,
+    relation   TEXT NOT NULL DEFAULT 'relates',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_id, to_id, relation),
+    CHECK (from_id <> to_id)
+);
+";
+
+/// SQL for the current UTC time as text, e.g. `2026-12-03T09:30:00Z`.
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// The database folder resolves outside the project root.
+    Outside(PathBuf),
+    /// The file was written by a newer CedarHub.
+    Newer(i64),
+    Invalid(String),
+    Io(std::io::Error),
+    Sql(rusqlite::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Outside(p) => write!(f, "{} is outside the project root", p.display()),
+            StoreError::Newer(v) => write!(f, "The project database is version {v}; this CedarHub knows up to {SCHEMA_VERSION}"),
+            StoreError::Invalid(why) => write!(f, "{why}"),
+            StoreError::Io(e) => write!(f, "Cannot open the project database: {e}"),
+            StoreError::Sql(e) => write!(f, "Project database error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> StoreError {
+        StoreError::Sql(e)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> StoreError {
+        StoreError::Io(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Task,
+    Block,
+    File,
+}
+
+impl Kind {
+    pub fn id(self) -> &'static str {
+        match self {
+            Kind::Task => "task",
+            Kind::Block => "block",
+            Kind::File => "file",
+        }
+    }
+
+    fn parse(s: &str) -> Kind {
+        match s {
+            "task" => Kind::Task,
+            "block" => Kind::Block,
+            _ => Kind::File,
+        }
+    }
+}
+
+pub const TASK_STATUSES: [(&str, &str); 3] = [("todo", "To do"), ("doing", "Doing"), ("done", "Done")];
+pub const BLOCK_STATUSES: [(&str, &str); 3] = [("draft", "Draft"), ("review", "Review"), ("final", "Final")];
+pub const PRIORITIES: [(i64, &str); 4] = [(0, "None"), (1, "Low"), (2, "Medium"), (3, "High")];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub notes_md: String,
+    pub priority: i64,
+    /// `YYYY-MM-DD`.
+    pub due_date: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub status: String,
+    pub body_md: String,
+    /// Grows by one each time the title or body is saved changed.
+    pub version: i64,
+}
+
+/// The other end of a link of one entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub id: String,
+    pub kind: Kind,
+    /// The task or block title, or the file path.
+    pub title: String,
+    pub relation: String,
+}
+
+/// Whether `s` is a calendar date written `YYYY-MM-DD`.
+pub fn valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !s.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return false;
+    }
+    let (y, m, d): (u32, u32, u32) = (s[..4].parse().unwrap_or(0), s[5..7].parse().unwrap_or(0), s[8..].parse().unwrap_or(0));
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&d)
+}
+
+fn check_title(title: &str) -> Result<&str> {
+    let title = title.trim();
+    if title.is_empty() { Err(StoreError::Invalid("Enter a title".to_string())) } else { Ok(title) }
+}
+
+fn one_of(value: &str, allowed: &[(&str, &str)]) -> Result<()> {
+    if allowed.iter().any(|(id, _)| *id == value) { Ok(()) } else { Err(StoreError::Invalid(format!("Unknown status {value}"))) }
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// The database path for `root`.
+    pub fn path(root: &Root) -> PathBuf {
+        root.path().join(DIR).join(FILE)
+    }
+
+    /// Opens the database of `root` when it exists; a project without one has no data yet.
+    pub fn open(root: &Root) -> Result<Option<Store>> {
+        if !Store::path(root).is_file() {
+            return Ok(None);
+        }
+        Store::open_at(root).map(Some)
+    }
+
+    /// Opens the database of `root`, creating `.cedarhub/cedarhub.db` when it is missing.
+    pub fn create(root: &Root) -> Result<Store> {
+        fs::create_dir_all(root.path().join(DIR))?;
+        Store::open_at(root)
+    }
+
+    fn open_at(root: &Root) -> Result<Store> {
+        // A `.cedarhub` that is a link out of the project must not receive the data.
+        let dir = fs::canonicalize(root.path().join(DIR))?;
+        if !dir.starts_with(root.path()) {
+            return Err(StoreError::Outside(PathBuf::from(DIR)));
+        }
+        Store::init(Connection::open(dir.join(FILE))?)
+    }
+
+    /// A database in memory, for tests.
+    pub fn in_memory() -> Result<Store> {
+        Store::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Store> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::Newer(version));
+        }
+        if version == 0 {
+            conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+        }
+        Ok(Store { conn })
+    }
+
+    fn new_entity(&self, kind: Kind) -> Result<String> {
+        let id = uuid::Uuid::now_v7().to_string();
+        self.conn.execute(&format!("INSERT INTO entity (id, kind, created_at, updated_at) VALUES (?1, ?2, {NOW}, {NOW})"), params![id, kind.id()])?;
+        Ok(id)
+    }
+
+    fn touch(&self, id: &str) -> Result<()> {
+        self.conn.execute(&format!("UPDATE entity SET updated_at = {NOW} WHERE id = ?1"), params![id])?;
+        Ok(())
+    }
+
+    /// Deletes a task, block or file reference with its versions and links.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM entity WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ── Tasks ──────────────────────────────────────────────────────────────────────────────
+
+    /// All tasks: open ones first, then by priority and creation.
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        let mut q = self.conn.prepare(
+            "SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date FROM task t JOIN entity e ON e.id = t.id
+             ORDER BY t.status = 'done', t.priority DESC, e.created_at, t.id",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(Task { id: r.get(0)?, title: r.get(1)?, status: r.get(2)?, notes_md: r.get(3)?, priority: r.get(4)?, due_date: r.get(5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_task(&self, title: &str) -> Result<String> {
+        let title = check_title(title)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(Kind::Task)?;
+        self.conn.execute("INSERT INTO task (id, title) VALUES (?1, ?2)", params![id, title])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Writes every field of `task`.
+    pub fn save_task(&self, task: &Task) -> Result<()> {
+        let title = check_title(&task.title)?;
+        one_of(&task.status, &TASK_STATUSES)?;
+        if !(0..=3).contains(&task.priority) {
+            return Err(StoreError::Invalid("Unknown priority".to_string()));
+        }
+        let due = task.due_date.as_deref().map(str::trim).filter(|d| !d.is_empty());
+        if due.is_some_and(|d| !valid_date(d)) {
+            return Err(StoreError::Invalid("Write the due date as YYYY-MM-DD".to_string()));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute(
+            "UPDATE task SET title = ?2, status = ?3, notes_md = ?4, priority = ?5, due_date = ?6 WHERE id = ?1",
+            params![task.id, title, task.status, task.notes_md, task.priority, due],
+        )?;
+        self.touch(&task.id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ── Design blocks ──────────────────────────────────────────────────────────────────────
+
+    /// All blocks by category, then title.
+    pub fn blocks(&self) -> Result<Vec<Block>> {
+        let mut q = self.conn.prepare("SELECT id, title, category, status, body_md, version FROM block ORDER BY lower(category), lower(title), id")?;
+        let rows = q.query_map([], |r| {
+            Ok(Block { id: r.get(0)?, title: r.get(1)?, category: r.get(2)?, status: r.get(3)?, body_md: r.get(4)?, version: r.get(5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_block(&self, title: &str) -> Result<String> {
+        let title = check_title(title)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(Kind::Block)?;
+        self.conn.execute("INSERT INTO block (id, title) VALUES (?1, ?2)", params![id, title])?;
+        self.conn.execute(&format!("INSERT INTO block_version (block_id, version, title, body_md, created_at) VALUES (?1, 1, ?2, '', {NOW})"), params![id, title])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Writes every field of `block` except its version, which grows by one (with a snapshot
+    /// in `block_version`) when the title or body changed. Returns the version now stored.
+    pub fn save_block(&self, block: &Block) -> Result<i64> {
+        let title = check_title(&block.title)?;
+        one_of(&block.status, &BLOCK_STATUSES)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let (old_title, old_body, version): (String, String, i64) =
+            self.conn.query_row("SELECT title, body_md, version FROM block WHERE id = ?1", params![block.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let version = if old_title != title || old_body != block.body_md { version + 1 } else { version };
+        self.conn.execute(
+            "UPDATE block SET title = ?2, category = ?3, status = ?4, body_md = ?5, version = ?6 WHERE id = ?1",
+            params![block.id, title, block.category.trim(), block.status, block.body_md, version],
+        )?;
+        self.conn.execute(
+            &format!("INSERT OR IGNORE INTO block_version (block_id, version, title, body_md, created_at) VALUES (?1, ?2, ?3, ?4, {NOW})"),
+            params![block.id, version, title, block.body_md],
+        )?;
+        self.touch(&block.id)?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// How many versions of the block are stored.
+    pub fn block_versions(&self, id: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT count(*) FROM block_version WHERE block_id = ?1", params![id], |r| r.get(0))?)
+    }
+
+    // ── Files and links ────────────────────────────────────────────────────────────────────
+
+    /// The id of the reference to the project file `rel`, created when there is none.
+    pub fn file_ref(&self, rel: &Path) -> Result<String> {
+        let path = rel.to_string_lossy();
+        if let Some(id) = self.conn.query_row("SELECT id FROM file_ref WHERE rel_path = ?1", params![path], |r| r.get(0)).optional()? {
+            return Ok(id);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(Kind::File)?;
+        self.conn.execute("INSERT INTO file_ref (id, rel_path) VALUES (?1, ?2)", params![id, path])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// The project path a file reference points to.
+    pub fn file_path(&self, id: &str) -> Result<Option<PathBuf>> {
+        Ok(self.conn.query_row("SELECT rel_path FROM file_ref WHERE id = ?1", params![id], |r| r.get::<_, String>(0)).optional()?.map(PathBuf::from))
+    }
+
+    /// Follows a rename of the file or folder `old` to `new`, so references keep pointing at
+    /// the same files. A reference already at a new path is left alone.
+    pub fn rename_path(&self, old: &Path, new: &Path) -> Result<()> {
+        let mut q = self.conn.prepare("SELECT id, rel_path FROM file_ref")?;
+        let refs: Vec<(String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (id, path) in refs {
+            if let Ok(rest) = Path::new(&path).strip_prefix(old) {
+                let moved = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+                self.conn.execute("UPDATE OR IGNORE file_ref SET rel_path = ?2 WHERE id = ?1", params![id, moved.to_string_lossy()])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Links two entities. Links have no direction for the user: one pair is stored once.
+    pub fn link(&self, a: &str, b: &str) -> Result<()> {
+        if a == b {
+            return Err(StoreError::Invalid("An item cannot link to itself".to_string()));
+        }
+        let (from, to) = if a < b { (a, b) } else { (b, a) };
+        self.conn.execute(&format!("INSERT OR IGNORE INTO link (from_id, to_id, relation, created_at) VALUES (?1, ?2, 'relates', {NOW})"), params![from, to])?;
+        Ok(())
+    }
+
+    pub fn unlink(&self, a: &str, b: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM link WHERE (from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1)", params![a, b])?;
+        Ok(())
+    }
+
+    /// Everything linked to `id`: blocks, then tasks, then files, by title.
+    pub fn linked(&self, id: &str) -> Result<Vec<Linked>> {
+        let mut q = self.conn.prepare(
+            "SELECT e.id, e.kind, coalesce(b.title, t.title, f.rel_path), l.relation
+             FROM link l
+             JOIN entity e ON e.id = CASE WHEN l.from_id = ?1 THEN l.to_id ELSE l.from_id END
+             LEFT JOIN block b ON b.id = e.id LEFT JOIN task t ON t.id = e.id LEFT JOIN file_ref f ON f.id = e.id
+             WHERE l.from_id = ?1 OR l.to_id = ?1
+             ORDER BY e.kind, lower(coalesce(b.title, t.title, f.rel_path)), e.id",
+        )?;
+        let rows = q.query_map(params![id], |r| Ok(Linked { id: r.get(0)?, kind: Kind::parse(&r.get::<_, String>(1)?), title: r.get(2)?, relation: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasks_round_trip_and_validate() {
+        let s = Store::in_memory().unwrap();
+        assert!(matches!(s.add_task("  "), Err(StoreError::Invalid(_))));
+        let a = s.add_task("  Record wind ").unwrap();
+        let b = s.add_task("Fix gate").unwrap();
+        let mut task = s.tasks().unwrap().into_iter().find(|t| t.id == b).unwrap();
+        assert_eq!((task.title.as_str(), task.status.as_str(), task.priority, &task.due_date), ("Fix gate", "todo", 0, &None));
+
+        task.priority = 3;
+        task.notes_md = "- **now**".to_string();
+        task.due_date = Some("2027-02-28".to_string());
+        s.save_task(&task).unwrap();
+        assert_eq!(s.tasks().unwrap()[0], task, "the high priority task comes first");
+
+        let mut done = s.tasks().unwrap().into_iter().find(|t| t.id == a).unwrap();
+        assert_eq!(done.title, "Record wind");
+        done.status = "done".to_string();
+        s.save_task(&done).unwrap();
+        assert_eq!(s.tasks().unwrap().last().unwrap().id, a, "done tasks go last");
+
+        for (field, bad) in [("due", "2027-02-30"), ("due", "tomorrow"), ("status", "paused"), ("title", " ")] {
+            let mut t = task.clone();
+            match field {
+                "due" => t.due_date = Some(bad.to_string()),
+                "status" => t.status = bad.to_string(),
+                _ => t.title = bad.to_string(),
+            }
+            assert!(matches!(s.save_task(&t), Err(StoreError::Invalid(_))), "{field} {bad}");
+        }
+        assert_eq!(s.tasks().unwrap()[0], task, "a refused save changes nothing");
+        assert!(valid_date("2028-02-29") && !valid_date("2027-02-29") && !valid_date("2027-13-01") && !valid_date("27-1-1"));
+    }
+
+    #[test]
+    fn blocks_keep_a_version_for_every_content_change() {
+        let s = Store::in_memory().unwrap();
+        let id = s.add_block("Controls").unwrap();
+        let mut block = s.blocks().unwrap().remove(0);
+        assert_eq!((block.version, block.status.as_str()), (1, "draft"));
+
+        // Status and category are not content: no new version.
+        block.status = "review".to_string();
+        block.category = "controls".to_string();
+        assert_eq!(s.save_block(&block).unwrap(), 1);
+        block.body_md = "# Controls\n\nWASD".to_string();
+        assert_eq!(s.save_block(&block).unwrap(), 2);
+        assert_eq!(s.save_block(&block).unwrap(), 2, "saving unchanged content keeps the version");
+        block.title = "Movement".to_string();
+        assert_eq!(s.save_block(&block).unwrap(), 3);
+        assert_eq!(s.block_versions(&id).unwrap(), 3);
+        let stored = s.blocks().unwrap().remove(0);
+        assert_eq!((stored.title.as_str(), stored.category.as_str(), stored.status.as_str(), stored.version), ("Movement", "controls", "review", 3));
+    }
+
+    #[test]
+    fn links_join_tasks_blocks_and_files_and_follow_renames() {
+        let s = Store::in_memory().unwrap();
+        let task = s.add_task("Record wind").unwrap();
+        let block = s.add_block("Audio").unwrap();
+        let file = s.file_ref(Path::new("notes/relay.md")).unwrap();
+        assert_eq!(s.file_ref(Path::new("notes/relay.md")).unwrap(), file, "one reference per path");
+        s.link(&task, &block).unwrap();
+        s.link(&block, &task).unwrap();
+        s.link(&task, &file).unwrap();
+        assert!(matches!(s.link(&task, &task), Err(StoreError::Invalid(_))));
+
+        let of_task: Vec<_> = s.linked(&task).unwrap().into_iter().map(|l| (l.kind, l.title)).collect();
+        assert_eq!(of_task, [(Kind::Block, "Audio".to_string()), (Kind::File, "notes/relay.md".to_string())]);
+        assert_eq!(s.linked(&block).unwrap().len(), 1, "a pair is linked once, seen from both ends");
+
+        s.rename_path(Path::new("notes"), Path::new("field")).unwrap();
+        assert_eq!(s.file_path(&file).unwrap(), Some(PathBuf::from("field/relay.md")));
+        assert_eq!(s.linked(&task).unwrap()[1].title, "field/relay.md");
+
+        s.unlink(&block, &task).unwrap();
+        assert_eq!(s.linked(&block).unwrap(), []);
+        s.delete(&task).unwrap();
+        assert_eq!(s.linked(&file).unwrap(), [], "deleting an entity removes its links");
+        assert_eq!(s.tasks().unwrap(), []);
+    }
+
+    #[test]
+    fn the_database_lives_in_the_project_and_is_created_on_demand() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("project")).unwrap();
+        let root = Root::open(&tmp.path().join("project")).unwrap();
+        assert!(Store::open(&root).unwrap().is_none());
+        assert!(!root.path().join(DIR).exists(), "opening a project creates nothing");
+
+        let id = Store::create(&root).unwrap().add_block("Controls").unwrap();
+        assert!(Store::path(&root).is_file());
+        let again = Store::open(&root).unwrap().expect("the database is found again");
+        assert_eq!(again.blocks().unwrap()[0].id, id);
+        again.conn.pragma_update(None, "user_version", 99).unwrap();
+        drop(again);
+        assert!(matches!(Store::open(&root), Err(StoreError::Newer(99))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_folder_linked_out_of_the_project_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("project")).unwrap();
+        fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+        let root = Root::open(&tmp.path().join("project")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), root.path().join(DIR)).unwrap();
+        assert!(matches!(Store::create(&root), Err(StoreError::Outside(_))));
+        assert!(!tmp.path().join("elsewhere").join(FILE).exists());
+    }
+}

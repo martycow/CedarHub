@@ -5,7 +5,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
-- **Stage 2 has started:** files and folders can be created, renamed and deleted from the project tree, and images open in a viewer and show inside Markdown documents.
+- **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
 
@@ -17,9 +17,9 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 40 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 49 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`; `tasks` and `blocks` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -40,11 +40,19 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width` and `last_root`. The Settings button in the top bar edits smoothing and heading sizes. `CEDARHUB_CONFIG_DIR` overrides the directory.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
 
+## Tasks, design blocks and links (Stage 2)
+
+- **Storage (user decision, 2026-12-03):** one SQLite file, `.cedarhub/cedarhub.db`, inside the project folder (`rusqlite`, bundled SQLite). It is created by the first task or block, never by just opening a folder, and refused when `.cedarhub` is a link out of the project. The schema (`src/store.rs`) is portable SQL: `entity` (stable UUID, kind), `task`, `block`, `block_version`, `file_ref`, `link`; `PRAGMA user_version` is the schema version.
+- **Tasks:** title, status (to do / doing / done), priority (none to high), due date (`YYYY-MM-DD`), Markdown notes. The box in the list marks a task done.
+- **Design blocks:** title, category, status (draft / review / final), Markdown body. Every save that changes the title or body stores a new version in `block_version` (not shown in the UI yet).
+- **Editing:** the notes / body use the same live preview, formatting toolbar and Undo / Redo as Markdown files. Title, text and due date / category are saved by Save (`Cmd+S`); leaving a record with unsaved text asks Save / Discard / Cancel. Status and priority are written when picked. Deleting a record asks first and cannot be undone.
+- **Links:** "+ Link" joins the open task or block to another task or block, or to the file open (or selected) in Files. A link shows on both sides and leads to the other side. File references follow renames done in the project tree; a file renamed outside CedarHub keeps a stale path (`content_hash` is reserved for finding it again).
+
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files screen).
-- `tests/stage1.rs`: acceptance tests driven through a headless Rune runtime.
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`: core logic, no UI.
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks and Blocks screens).
+- `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
 ## CedarHub ≠ Cedar Station
 

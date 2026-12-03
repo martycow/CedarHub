@@ -1,9 +1,10 @@
-//! Stage 1 acceptance criteria (docs/PLAN.md), driven headlessly against a temp fixture.
+//! Acceptance tests (docs/PLAN.md, Stage 1 and Stage 2), driven headlessly against a temp fixture.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cedarhub::app::{Intent, NameOp, Notice, Prompt, State};
+use cedarhub::app::{Intent, NameOp, Notice, Prompt, State, Tab};
+use cedarhub::store::{Kind, Store};
 use cedarhub::settings::{Settings, Smoothing};
 use cedarhub::ui::view::path_key;
 use rune::{Env, FontSmoothing, Ime, Key, KeyEvent, Mods, Runtime};
@@ -585,4 +586,171 @@ fn images_open_in_the_viewer_and_show_in_the_live_preview() {
     assert!(s.inline_image(doc, "https://example.com/a.png").is_none(), "nothing is fetched from the web");
     assert!(s.inline_image(doc, "../other.txt").is_none());
     assert!(!f.rt.state.dirty());
+}
+
+impl Fixture {
+    /// Types `title` into the "new task / block" field of the current section and adds it.
+    fn add(&mut self, title: &str) -> String {
+        self.click("record-new");
+        self.enter(title);
+        self.click("record-add");
+        let s = &self.rt.state;
+        let kind = s.tab.kind().unwrap();
+        s.draft(kind).map(|d| d.id.clone()).expect("the new record opens")
+    }
+    fn set_field(&mut self, key: &str, text: &str) {
+        self.click(key);
+        self.cmd('a');
+        self.enter(text);
+    }
+    fn db(&self) -> Store {
+        let root = cedarhub::workspace::Root::open(&self.root()).unwrap();
+        Store::open(&root).unwrap().expect("the project database exists")
+    }
+}
+
+#[test]
+fn the_project_database_appears_with_the_first_record_only() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    assert_eq!(f.rt.state.tab, Tab::Tasks);
+    f.click("tab:Blocks");
+    f.click("tab:Files");
+    assert!(!f.root().join(".cedarhub").exists(), "browsing creates no database");
+
+    f.click("tab:Tasks");
+    f.click("record-add");
+    assert!(f.error().unwrap().contains("Enter a title"));
+    assert!(f.rt.state.tasks.is_empty());
+    f.add("Record wind");
+    assert!(f.root().join(".cedarhub/cedarhub.db").is_file());
+    assert_eq!(f.db().tasks().unwrap()[0].title, "Record wind");
+    f.click("tab:Files");
+    assert!(f.rt.find(&path_key("tree", Path::new(".cedarhub"))).is_none(), "the database folder is hidden in the tree");
+}
+
+#[test]
+fn tasks_are_edited_saved_explicitly_and_checked_off() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    let wind = f.add("Record wind");
+    let gate = f.add("Sketch the gate");
+    assert_eq!(f.rt.state.tasks.len(), 2);
+
+    // Text fields wait for Save; status and priority are written when picked.
+    f.set_field("record-title", "Sketch the north gate");
+    f.set_field("record-extra", "2027-02-30");
+    f.click("record-body");
+    f.enter("ink");
+    f.click("format:bold");
+    assert!(f.rt.state.dirty());
+    assert_eq!(f.db().tasks().unwrap().iter().find(|t| t.id == gate).unwrap().title, "Sketch the gate", "typing writes nothing");
+    f.click("record-save");
+    assert!(f.error().unwrap().contains("YYYY-MM-DD"), "a wrong date is refused");
+    assert!(f.rt.state.dirty());
+    f.set_field("record-extra", "2027-02-28");
+    f.cmd('s');
+    assert!(!f.rt.state.dirty());
+    f.click("priority:3");
+    f.click("status:doing");
+    let saved = f.db().tasks().unwrap().into_iter().find(|t| t.id == gate).unwrap();
+    assert_eq!((saved.title.as_str(), saved.due_date.as_deref(), saved.priority, saved.status.as_str()), ("Sketch the north gate", Some("2027-02-28"), 3, "doing"));
+    assert!(saved.notes_md.contains("ink") && saved.notes_md.contains("****"), "{:?}", saved.notes_md);
+
+    // The box in the list marks a task done and back.
+    f.click(&format!("task-check:{wind}"));
+    assert_eq!(f.db().tasks().unwrap().iter().find(|t| t.id == wind).unwrap().status, "done");
+    assert_eq!(f.rt.state.tasks.last().unwrap().id, wind, "done tasks sink to the end");
+    f.click(&format!("task-check:{wind}"));
+    assert_eq!(f.db().tasks().unwrap().iter().find(|t| t.id == wind).unwrap().status, "todo");
+
+    // Leaving a task with unsaved text asks first.
+    f.set_field("record-title", "Draft title");
+    f.click(&format!("record:{wind}"));
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(Intent::Record(Kind::Task, wind.clone()))));
+    f.click("prompt-discard");
+    assert_eq!(f.rt.state.draft(Kind::Task).unwrap().id, wind);
+    assert_eq!(f.db().tasks().unwrap().iter().find(|t| t.id == gate).unwrap().title, "Sketch the north gate");
+
+    f.click("record-delete");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::DeleteRecord(Kind::Task, wind.clone())));
+    f.click("prompt-cancel");
+    assert_eq!(f.db().tasks().unwrap().len(), 2);
+    f.click("record-delete");
+    f.click("prompt-delete");
+    assert_eq!(f.db().tasks().unwrap().len(), 1);
+    assert!(f.rt.state.draft(Kind::Task).is_none());
+}
+
+#[test]
+fn blocks_keep_versions_and_closing_asks_about_unsaved_records() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let id = f.add("Controls");
+    f.set_field("record-extra", "controls");
+    f.click("record-body");
+    f.enter("# Controls\n\nWASD");
+    f.cmd('s');
+    let block = f.db().blocks().unwrap().remove(0);
+    assert_eq!((block.category.as_str(), block.body_md.as_str(), block.version), ("controls", "# Controls\n\nWASD", 2));
+    f.click("status:final");
+    assert_eq!(f.db().blocks().unwrap()[0].status, "final");
+    assert_eq!(f.db().block_versions(&id).unwrap(), 2, "a status change is not a new version");
+
+    f.set_field("record-title", "Movement");
+    f.rt.update(|s, tx| s.request(Intent::Close, tx));
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(Intent::Close)));
+    f.click("prompt-cancel");
+    // A dirty block does not stand in the way of opening a file.
+    f.click("tab:Files");
+    f.click_path("other.txt");
+    assert_eq!((f.rt.state.prompt.clone(), f.doc_text()), (None, "other".to_string()));
+    f.click("tab:Blocks");
+    f.cmd('s');
+    let block = f.db().blocks().unwrap().remove(0);
+    assert_eq!((block.title.as_str(), block.version), ("Movement", 3));
+}
+
+#[test]
+fn links_join_tasks_blocks_and_files_and_follow_a_rename() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let block = f.add("Audio");
+    f.click("tab:Tasks");
+    let task = f.add("Record wind");
+    f.click("tab:Files");
+    f.open_relay();
+    f.click("tab:Tasks");
+
+    f.click("link-add");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Link));
+    f.click(&format!("pick:{block}"));
+    f.click("link-add");
+    assert!(f.rt.find(&format!("pick:{block}")).is_none(), "what is linked already is not offered again");
+    f.click("pick-file");
+    let titles = |f: &Fixture| f.rt.state.draft(Kind::Task).unwrap().links.iter().map(|l| l.title.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&f), ["Audio", "notes/relay.md"]);
+
+    // A file renamed in the tree keeps its link.
+    f.click("tab:Files");
+    f.click("tree-rename");
+    f.rt.update(|s, _| s.name_edit = rune::TextEdit::new("tower.md"));
+    f.rt.frame(0.0);
+    f.click("name-ok");
+    f.click("tab:Tasks");
+    assert_eq!(titles(&f), ["Audio", "notes/tower.md"]);
+
+    // A link leads to the other side, where the same link shows back.
+    f.click(&format!("link:{block}"));
+    assert_eq!(f.rt.state.tab, Tab::Blocks);
+    let back = &f.rt.state.draft(Kind::Block).unwrap().links;
+    assert_eq!((back.len(), back[0].id.as_str()), (1, task.as_str()));
+    f.click(&format!("unlink:{task}"));
+    assert!(f.rt.state.draft(Kind::Block).unwrap().links.is_empty());
+    f.click("tab:Tasks");
+    let file = f.rt.state.draft(Kind::Task).unwrap().links[0].id.clone();
+    f.click(&format!("link:{file}"));
+    assert_eq!(f.rt.state.tab, Tab::Files);
+    assert_eq!(f.rt.state.doc.as_ref().unwrap().rel, Path::new("notes/tower.md"));
 }

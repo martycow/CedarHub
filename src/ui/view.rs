@@ -6,8 +6,9 @@ use rune::{Color, Cursor, Cx, Drag, El, ImageFilter, Key, KeyEvent, LineFill, Ph
 
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
-use crate::app::{Asset, Doc, Intent, NameOp, Notice, Prompt, Row, State};
-use crate::markdown::{self, Format, Kind};
+use crate::app::{Asset, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::store::{self, Kind};
+use crate::markdown::{self, Format, Kind as Mark};
 use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WIDTH};
 
 /// An element key for a project path: path separators would read as key nesting.
@@ -73,35 +74,49 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(settings)
 }
 
-fn tabs(t: &Theme) -> El {
-    let entries: [(&str, &str, (f32, f32), bool); 4] = [
-        ("Files", icons::FILE, (11.0, 10.0), true),
-        ("Assets", icons::ASSETS, (11.0, 8.0), false),
-        ("Blocks", icons::BLOCKS, (11.0, 7.0), false),
-        ("Documents", icons::FILE, (11.0, 10.0), false),
+/// A tab of the top strip: label, icon, icon size, and the screen it opens (none yet: disabled).
+type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
+
+fn tabs(s: &State, t: &Theme) -> El {
+    let entries: [TabEntry; 5] = [
+        ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
+        ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
+        ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
+        ("Assets", icons::ASSETS, (11.0, 8.0), None),
+        ("Documents", icons::FILE, (11.0, 10.0), None),
     ];
-    let mut bar = row().role("tablist").label("Sections").w_full().h(44.0).px(11.0).fill(t.panel)
+    let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
         .border_sides([0.0, 0.0, 2.0, 0.0], t.line);
-    for (name, path, grid, on) in entries {
-        let color = if on { t.text } else { t.line_dim };
-        // Only Files exists in Stage 1; the other sections are shown disabled.
-        bar = bar.child(row().key(format!("tab:{name}")).role("tab").label(name).checked(on).disabled(!on).focusable(on)
+    for (name, path, grid, tab) in entries {
+        let on = tab == Some(s.tab);
+        let color = if on { t.text } else if tab.is_some() { t.muted } else { t.line_dim };
+        // Sections that do not exist yet are shown disabled.
+        let mut item = row().key(format!("tab:{name}")).role("tab").label(name).checked(on).disabled(tab.is_none()).focusable(tab.is_some())
             .h(44.0).px(22.0).gap(11.0).items_center()
             .border_sides([0.0, 0.0, if on { 4.0 } else { 0.0 }, 0.0], t.accent_hi)
             .focus_ring(2.0, -4.0, t.focus)
             .child(icon(path, grid, 2.0, color))
-            .child(text(name).font(t.body).color(color)));
+            .child(text(name).font(t.body).color(color));
+        if let Some(tab) = tab {
+            item = item.on_press(move |s: &mut State| s.set_tab(tab));
+        }
+        bar = bar.child(item);
     }
     bar
 }
 
-fn page_header(t: &Theme) -> El {
+fn page_header(s: &State, t: &Theme) -> El {
     let sizes = [2.0, 3.0, 2.0, 4.0, 3.0, 5.0, 3.0, 2.0, 4.0, 6.0, 3.0, 4.0, 2.0, 5.0, 3.0];
     let ridge = row().items_end().a11y_hidden()
         .children(sizes.into_iter().enumerate().map(|(i, k)| icon(icons::TREE, (11.0, 8.0), k, t.ridge[i % 2]).ml(-k)));
+    let (title, mark) = match s.tab {
+        Tab::Files => ("Project files", icon(icons::FOLDER_OUTLINE, (11.0, 8.0), 3.0, t.title)),
+        Tab::Tasks => ("Tasks", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
+        Tab::Blocks => ("Design blocks", icon(icons::BLOCKS, (11.0, 7.0), 3.0, t.title)),
+    };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
-        .child(icon(icons::FOLDER_OUTLINE, (11.0, 8.0), 3.0, t.title))
-        .child(text("Project files").font(t.display).color(t.title))
+        .child(mark)
+        .child(text(title).key("page-title").font(t.display).color(t.title))
         .child(spacer())
         .child(col().h_full().justify_end().child(ridge))
 }
@@ -280,7 +295,7 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         })
         // Return in a field without `on_submit` goes to the default button; an editor types a newline.
         .on_submit(|s: &mut State, _| if let Some(doc) = s.doc.as_mut() { doc.edit.insert("\n") });
-    let field = if live_preview(&doc.name, &doc.edit) { decorated(field, doc, t, s) } else { field };
+    let field = if live_preview(&doc.name, &doc.edit) { decorated(field, &doc.edit, &doc.rel, t, s) } else { field };
     let tools = s.can_format();
     // Room under the last line, so the floating toolbar never hides it.
     let viewport = col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
@@ -341,8 +356,9 @@ pub fn live_preview(name: &str, edit: &TextEdit) -> bool {
 
 /// Styles the Markdown source in `field` in place: the text stays the raw source, and
 /// headings, markers, emphasis, code, quotes and images are drawn over it.
-fn decorated(mut field: El, doc: &Doc, t: &Theme, s: &State) -> El {
-    let (edit, settings) = (&doc.edit, &s.settings);
+/// Images are looked up relative to the folder of `base`, a path in the project.
+fn decorated(mut field: El, edit: &TextEdit, base: &Path, t: &Theme, s: &State) -> El {
+    let settings = &s.settings;
     let src = &edit.text;
     let mut spans = Vec::new();
     let mut fills = Vec::new();
@@ -356,29 +372,29 @@ fn decorated(mut field: El, doc: &Doc, t: &Theme, s: &State) -> El {
     for d in markdown::decorate(src) {
         let (a, b) = (d.range.start, d.range.end);
         match d.kind {
-            Kind::Heading(1) => spans.push(Span::new(a, b).size(h1)),
-            Kind::Heading(2) => spans.push(Span::new(a, b).size(h2)),
-            Kind::Heading(_) => spans.push(Span::new(a, b).color(t.accent)),
+            Mark::Heading(1) => spans.push(Span::new(a, b).size(h1)),
+            Mark::Heading(2) => spans.push(Span::new(a, b).size(h2)),
+            Mark::Heading(_) => spans.push(Span::new(a, b).color(t.accent)),
             // A marker made of `#` only is a heading's: `#` and `##` grow with their heading.
-            Kind::Marker => match (b - a, src[a..b].bytes().all(|c| c == b'#')) {
+            Mark::Marker => match (b - a, src[a..b].bytes().all(|c| c == b'#')) {
                 (1, true) => spans.push(Span::new(a, b).size(h1).color(t.ink_muted)),
                 (2, true) => spans.push(Span::new(a, b).size(h2).color(t.ink_muted)),
                 _ => spans.push(Span::new(a, b).color(t.ink_muted)),
             },
-            Kind::Bullet => {
+            Mark::Bullet => {
                 field = field.replace_range(a..b, "\u{25A0}");
                 spans.push(Span::new(a, b).color(t.accent));
             }
-            Kind::Strong => spans.push(Span::new(a, b).color(t.accent)),
-            Kind::Emphasis | Kind::Link => spans.push(Span::new(a, b).underline(t.ink)),
-            Kind::Code => field = field.span_box(a..b, SpanBox::new().bg(t.paper_line).radius(0.0)),
-            Kind::CodeLine => fills.push(LineFill::new(a, b).bg(t.paper_inset).radius(0.0)),
-            Kind::Quote => fills.push(LineFill::new(a, b).left_bar(2.0, t.accent)),
-            Kind::Image { alt } => {
+            Mark::Strong => spans.push(Span::new(a, b).color(t.accent)),
+            Mark::Emphasis | Mark::Link => spans.push(Span::new(a, b).underline(t.ink)),
+            Mark::Code => field = field.span_box(a..b, SpanBox::new().bg(t.paper_line).radius(0.0)),
+            Mark::CodeLine => fills.push(LineFill::new(a, b).bg(t.paper_inset).radius(0.0)),
+            Mark::Quote => fills.push(LineFill::new(a, b).left_bar(2.0, t.accent)),
+            Mark::Image { alt } => {
                 // `![alt](target)`: the target follows the alt text and `](`.
                 let target = src[alt.end + 2..b].trim_end().trim_end_matches(')');
                 let target = target.split_once(" \"").map_or(target, |(path, _title)| path);
-                if let Some(image) = s.inline_image(&doc.rel, target)
+                if let Some(image) = s.inline_image(base, target)
                     && let Some([w, h]) = image.size().filter(|[w, h]| *w > 0 && *h > 0)
                 {
                     // At most 594 x 330 pt, keeping the shape; small pixel art is not blurred.
@@ -418,7 +434,14 @@ fn status_bar(s: &State, t: &Theme) -> El {
     let sep = || text("|").font(t.body).color(t.line_dim);
     let mut bar = row().key("status").w_full().h(33.0).px(22.0).gap(16.0).items_center().fill(t.bar)
         .border_sides([2.0, 0.0, 0.0, 0.0], t.bar_line);
-    if let Some(doc) = &s.doc {
+    if let Some(kind) = s.tab.kind() {
+        let summary = match kind {
+            Kind::Task => format!("{} tasks, {} open", s.tasks.len(), s.tasks.iter().filter(|t| t.status != "done").count()),
+            _ => format!("{} blocks", s.blocks.len()),
+        };
+        bar = bar.child(text(summary).key("record-count").font(t.body).color(t.muted));
+    }
+    if let Some(doc) = s.doc.as_ref().filter(|_| s.tab == Tab::Files) {
         let (tag, kind) = file_kind(&doc.name);
         bar = bar
             .child(el().px(4.0).py(3.0).border(2.0, t.muted).child(text(tag).font(t.small).color(t.muted)))
@@ -431,7 +454,7 @@ fn status_bar(s: &State, t: &Theme) -> El {
             bar = bar.child(sep()).child(text("Live preview").key("live-preview").font(t.body).color(t.muted));
         }
     }
-    if let Some(asset) = &s.asset {
+    if let Some(asset) = s.asset.as_ref().filter(|_| s.tab == Tab::Files) {
         let (tag, _) = file_kind(&asset.name);
         bar = bar
             .child(el().px(4.0).py(3.0).border(2.0, t.muted).child(text(tag).font(t.small).color(t.muted)))
@@ -450,7 +473,7 @@ fn status_bar(s: &State, t: &Theme) -> El {
     if let Some(root) = &s.root {
         bar = bar.child(text(root.path().display().to_string()).font(t.body).color(t.line_dim).truncate_head());
     }
-    if let Some(doc) = &s.doc {
+    if let Some(doc) = s.doc.as_ref().filter(|_| s.tab == Tab::Files) {
         let line = doc.edit.line_of_byte(doc.edit.focus);
         let col = doc.edit.text[doc.edit.line_range(line).start..doc.edit.focus.min(doc.edit.text.len())].chars().count();
         bar = bar.child(text(format!("Ln {}, Col {}", line + 1, col + 1)).key("caret-pos").font(t.body).color(t.muted));
@@ -491,9 +514,26 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if let Prompt::Name(op) = prompt {
         return name_dialog(s, t, op);
     }
+    if *prompt == Prompt::Link {
+        return link_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link => unreachable!("handled above"),
+        Prompt::DeleteRecord(kind, id) => {
+            let (what, title) = match kind {
+                Kind::Task => ("task", s.tasks.iter().find(|t| &t.id == id).map(|t| t.title.clone())),
+                _ => ("block", s.blocks.iter().find(|b| &b.id == id).map(|b| b.title.clone())),
+            };
+            (
+                "Delete",
+                format!("Delete the {what} \"{}\" with its links? This cannot be undone.", title.unwrap_or_default()),
+                row().gap(16.0)
+                    .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                    .child(spacer())
+                    .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_record_confirm())),
+            )
+        }
         Prompt::Delete(rel) => {
             let is_dir = s.rows.iter().any(|r| &r.rel == rel && r.is_dir);
             let how = if s.delete == crate::workspace::Delete::Trash { "It moves to the Trash." } else { "This cannot be undone." };
@@ -510,9 +550,20 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                     .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_confirm())),
             )
         }
-        Prompt::Unsaved(_) => (
+        Prompt::Unsaved(intent) => (
             "Unsaved changes",
-            format!("{name} has unsaved changes."),
+            match intent {
+                Intent::Open(_) => format!("{name} has unsaved changes."),
+                Intent::Record(kind, _) => format!("\"{}\" has unsaved changes.", s.draft(*kind).map(|d| d.title.text.clone()).unwrap_or_default()),
+                _ => {
+                    let mut dirty = Vec::new();
+                    if s.doc_dirty() {
+                        dirty.push(name.clone());
+                    }
+                    dirty.extend([Kind::Task, Kind::Block].into_iter().filter_map(|k| s.draft(k)).filter(|d| d.dirty()).map(|d| format!("\"{}\"", d.title.text)));
+                    format!("Unsaved changes in {}.", dirty.join(", "))
+                }
+            },
             row().gap(16.0)
                 .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
                 .child(spacer())
@@ -582,18 +633,263 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+// ── Tasks and design blocks ─────────────────────────────────────────────────────────────────
+
+/// A text field of the open record of `kind`: 0 title, 1 body, 2 due date or category.
+fn draft_field(s: &mut State, kind: Kind, which: usize) -> &mut TextEdit {
+    let draft = if kind == Kind::Task { s.task_draft.as_mut() } else { s.block_draft.as_mut() };
+    match (draft, which) {
+        (Some(d), 0) => &mut d.title,
+        (Some(d), 1) => &mut d.body,
+        (Some(d), _) => &mut d.extra,
+        (None, _) => &mut s.scratch,
+    }
+}
+
+/// A one-line text field in a box, on paper or on a panel.
+fn boxed_input(t: &Theme, edit: &TextEdit, key: &str, label: &str, hint: &str) -> El {
+    text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).placeholder(hint.to_string(), t.ink_muted)
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+}
+
+fn in_box(t: &Theme, field: El) -> El {
+    el().px(8.0).py(5.0).min_w(0.0).fill(t.paper_inset).border(2.0, t.ink_muted).child(field)
+}
+
+/// A small tag: a status or a kind letter.
+fn tag(t: &Theme, label: &str, color: Color) -> El {
+    el().px(4.0).py(3.0).border(2.0, color).child(text(label.to_uppercase()).font(t.small).color(color))
+}
+
+/// The list of tasks or blocks, with the field that adds one.
+fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
+    let (heading, hint) = if kind == Kind::Task { ("TASKS", "New task") } else { ("DESIGN BLOCKS", "New block") };
+    let open = s.draft(kind).map(|d| d.id.as_str());
+    let field = boxed_input(t, &s.new_title, "record-new", hint, hint)
+        .on_edit(|s: &mut State| &mut s.new_title)
+        .on_submit(|s: &mut State, tx| s.add_record(tx));
+    let add = row().w_full().gap(4.0).pt(8.0).items_center()
+        .child(el().grow(1.0).min_w(0.0).px(8.0).py(5.0).fill(t.paper).border(2.0, t.muted).child(field))
+        .child(small_button(t, "record-add".to_string(), "+", "Add (Return)").on_press_tx(|s: &mut State, tx| s.add_record(tx)));
+    let frame = |id: &str, inner: El| {
+        let here = open == Some(id);
+        inner.w_full().items_center()
+            .border(2.0, if here { t.focus } else { t.focus.alpha(0.0) })
+            .fill(if here { t.selected } else { t.panel })
+    };
+    let main = |id: &str, title: &str, dim: bool| {
+        let id = id.to_string();
+        row().key(format!("record:{id}")).role("button").label(title.to_string()).focusable(true)
+            .grow(1.0).min_w(0.0).h(33.0).px(6.0).gap(8.0).items_center()
+            .hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(text(title.to_string()).font(t.body).color(if dim { t.line } else { t.text }).truncate())
+            .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(kind, id.clone()), tx))
+    };
+    let mut list = col().key("record-list").role("list").label(heading).w_full().gap(4.0).padding(4.0);
+    if s.root.is_none() {
+        list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
+    } else if kind == Kind::Task {
+        if s.tasks.is_empty() {
+            list = list.child(text("No tasks yet.").font(t.body).color(t.muted));
+        }
+        for task in &s.tasks {
+            let done = task.status == "done";
+            let (id, next) = (task.id.clone(), if done { "todo" } else { "done" });
+            let mark = match task.status.as_str() {
+                "done" => "x",
+                "doing" => "~",
+                _ => "",
+            };
+            let check = el().key(format!("task-check:{}", task.id)).role("checkbox").label(format!("Done: {}", task.title)).checked(done).focusable(true)
+                .size(22.0, 22.0).ml(6.0).center().border(2.0, t.muted).fill(t.bar).focus_ring(2.0, 2.0, t.focus)
+                .child(text(mark).font(t.body).color(t.title))
+                .on_press(move |s: &mut State| s.set_status(Kind::Task, &id, next));
+            let mut body = main(&task.id, &task.title, done);
+            if task.priority > 0 {
+                body = body.child(text("!".repeat(task.priority as usize)).font(t.body).color(t.accent_hi));
+            }
+            list = list.child(frame(&task.id, row().gap(2.0).child(check).child(body)));
+        }
+    } else {
+        if s.blocks.is_empty() {
+            list = list.child(text("No design blocks yet.").font(t.body).color(t.muted));
+        }
+        for block in &s.blocks {
+            let color = if block.status == "final" { t.title } else { t.muted };
+            let body = main(&block.id, &block.title, false).child(tag(t, &block.status, color));
+            list = list.child(frame(&block.id, row().child(body)));
+        }
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
+        .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+            .child(text(heading).font(t.body).color(t.title))
+            .child(add))
+        .child(col().key("record-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+    col().key("record-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
+}
+
+/// One choice of a row of choices on paper.
+fn choice(t: &Theme, key: String, label: &str, on: bool) -> El {
+    el().key(key).role("radio").label(label.to_string()).checked(on).focusable(true)
+        .h(27.0).px(8.0).center().border(2.0, if on { t.ink } else { t.ink_muted })
+        .fill(if on { t.ink } else { t.paper })
+        .focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text(label.to_string()).font(t.body).color(if on { t.paper } else { t.ink }))
+}
+
+/// The editor of the open task or block.
+fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
+    let Some(d) = s.draft(kind) else {
+        let hint = if kind == Kind::Task { "Add a task or select one." } else { "Add a design block or select one." };
+        let inner = col().w_full().grow(1.0).center().child(text(hint).font(t.body).color(t.ink_muted));
+        return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner));
+    };
+    let dirty = d.dirty();
+    let status = if dirty {
+        row().gap(8.0).items_center().child(el().size(11.0, 11.0).fill(t.accent_hi)).child(text("Unsaved").font(t.body).color(t.accent))
+    } else {
+        row().child(text("Saved").font(t.body).color(t.ink_muted))
+    };
+    let save = button(t, "record-save", "Save", true, true).disabled(!dirty).opacity(if dirty { 1.0 } else { 0.45 })
+        .on_press(move |s: &mut State| { s.save_record(kind); });
+    let title = text_input(&d.title, t.heading).key("record-title").label("Title").color(t.ink)
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(move |s: &mut State| draft_field(s, kind, 0))
+        .on_submit(move |s: &mut State, _| { s.save_record(kind); });
+    let header = row().mx(22.0).min_h(66.0).py(8.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(if kind == Kind::Task { icon(icons::CHECK, (8.0, 8.0), 2.0, t.ink) } else { icon(icons::BLOCKS, (11.0, 7.0), 2.0, t.ink) })
+        .child(el().grow(1.0).min_w(0.0).child(title))
+        .child(status)
+        .child(history_buttons(s, t))
+        .child(save);
+
+    let label = |name: &str| text(name.to_string()).font(t.body).color(t.ink_muted);
+    let id = d.id.clone();
+    let (current, statuses) = match kind {
+        Kind::Task => (s.tasks.iter().find(|x| x.id == id).map(|x| x.status.clone()), store::TASK_STATUSES),
+        _ => (s.blocks.iter().find(|x| x.id == id).map(|x| x.status.clone()), store::BLOCK_STATUSES),
+    };
+    let mut status_row = row().role("radiogroup").label("Status").focus_group().gap(4.0).items_center();
+    for (value, name) in statuses {
+        let id = id.clone();
+        status_row = status_row.child(choice(t, format!("status:{value}"), name, current.as_deref() == Some(value))
+            .on_press(move |s: &mut State| s.set_status(kind, &id, value)));
+    }
+    let mut meta = row().w_full().gap(11.0).items_center().flex_wrap().child(label("Status")).child(status_row);
+    if kind == Kind::Task {
+        let priority = s.tasks.iter().find(|x| x.id == id).map_or(0, |x| x.priority);
+        let mut row_ = row().role("radiogroup").label("Priority").focus_group().gap(4.0).items_center();
+        for (value, name) in store::PRIORITIES {
+            let id = id.clone();
+            row_ = row_.child(choice(t, format!("priority:{value}"), name, priority == value).on_press(move |s: &mut State| s.set_priority(&id, value)));
+        }
+        let due = boxed_input(t, &d.extra, "record-extra", "Due date", "YYYY-MM-DD")
+            .on_edit(move |s: &mut State| draft_field(s, kind, 2))
+            .on_submit(move |s: &mut State, _| { s.save_record(kind); });
+        meta = meta.child(label("Priority")).child(row_).child(label("Due")).child(in_box(t, due).w(154.0));
+    } else {
+        let version = s.blocks.iter().find(|x| x.id == id).map_or(1, |x| x.version);
+        let category = boxed_input(t, &d.extra, "record-extra", "Category", "e.g. mechanic")
+            .on_edit(move |s: &mut State| draft_field(s, kind, 2))
+            .on_submit(move |s: &mut State, _| { s.save_record(kind); });
+        meta = meta.child(label("Category")).child(in_box(t, category).w(264.0))
+            .child(text(format!("Version {version}")).key("record-version").font(t.body).color(t.ink_muted));
+    }
+
+    let mut links = row().key("links").w_full().gap(8.0).items_center().flex_wrap().child(label("Links"));
+    for link in &d.links {
+        let (go, cut, letter) = (link.clone(), link.id.clone(), match link.kind {
+            Kind::Task => "task",
+            Kind::Block => "block",
+            Kind::File => "file",
+        });
+        links = links.child(row().h(27.0).items_center().border(2.0, t.ink_muted).fill(t.paper_inset)
+            .child(row().key(format!("link:{}", link.id)).role("link").label(format!("Open {letter} {}", link.title)).focusable(true)
+                .h_full().px(6.0).gap(6.0).items_center().max_w(330.0).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(letter.to_uppercase()).font(t.small).color(t.accent))
+                .child(text(link.title.clone()).font(t.body).color(t.ink).truncate())
+                .on_press_tx(move |s: &mut State, tx| s.follow(&go, tx)))
+            .child(el().key(format!("unlink:{}", link.id)).role("button").label(format!("Remove the link to {}", link.title)).focusable(true)
+                .h_full().px(6.0).center().border_sides([0.0, 0.0, 0.0, 2.0], t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("x").font(t.body).color(t.ink_muted))
+                .on_press(move |s: &mut State| s.unlink(&cut))));
+    }
+    let paper_button = |key: &str, name: &str| {
+        el().key(key.to_string()).role("button").label(name.to_string()).focusable(true)
+            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(name.to_string()).font(t.body).color(t.ink))
+    };
+    links = links.child(paper_button("link-add", "+ Link").on_press(|s: &mut State| s.ask_link()))
+        .child(spacer())
+        .child(paper_button("record-delete", "Delete").on_press(move |s: &mut State| s.ask_delete_record(kind)));
+    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).child(links);
+
+    let body = text_input(&d.body, t.body).key("record-body").label(if kind == Kind::Task { "Notes" } else { "Body" }).color(t.ink)
+        .placeholder(if kind == Kind::Task { "Notes (Markdown)" } else { "Describe this part of the game (Markdown)" }, t.ink_muted)
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(move |s: &mut State| draft_field(s, kind, 1))
+        .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"));
+    // Pictures are looked up from the project folder.
+    let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
+    let viewport = col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(col().w_full().padding(22.0).pb(88.0).child(body));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(viewport)
+        .child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+/// The dialog that picks what the open task or block links to.
+fn link_dialog(s: &State, t: &Theme) -> El {
+    let draft: Option<&Draft> = s.tab.kind().and_then(|kind| s.draft(kind));
+    let taken = |id: &str| draft.is_some_and(|d| d.id == id || d.links.iter().any(|l| l.id == id));
+    let pick = |key: String, kind: &str, title: String| {
+        row().key(key).role("button").label(format!("Link to {kind} {title}")).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(t.panel).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(tag(t, kind, t.muted))
+            .child(text(title).font(t.body).color(t.text).truncate())
+    };
+    let mut list = col().w_full().gap(4.0);
+    let mut any = false;
+    if let Some(rel) = s.link_file_candidate().filter(|rel| !draft.is_some_and(|d| d.links.iter().any(|l| l.kind == Kind::File && Path::new(&l.title) == rel))) {
+        let file = rel.clone();
+        list = list.child(pick("pick-file".to_string(), "file", rel.display().to_string()).on_press(move |s: &mut State| s.link_to(None, Some(file.clone()))));
+        any = true;
+    }
+    for (id, title, kind) in s.blocks.iter().map(|b| (&b.id, &b.title, "block")).chain(s.tasks.iter().map(|x| (&x.id, &x.title, "task"))) {
+        if !taken(id) {
+            let other = id.clone();
+            list = list.child(pick(format!("pick:{id}"), kind, title.clone()).on_press(move |s: &mut State| s.link_to(Some(other.clone()), None)));
+            any = true;
+        }
+    }
+    if !any {
+        list = list.child(text("Nothing to link to yet. Add a task or a block, or open a file in Files.").font(t.body).color(t.muted));
+    }
+    let inner = col().w_full().padding(22.0).gap(22.0)
+        .child(text("Link to").font(t.heading).color(t.title))
+        .child(text("Files: open one in the Files section first, then come back.").font(t.body).color(t.muted))
+        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
+    let dialog = col().key("prompt").role("dialog").label("Link to").w(640.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = Theme::new(cx.env().scale);
     cx.focus_ring(2.0, 2.0, t.focus);
     let inset = cx.titlebar_inset();
-    let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0)
-        .child(tree_panel(s, &t))
-        .child(tree_handle(&t))
-        .child(editor_panel(s, &t));
+    let (side, main) = match s.tab.kind() {
+        None => (tree_panel(s, &t), editor_panel(s, &t)),
+        Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
+    };
+    let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0).child(side).child(tree_handle(&t)).child(main);
     let mut root = col().w_full().h_full().fill(t.bg)
         .child(top_bar(s, &t, inset))
-        .child(tabs(&t))
-        .child(page_header(&t))
+        .child(tabs(s, &t))
+        .child(page_header(s, &t))
         .child(body)
         .child(status_bar(s, &t));
     if let Some(prompt) = &s.prompt {
@@ -610,8 +906,9 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.prompt.is_some() || ev.mods.alt {
         return false;
     }
-    // Undo and redo reach the document even when the focus is on the tree or a button.
-    if ev.is_command('z') && s.doc.is_some() && !s.settings_open {
+    // Undo and redo reach the document even when the focus is on the tree or a button. In
+    // Tasks and Blocks the focused field undoes its own text.
+    if ev.is_command('z') && s.tab == Tab::Files && s.doc.is_some() && !s.settings_open {
         if ev.mods.shift { s.redo() } else { s.undo() }
         return true;
     }
@@ -622,7 +919,8 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.save();
         true
     } else if ev.is_command('n') && !s.settings_open {
-        s.ask_new_file();
+        // New file in Files; elsewhere the caret goes to the "new task / block" field.
+        if s.tab == Tab::Files { s.ask_new_file() } else { tx.focus("record-new", true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);
