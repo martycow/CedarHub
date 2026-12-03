@@ -5,7 +5,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
-- **Stage 3 is implemented:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. An MCP server lets an AI client read the project and, when allowed, leave proposals that wait in the Inbox for Apply or Reject.
+- **Stage 3 is implemented:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. An MCP server lets an AI client read the project and, when allowed, leave proposals that wait in the Inbox for Apply or Reject.
 - **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
@@ -16,13 +16,13 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 
 | Command | What it does | Last result |
 |---|---|---|
-| `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
+| `cargo run` | Opens the window (1440x900) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
 | `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 78 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `review`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -49,6 +49,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 ## Tasks, design blocks and links (Stage 2)
 
 - **Storage (user decision, 2026-12-03):** one SQLite file, `.cedarhub/cedarhub.db`, inside the project folder (`rusqlite`, bundled SQLite). It is created by the first task or block, never by just opening a folder, and refused when `.cedarhub` is a link out of the project. The schema (`src/store.rs`) is portable SQL: `entity` (stable UUID, kind), `task`, `block`, `block_version`, `file_ref`, `link`; `PRAGMA user_version` is the schema version.
+- **Removed (user decision, 2026-12-03):** lenses and lens reviews. Their tabs, AI questions and MCP records are gone. The `lens` and `review` tables of an older project database are left as they are and are not read.
 - **Tasks:** title, status (to do / doing / done), priority (none to high), due date (`YYYY-MM-DD`), Markdown notes. The box in the list marks a task done.
 - **Design blocks:** title, category, status (draft / review / final), Markdown body. Every save that changes the title or body stores a new version in `block_version`. The History button lists the versions (newest first, UTC time) with their text; Restore puts the picked version into the editor as an undoable edit, and saving it stores a new version, so no version is ever rewritten.
 - **Editing:** the notes / body use the same live preview, formatting toolbar and Undo / Redo as Markdown files. Title, text and due date / category are saved by Save (`Cmd+S`); leaving a record with unsaved text asks Save / Discard / Cancel. Status and priority are written when picked. Deleting a record asks first and cannot be undone.
@@ -63,27 +64,19 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Editing:** "+ Block", move up / down, remove, Rename and Delete are written at once; there is nothing to Save.
 - **Export:** writes `documents/<title>.md` in the project (characters a file name cannot hold become `-`). An existing file is replaced only after a confirmation.
 
-## Lenses and lens reviews (Stage 3)
-
-- **Lenses** (tab Lenses) are the user's own entries: a title, a free reference (for example a card number) and Markdown notes. CedarHub bundles no lens deck and imports none; whatever a lens says was typed by the user.
-- **A review** (tab Reviews) is one Markdown text that starts as `## Subject`, `## Findings`, `## Decisions`. "+ Lens" links a lens to the review and inserts a section for it before Findings: the lens title and reference, the user's lens note as a quote, and an `**Answers**` line to write under. The insert is one undoable edit, saved by Save.
-- **What is under review** is linked with "+ Link": blocks, a design document, tasks, files. "+ Task" creates a follow-up task linked to the review, titled with the text selected in the review (or after the review).
-- Findings are the designer's notes, not scores. AI questions are not there yet.
-- Storage: tables `lens` and `review` (schema version 3), both `entity` rows, so the generic links apply.
-
 ## AI providers (Stage 3)
 
 - **Providers** (Settings, one is chosen at a time): OpenAI (API key, `/v1/chat/completions`, default model `gpt-6.1-terra`), Claude (API key, Messages API version `2026-10-21`, default model `claude-opus-5-5`), Claude Code (the local `claude` command with its own sign-in, run with `-p --tools "" --no-session-persistence` in the temp folder, the text on stdin) and LM Studio (local server, `http://localhost:1234/v1` by default, the first listed model unless one is set; this is the default provider, so nothing leaves the Mac until another one is picked). The model field overrides the default.
 - **Keys:** stored with `rune::credentials` in the macOS Keychain (services `app.cedarhub.openai.api-key`, `app.cedarhub.anthropic.api-key`), read for one request, off the UI thread. They are never written to `settings.toml`, the project database or the project folder. The key field is masked and cleared on Save key. Headless runs and tests use an in-memory store.
-- **What can be asked:** in Documents, "AI format" (source-only: restructure and format, add nothing, keep the trace comments) and "AI ideas" (suggestions, labelled as such); in Reviews, "AI questions" (the review text plus the blocks and documents linked to it); in Blocks, "AI revise" (a proposed new text for the open block, with every line that adds something marked `(AI)`).
+- **What can be asked:** in Documents, "AI format" (source-only: restructure and format, add nothing, keep the trace comments) and "AI ideas" (suggestions, labelled as such); in Blocks, "AI revise" (a proposed new text for the open block, with every line that adds something marked `(AI)`).
 - **Always confirmed:** the first press only opens a dialog with the provider, the model, where the text goes and the exact text. Nothing is sent before Send. Cancel while waiting drops the reply.
-- **Always reviewed:** the reply is shown read-only. "Save as file" writes `documents/<title> (AI format).md` or `(AI ideas).md` (a taken name gets a number, nothing is replaced); "Insert into review" adds an `## AI questions (provider, model)` section before Findings as one undoable edit, written on Save; "Put into editor" replaces the text of the open block in the editor as one undoable edit. AI never writes a block: a revision is stored only when the user presses Save, as a new version, and the earlier one stays in the history. A reply is treated as text only: nothing in it is run.
+- **Always reviewed:** the reply is shown read-only. "Save as file" writes `documents/<title> (AI format).md` or `(AI ideas).md` (a taken name gets a number, nothing is replaced); "Put into editor" replaces the text of the open block in the editor as one undoable edit. AI never writes a block: a revision is stored only when the user presses Save, as a new version, and the earlier one stays in the history. A reply is treated as text only: nothing in it is run.
 - **Verified:** request and reply shapes by unit tests; the whole flow by acceptance tests with a fake provider; the `claude` command live with a one-word prompt (2026-12-03). Not verified live: OpenAI and Claude API calls (no keys here), LM Studio (no server running), typing into the masked key field in a real window.
 
 ## MCP server (Stage 3)
 
 - **What it is:** `cedarhub --mcp <project folder>` speaks MCP on stdin / stdout, so an MCP client starts it itself; there is no network port. The folder is always given, never guessed.
-- **Read-only:** five tools, all declared `readOnlyHint`: `project_overview`, `list_records` (task, block, document, lens, review), `get_record` (full text and links; a block at any stored version; a document assembled with its traces and stale sections), `list_files`, `read_file`. The database is opened read-only and is neither created nor upgraded; files go through the same root boundary as the app, and hidden entries (`.cedarhub`, `.git`, `.env`) are not served.
+- **Read-only:** five tools, all declared `readOnlyHint`: `project_overview`, `list_records` (task, block, document), `get_record` (full text and links; a block at any stored version; a document assembled with its traces and stale sections), `list_files`, `read_file`. The database is opened read-only and is neither created nor upgraded; files go through the same root boundary as the app, and hidden entries (`.cedarhub`, `.git`, `.env`) are not served.
 - **Protocol:** revision `2026-07-28` (no handshake, version in each request's `_meta`, `server/discover`) and the `initialize` revisions `2025-11-25`, `2025-06-18`, `2025-03-26`.
 - **Connecting a client:** an entry such as `{"mcpServers": {"cedarhub": {"command": "<repo>/target/debug/cedarhub", "args": ["--mcp", "<project folder>"]}}}`. Verified on 2026-12-03 with Claude Code (`claude -p --mcp-config <file> --strict-mcp-config`) against a sample project; other clients are not tried yet.
 - **Proposals (the only write, off by default):** started with `--allow-proposals`, the server adds `propose_task`, `propose_block` and `propose_block_edit`. Each one only stores a row in the `proposal` table (schema version 4) through `Store::open_existing`, which never creates or upgrades the database. No task or block changes. At most 50 proposals wait at once, each up to 256 KB.
@@ -93,7 +86,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 ## Code layout
 
 - `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Lenses, Reviews and Inbox screens).
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents and Inbox screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
 ## CedarHub ≠ Cedar Station
@@ -110,7 +103,6 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 - **Files and documents:** browse and manage project files and assets; view and edit text documents.
 - **Design blocks and design documents:** reusable design/content blocks describing specific parts of Cedar Station (e.g. controls, characters, mechanics); a design-document builder where the user selects and arranges blocks and AI formats/processes them into a human-readable design document.
-- **Lens reviews:** a workflow connecting the user's own *The Art of Game Design* lens cards by Jesse Schell (user-described as the Tenth Anniversary Edition / 3rd edition) to CedarHub blocks, mechanics and documents. No card content has been supplied; lens content is user-entered, never bundled or fabricated.
 - **Tasks and statistics:** tasks linked to other project entities; a statistics screen.
 - **AI and integrations:** AI assistant via ChatGPT/Codex, Claude/Claude Code and local Qwen via LM Studio; built-in MCP server; Unity and Blender integration.
 - **Settings and context:** extended settings with checkboxes, input fields and buttons for managing `AGENTS.md` and other context files.

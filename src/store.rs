@@ -83,7 +83,9 @@ CREATE TABLE document_section (
     PRIMARY KEY (document_id, position)
 );
 ", "
--- Version 3: documents, lenses and reviews are entities too, so they can be linked. The kind
+-- Version 3: documents are entities too, so they can be linked. Lenses and lens reviews came
+-- with it and were removed from the app later; their tables stay so older databases keep
+-- their rows. The kind
 -- check cannot be altered in place, so the table is rebuilt (foreign keys are off meanwhile).
 CREATE TABLE entity_new (
     id         TEXT PRIMARY KEY,
@@ -223,10 +225,6 @@ pub enum Kind {
     Block,
     File,
     Document,
-    /// A lens: the user's own reference and notes for one way of looking at a design.
-    Lens,
-    /// A lens review: lenses applied to blocks, a mechanic or a document.
-    Review,
 }
 
 impl Kind {
@@ -236,8 +234,6 @@ impl Kind {
             Kind::Block => "block",
             Kind::File => "file",
             Kind::Document => "document",
-            Kind::Lens => "lens",
-            Kind::Review => "review",
         }
     }
 
@@ -246,8 +242,6 @@ impl Kind {
             "task" => Kind::Task,
             "block" => Kind::Block,
             "document" => Kind::Document,
-            "lens" => Kind::Lens,
-            "review" => Kind::Review,
             _ => Kind::File,
         }
     }
@@ -287,16 +281,6 @@ pub struct BlockVersion {
     pub body_md: String,
     /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
     pub created_at: String,
-}
-
-/// A lens or a lens review: a title and one Markdown text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Note {
-    pub id: String,
-    pub title: String,
-    pub body_md: String,
-    /// Lens: the user's reference to their card or book (a number, a page). Review: empty.
-    pub tag: String,
 }
 
 /// A design document: an ordered selection of design blocks.
@@ -663,49 +647,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    // ── Lenses and lens reviews ────────────────────────────────────────────────────────────
-
-    /// Table, text column and tag column of a lens or review.
-    fn note_table(kind: Kind) -> Result<(&'static str, &'static str, &'static str)> {
-        match kind {
-            Kind::Lens => Ok(("lens", "note_md", "ref")),
-            Kind::Review => Ok(("review", "body_md", "''")),
-            _ => Err(StoreError::Invalid("Not a lens or a review".to_string())),
-        }
-    }
-
-    /// All lenses by title, or all reviews, newest first.
-    pub fn notes(&self, kind: Kind) -> Result<Vec<Note>> {
-        let (table, text, tag) = Store::note_table(kind)?;
-        let order = if kind == Kind::Lens { "lower(n.title), n.id" } else { "e.created_at DESC, n.id DESC" };
-        let mut q = self.conn.prepare(&format!("SELECT n.id, n.title, n.{text}, {tag} FROM {table} n JOIN entity e ON e.id = n.id ORDER BY {order}"))?;
-        let rows = q.query_map([], |r| Ok(Note { id: r.get(0)?, title: r.get(1)?, body_md: r.get(2)?, tag: r.get(3)? }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn add_note(&self, kind: Kind, title: &str, body_md: &str) -> Result<String> {
-        let (table, text, _) = Store::note_table(kind)?;
-        let title = check_title(title)?;
-        let tx = self.conn.unchecked_transaction()?;
-        let id = self.new_entity(kind)?;
-        self.conn.execute(&format!("INSERT INTO {table} (id, title, {text}) VALUES (?1, ?2, ?3)"), params![id, title, body_md])?;
-        tx.commit()?;
-        Ok(id)
-    }
-
-    pub fn save_note(&self, kind: Kind, note: &Note) -> Result<()> {
-        let (table, text, _) = Store::note_table(kind)?;
-        let title = check_title(&note.title)?;
-        let tx = self.conn.unchecked_transaction()?;
-        self.conn.execute(&format!("UPDATE {table} SET title = ?2, {text} = ?3 WHERE id = ?1"), params![note.id, title, note.body_md])?;
-        if kind == Kind::Lens {
-            self.conn.execute("UPDATE lens SET ref = ?2 WHERE id = ?1", params![note.id, note.tag.trim()])?;
-        }
-        self.touch(&note.id)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     // ── Design documents ───────────────────────────────────────────────────────────────────
 
     /// All documents by title.
@@ -865,12 +806,12 @@ impl Store {
     /// Everything linked to `id`, by kind, then title.
     pub fn linked(&self, id: &str) -> Result<Vec<Linked>> {
         let mut q = self.conn.prepare(
-            "SELECT e.id, e.kind, coalesce(b.title, t.title, f.rel_path, d.title, n.title, r.title) AS name, l.relation
+            "SELECT e.id, e.kind, coalesce(b.title, t.title, f.rel_path, d.title) AS name, l.relation
              FROM link l
              JOIN entity e ON e.id = CASE WHEN l.from_id = ?1 THEN l.to_id ELSE l.from_id END
              LEFT JOIN block b ON b.id = e.id LEFT JOIN task t ON t.id = e.id LEFT JOIN file_ref f ON f.id = e.id
-             LEFT JOIN document d ON d.id = e.id LEFT JOIN lens n ON n.id = e.id LEFT JOIN review r ON r.id = e.id
-             WHERE l.from_id = ?1 OR l.to_id = ?1
+             LEFT JOIN document d ON d.id = e.id
+             WHERE (l.from_id = ?1 OR l.to_id = ?1) AND e.kind IN ('task', 'block', 'file', 'document')
              ORDER BY e.kind, lower(name), e.id",
         )?;
         let rows = q.query_map(params![id], |r| Ok(Linked { id: r.get(0)?, kind: Kind::parse(&r.get::<_, String>(1)?), title: r.get(2)?, relation: r.get(3)? }))?;
@@ -976,7 +917,7 @@ mod tests {
         conn.execute_batch(&format!("{SCHEMA} {} PRAGMA user_version = 2;", MIGRATIONS[0])).unwrap();
         conn.execute_batch("INSERT INTO document (id, title, created_at, updated_at) VALUES ('d', 'GDD', 'then', 'then');").unwrap();
         let s = Store::init(conn).unwrap();
-        let review = s.add_note(Kind::Review, "First look", "").unwrap();
+        let review = s.add_task("First look").unwrap();
         s.link(&review, "d").unwrap();
         assert_eq!(s.linked(&review).unwrap()[0], Linked { id: "d".to_string(), kind: Kind::Document, title: "GDD".to_string(), relation: "relates".to_string() });
         s.delete_document("d").unwrap();
@@ -984,21 +925,16 @@ mod tests {
     }
 
     #[test]
-    fn lenses_and_reviews_are_notes_that_link() {
+    fn lens_rows_of_older_projects_stay_but_are_not_shown() {
+        // Lenses and lens reviews were removed from CedarHub. Their tables and rows are left
+        // in older databases; nothing lists them, and links to them are not followed.
         let s = Store::in_memory().unwrap();
-        let lens = s.add_note(Kind::Lens, " Surprise ", "").unwrap();
-        let review = s.add_note(Kind::Review, "Night watch", "## Findings\n").unwrap();
-        assert!(s.add_note(Kind::Task, "x", "").is_err() && s.add_note(Kind::Lens, " ", "").is_err());
-        let mut note = s.notes(Kind::Lens).unwrap().remove(0);
-        assert_eq!((note.title.as_str(), note.tag.as_str()), ("Surprise", ""));
-        (note.body_md, note.tag) = ("My own note.".to_string(), " card 4 ".to_string());
-        s.save_note(Kind::Lens, &note).unwrap();
-        assert_eq!(s.notes(Kind::Lens).unwrap()[0], Note { id: lens.clone(), title: "Surprise".to_string(), body_md: "My own note.".to_string(), tag: "card 4".to_string() });
-        s.link(&review, &lens).unwrap();
-        assert_eq!(s.linked(&review).unwrap()[0].kind, Kind::Lens);
-        s.delete(&lens).unwrap();
-        assert!(s.notes(Kind::Lens).unwrap().is_empty() && s.linked(&review).unwrap().is_empty());
-        assert_eq!(s.notes(Kind::Review).unwrap()[0].body_md, "## Findings\n");
+        let task = s.add_task("Tune the lamp").unwrap();
+        s.conn.execute_batch(&format!("INSERT INTO entity (id, kind, created_at, updated_at) VALUES ('l', 'lens', 'then', 'then');
+            INSERT INTO lens (id, title) VALUES ('l', 'Old lens');
+            INSERT INTO link (from_id, to_id, relation, created_at) VALUES ('l', '{task}', 'relates', 'then');")).unwrap();
+        assert!(s.linked(&task).unwrap().is_empty());
+        assert_eq!(s.conn.query_row("SELECT count(*) FROM lens", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

@@ -860,61 +860,6 @@ fn a_design_document_is_assembled_from_blocks_goes_stale_and_exports() {
 }
 
 #[test]
-fn a_lens_review_applies_user_lenses_and_makes_follow_up_tasks() {
-    let mut f = fixture();
-    f.click("tab:Blocks");
-    let block = f.add("Night watch");
-    f.click("tab:Lenses");
-    let lens = f.add("Long night");
-    f.set_field("record-extra", "note 4");
-    f.click("record-body");
-    f.enter("What changes by dawn?\n\nWho waits?");
-    f.cmd('s');
-    assert_eq!(f.db().notes(Kind::Lens).unwrap()[0].tag, "note 4");
-
-    f.click("tab:Reviews");
-    let review = f.add("First pass");
-    let body = |f: &Fixture| f.rt.state.draft(Kind::Review).unwrap().body.text.clone();
-    assert_eq!(body(&f), "## Subject\n\n\n## Findings\n\n\n## Decisions\n\n");
-    f.click("review-lens");
-    assert_eq!(f.rt.state.prompt, Some(Prompt::PickLens));
-    f.click(&format!("pick:{lens}"));
-    assert_eq!(
-        body(&f),
-        "## Subject\n\n\n## Lens: Long night (note 4)\n\n> What changes by dawn?\n>\n> Who waits?\n\n**Answers**\n\n\n## Findings\n\n\n## Decisions\n\n"
-    );
-    assert!(f.rt.state.dirty(), "the lens section is an edit, saved by Save");
-    f.cmd('s');
-    assert_eq!(f.db().notes(Kind::Review).unwrap()[0].body_md, body(&f));
-
-    // The review links to the lens, to the block under review and to a follow-up task.
-    f.click("link-add");
-    f.click(&format!("pick:{block}"));
-    f.rt.update(|s, _| {
-        let d = s.review_draft.as_mut().unwrap();
-        let at = d.body.text.find("What changes").unwrap();
-        d.body.set_selection(at, at + "What changes by dawn?".len());
-    });
-    f.rt.frame(0.0);
-    f.click("review-task");
-    let links = |f: &Fixture| f.rt.state.draft(Kind::Review).unwrap().links.iter().map(|l| (l.kind, l.title.clone())).collect::<Vec<_>>();
-    assert_eq!(links(&f), [(Kind::Block, "Night watch".to_string()), (Kind::Lens, "Long night".to_string()), (Kind::Task, "What changes by dawn?".to_string())]);
-
-    // The lens shows the review back, and closing asks about an unsaved review.
-    f.click(&format!("link:{lens}"));
-    assert_eq!(f.rt.state.tab, Tab::Lenses);
-    assert_eq!(f.rt.state.draft(Kind::Lens).unwrap().links[0].id, review);
-    f.click("tab:Reviews");
-    f.set_field("record-title", "Second pass");
-    f.rt.update(|s, tx| s.request(Intent::Close, tx));
-    f.rt.frame(0.0);
-    assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(Intent::Close)));
-    f.click("prompt-cancel");
-    f.cmd('s');
-    assert_eq!(f.db().notes(Kind::Review).unwrap()[0].title, "Second pass");
-}
-
-#[test]
 fn block_history_shows_versions_and_restores_one_into_the_editor() {
     let mut f = fixture();
     f.click("tab:Blocks");
@@ -1073,50 +1018,33 @@ fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
 }
 
 #[test]
-fn ai_questions_enter_a_review_as_an_undoable_edit_and_errors_are_shown() {
+fn an_ai_error_is_shown_and_try_again_repeats_the_request() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
-        assert_eq!(ask.mode, Mode::Questions);
-        // The review goes with the block linked to it.
-        assert!(ask.text.starts_with("## Subject") && ask.text.contains("## Under review, block: Night watch\n\nThe lamp burns oil."));
-        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { Err("Cannot reach LM Studio: refused".to_string()) } else { Ok("- What runs out first?".to_string()) }
+        assert_eq!(ask.mode, Mode::Revise);
+        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { Err("Cannot reach LM Studio: refused".to_string()) } else { Ok("The lamp burns oil all night. (AI)".to_string()) }
     }
     let mut f = fixture();
     f.rt.state.ai_runner = fake;
     f.rt.state.keys = Credentials::memory();
     f.click("tab:Blocks");
-    let block = f.add("Night watch");
+    f.add("Night watch");
     f.click("record-body");
     f.enter("The lamp burns oil.");
     f.cmd('s');
-    f.click("tab:Reviews");
-    f.add("First pass");
-    f.click("link-add");
-    f.click(&format!("pick:{block}"));
-    let body = |f: &Fixture| f.rt.state.draft(Kind::Review).unwrap().body.text.clone();
-    let before = body(&f);
+    let body = |f: &Fixture| f.rt.state.draft(Kind::Block).unwrap().body.text.clone();
 
-    f.click("review-ai");
-    assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
+    f.click("block-ai");
     f.click("ai-send");
     f.settle("the error", |s| matches!(stage(s), Some(AiStage::Failed(_))));
     assert_eq!(stage(&f.rt.state), Some(AiStage::Failed("Cannot reach LM Studio: refused".to_string())));
     assert!(f.rt.find("ai-error").is_some());
-    assert_eq!(body(&f), before);
+    assert_eq!(body(&f), "The lamp burns oil.");
     // "Try again" sends the same request once more.
     f.click("ai-send");
     f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
-    assert_eq!(body(&f), before, "a reply changes nothing until it is inserted");
-    f.click("ai-keep");
-    assert_eq!(
-        body(&f),
-        "## Subject\n\n\n## AI questions (LM Studio, the first model the server lists)\n\n- What runs out first?\n\n## Findings\n\n\n## Decisions\n\n"
-    );
-    // The insert is an edit of the open review: unsaved, and one undo takes it back.
-    assert!(f.rt.state.dirty());
-    assert_eq!(f.db().notes(Kind::Review).unwrap()[0].body_md, before);
-    f.rt.state.review_draft.as_mut().unwrap().body.undo();
-    assert_eq!(body(&f), before);
+    assert_eq!(body(&f), "The lamp burns oil.", "a reply changes nothing until it is kept");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
 }
 
 #[test]
