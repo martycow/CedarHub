@@ -253,6 +253,10 @@ pub enum Prompt {
     ExportOver(PathBuf),
     /// The AI request in [`State::ai_job`]: confirm, wait, then review the reply.
     Ai,
+    /// Waits for Delete or Cancel before deleting these gallery files.
+    DeleteMany(Vec<PathBuf>),
+    /// Waits for a rule in [`State::batch_rule`] to rename these gallery files by.
+    BatchRename(Vec<PathBuf>),
     /// Waits for Copy or Cancel before the open asset is copied into the Unity project.
     ToUnity(PathBuf),
     /// Waits for Import or Cancel before the open model is imported into the running Blender.
@@ -475,6 +479,17 @@ pub struct State {
     pub gen_runner: crate::generate::Runner,
     gen_reply: Latest<Result<Vec<u8>, String>>,
     /// Settings: the ElevenLabs key field and what the Keychain holds.
+    /// The folders that are the Unity project (the game itself); CedarHub only reads in them.
+    pub game_dirs: Vec<PathBuf>,
+    /// Gallery: the open file is shown inside Media, with Back.
+    pub media_view: bool,
+    /// Gallery: folders whose subfolders are hidden.
+    pub media_collapsed: std::collections::BTreeSet<PathBuf>,
+    /// Gallery: the ticked files; the commands above the tiles act on them.
+    pub media_picked: std::collections::BTreeSet<PathBuf>,
+    /// Batch rename: the rule and the first number.
+    pub batch_rule: TextEdit,
+    pub batch_error: Option<String>,
     /// Settings: the command of the Blender MCP server.
     pub blender_mcp_edit: TextEdit,
     /// The model being imported into the running Blender now.
@@ -585,6 +600,12 @@ impl State {
             gen_job: None,
             gen_runner: crate::generate::run,
             gen_reply: Latest::default(),
+            game_dirs: Vec::new(),
+            media_view: false,
+            media_collapsed: Default::default(),
+            media_picked: Default::default(),
+            batch_rule: TextEdit::new(""),
+            batch_error: None,
             blender_mcp_edit: TextEdit::new(""),
             to_blender_busy: None,
             to_blender_reply: Latest::default(),
@@ -660,7 +681,11 @@ impl State {
         match Root::open(path) {
             Ok(root) => {
                 self.settings.last_root = Some(root.path().to_path_buf());
+                self.game_dirs = crate::unity::project_dirs(&root);
                 self.root = Some(root);
+                self.media_view = false;
+                self.media_collapsed.clear();
+                self.media_picked.clear();
                 self.expanded.clear();
                 self.doc = None;
                 self.asset = None;
@@ -974,10 +999,15 @@ impl State {
 
     /// Saves the document; see [`State::save`].
     pub fn save_doc(&mut self) -> bool {
-        let (Some(root), Some(doc)) = (&self.root, &self.doc) else { return false };
+        let Some(doc) = &self.doc else { return false };
         if !doc.dirty() {
             return true;
         }
+        let rel = doc.rel.clone();
+        if self.refuse_locked(&rel) {
+            return false;
+        }
+        let (Some(root), Some(doc)) = (&self.root, &self.doc) else { return false };
         match root.read_text(&doc.rel) {
             Ok(current) if current != doc.disk => {
                 self.prompt = Some(Prompt::Conflict);
@@ -1175,7 +1205,12 @@ impl State {
     }
 
     fn ask_name(&mut self, op: NameOp, text: &str) {
-        if self.root.is_none() || self.prompt.is_some() {
+        let inside = match &op {
+            NameOp::NewFile(dir) | NameOp::NewDir(dir) => Some(dir.join("x")),
+            NameOp::Rename(rel) => Some(rel.clone()),
+            NameOp::RenameDocument(_) => None,
+        };
+        if self.root.is_none() || self.prompt.is_some() || inside.is_some_and(|rel| self.refuse_locked(&rel)) {
             return;
         }
         self.name_edit = TextEdit::new(text);
@@ -1202,7 +1237,9 @@ impl State {
     }
 
     pub fn ask_delete(&mut self) {
-        if let (Some(rel), None) = (self.selected.clone(), &self.prompt) {
+        if let (Some(rel), None) = (self.selected.clone(), &self.prompt)
+            && !self.refuse_locked(&rel)
+        {
             self.prompt = Some(Prompt::Delete(rel));
         }
     }
@@ -1270,6 +1307,10 @@ impl State {
                 self.moved(&old, &new);
                 self.reload_records();
                 self.rebuild_rows();
+                if self.tab == Tab::Media {
+                    self.media_picked.clear();
+                    self.refresh_media();
+                }
             }
         }
     }
@@ -1484,6 +1525,10 @@ impl State {
     }
 
     pub fn open_media_dir(&mut self, dir: &Path) {
+        if self.media_view {
+            self.close_asset();
+        }
+        self.media_picked.clear();
         self.media_dir = dir.to_path_buf();
         self.media_shown = MEDIA_PAGE;
         self.thumbs.borrow_mut().clear();
@@ -1524,7 +1569,33 @@ impl State {
     pub fn move_media(&mut self, rel: &Path, dir: &Path) {
         (self.media_drag, self.media_drop) = (None, None);
         let Some(root) = self.root.clone() else { return };
-        if rel.parent().unwrap_or(Path::new("")) == dir {
+        if rel.parent().unwrap_or(Path::new("")) == dir || self.refuse_locked(rel) || self.refuse_locked(dir) {
+            return;
+        }
+        // Dragging one of the ticked files moves all of them.
+        if self.media_picked.contains(rel) && self.media_picked.len() > 1 {
+            let files = self.picked();
+            let (mut done, mut failed) = (0, None);
+            for file in &files {
+                match root.move_to(file, dir) {
+                    Ok(new) => {
+                        if let Some(Err(e)) = self.store.as_ref().map(|store| store.rename_path(file, &new)) {
+                            failed = Some(e.to_string());
+                        }
+                        self.moved(file, &new);
+                        done += 1;
+                    }
+                    Err(e) => failed = Some(e.to_string()),
+                }
+            }
+            self.media_picked.clear();
+            self.reload_records();
+            self.rebuild_rows();
+            self.refresh_media();
+            match failed {
+                Some(e) => self.error(format!("Moved {done} of {}. {e}", files.len())),
+                None => self.notice = Some(Notice::Info(format!("Moved {done} files to {}", if dir.as_os_str().is_empty() { "the project folder".to_string() } else { dir.display().to_string() }))),
+            }
             return;
         }
         match root.move_to(rel, dir) {
@@ -1544,11 +1615,194 @@ impl State {
         }
     }
 
-    /// Gallery: opens the file in Files, where its viewer or player is.
+    /// Gallery: opens the file in its viewer or player, inside Media. Back returns to the tiles.
     pub fn open_media(&mut self, rel: &Path, tx: &mut Tx) {
-        self.set_tab(Tab::Files);
+        self.tab = Tab::Media;
+        self.media_view = true;
         self.selected = Some(rel.to_path_buf());
         self.request(Intent::Open(rel.to_path_buf()), tx);
+    }
+
+    /// Closes the open picture, sound, video or model. In Media this returns to the tiles.
+    pub fn close_asset(&mut self) {
+        self.asset = None;
+        self.media_view = false;
+        self.blender_busy = None;
+        self.blender_reply.cancel();
+    }
+
+    /// Whether `rel` is the Unity project or inside it: CedarHub only reads there.
+    pub fn locked(&self, rel: &Path) -> bool {
+        self.game_dirs.iter().any(|dir| rel.starts_with(dir))
+    }
+
+    /// Shows why a change inside the Unity project is refused; true when `rel` is locked.
+    fn refuse_locked(&mut self, rel: &Path) -> bool {
+        let Some(dir) = self.game_dirs.iter().find(|dir| rel.starts_with(dir)).cloned() else { return false };
+        self.error(format!("{} is the Unity project of the game: CedarHub only reads it. Change it in Unity.", dir.display()));
+        true
+    }
+
+    /// Gallery: shows or hides the subfolders of `dir`.
+    pub fn toggle_media_folder(&mut self, dir: &Path) {
+        if !self.media_collapsed.remove(dir) {
+            self.media_collapsed.insert(dir.to_path_buf());
+        }
+    }
+
+    /// Gallery: the folders the list shows, with whether each has subfolders. Folders under a
+    /// collapsed one are left out.
+    pub fn media_tree(&self) -> Vec<(&media::Folder, bool)> {
+        self.media_folders.iter()
+            .filter(|f| !self.media_collapsed.iter().any(|c| f.rel != *c && f.rel.starts_with(c)))
+            .map(|f| (f, self.media_folders.iter().any(|g| g.rel != f.rel && g.rel.parent() == Some(f.rel.as_path()))))
+            .collect()
+    }
+
+    /// Gallery: ticks or unticks one file.
+    pub fn toggle_pick(&mut self, rel: &Path) {
+        if !self.media_picked.remove(rel) {
+            self.media_picked.insert(rel.to_path_buf());
+        }
+    }
+
+    /// Gallery: ticks every shown file, or unticks all when all are ticked.
+    pub fn pick_all(&mut self) {
+        let shown: Vec<PathBuf> = self.shown_media().map(|i| i.rel.clone()).collect();
+        if shown.iter().all(|rel| self.media_picked.contains(rel)) {
+            self.media_picked.clear();
+        } else {
+            self.media_picked = shown.into_iter().collect();
+        }
+    }
+
+    /// The ticked files that are still in the shown folder, in the shown order.
+    pub fn picked(&self) -> Vec<PathBuf> {
+        self.shown_media().map(|i| i.rel.clone()).filter(|rel| self.media_picked.contains(rel)).collect()
+    }
+
+    /// Gallery: asks for a new name for the one ticked file.
+    pub fn ask_media_rename(&mut self) {
+        let picked = self.picked();
+        if let [rel] = picked.as_slice() {
+            self.selected = Some(rel.clone());
+            self.ask_rename();
+        }
+    }
+
+    /// Gallery: asks before deleting the ticked files.
+    pub fn ask_media_delete(&mut self) {
+        let picked = self.picked();
+        if self.prompt.is_some() || picked.is_empty() || picked.iter().any(|rel| self.refuse_locked(rel)) {
+            return;
+        }
+        self.prompt = Some(Prompt::DeleteMany(picked));
+    }
+
+    /// Delete prompt of the gallery: deletes each file (to the Trash in the app) and says how
+    /// many went. A file that cannot be deleted stays and is named.
+    pub fn delete_many_confirm(&mut self) {
+        let (Some(Prompt::DeleteMany(files)), Some(root)) = (self.prompt.take(), self.root.clone()) else { return };
+        let (mut gone, mut failed) = (0, None);
+        for rel in &files {
+            match root.delete(rel, self.delete) {
+                Ok(()) => {
+                    gone += 1;
+                    if self.asset.as_ref().is_some_and(|a| &a.rel == rel) {
+                        self.close_asset();
+                    }
+                    if self.doc.as_ref().is_some_and(|d| &d.rel == rel) {
+                        self.doc = None;
+                    }
+                }
+                Err(e) => failed = Some(e.to_string()),
+            }
+        }
+        self.media_picked.clear();
+        self.selected = None;
+        self.rebuild_rows();
+        self.refresh_media();
+        let how = if self.delete == Delete::Trash { "Moved to Trash" } else { "Deleted" };
+        match failed {
+            Some(e) => self.error(format!("{how}: {gone} of {}. {e}", files.len())),
+            None => self.notice = Some(Notice::Info(format!("{how}: {gone} files"))),
+        }
+    }
+
+    /// Gallery: opens the batch rename dialog for the ticked files.
+    pub fn ask_batch_rename(&mut self) {
+        let picked = self.picked();
+        if self.prompt.is_some() || picked.is_empty() || picked.iter().any(|rel| self.refuse_locked(rel)) {
+            return;
+        }
+        self.batch_rule = TextEdit::new("{name}_{n:02}");
+        self.batch_error = None;
+        self.prompt = Some(Prompt::BatchRename(picked));
+    }
+
+    /// The names the rule in the dialog gives, old and new, or why the rule cannot be used.
+    pub fn batch_preview(&self) -> Result<Vec<(String, String)>, String> {
+        let Some(Prompt::BatchRename(files)) = &self.prompt else { return Ok(Vec::new()) };
+        let old: Vec<String> = files.iter().map(|rel| rel.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+        let new = media::batch_names(&old, &self.batch_rule.text, 1)?;
+        for name in &new {
+            Root::check_name(name).map_err(|e| e.to_string())?;
+        }
+        // A new name must be free in the folder, unless it is the name the same file has now.
+        let taken: Vec<String> = self.media_folder_names();
+        for (was, now) in old.iter().zip(&new) {
+            if was != now && taken.iter().any(|t| t.eq_ignore_ascii_case(now)) && !old.iter().any(|o| o == now && o == was) {
+                return Err(format!("{now} exists already in this folder."));
+            }
+        }
+        Ok(old.into_iter().zip(new).collect())
+    }
+
+    /// Every entry name of the shown folder.
+    fn media_folder_names(&self) -> Vec<String> {
+        self.root.as_ref().and_then(|root| root.list(&self.media_dir).ok()).map(|entries| entries.into_iter().map(|e| e.name).collect()).unwrap_or_default()
+    }
+
+    /// Batch rename dialog: renames the files by the rule. Nothing is renamed when the rule
+    /// is refused; links from tasks and blocks follow each rename.
+    pub fn batch_rename_confirm(&mut self) {
+        let Some(Prompt::BatchRename(files)) = self.prompt.clone() else { return };
+        let names = match self.batch_preview() {
+            Ok(names) => names,
+            Err(e) => {
+                self.batch_error = Some(e);
+                return;
+            }
+        };
+        let Some(root) = self.root.clone() else { return };
+        self.prompt = None;
+        let (mut done, mut failed) = (0, None);
+        for (rel, (old, new)) in files.iter().zip(names) {
+            if old == new {
+                continue;
+            }
+            match root.rename(rel, &new) {
+                Ok(to) => {
+                    if let Some(Err(e)) = self.store.as_ref().map(|store| store.rename_path(rel, &to)) {
+                        failed = Some(e.to_string());
+                    }
+                    self.moved(rel, &to);
+                    done += 1;
+                }
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        self.media_picked.clear();
+        self.reload_records();
+        self.rebuild_rows();
+        self.refresh_media();
+        match failed {
+            Some(e) => self.error(format!("Renamed {done} files, then stopped: {e}")),
+            None => self.notice = Some(Notice::Info(format!("Renamed {done} files"))),
+        }
     }
 
     /// Gallery: asks for the name of a new folder inside the shown one.

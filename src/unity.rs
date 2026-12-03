@@ -88,6 +88,17 @@ fn build_scenes(root: &Root, dir: &Path) -> Vec<String> {
     out
 }
 
+/// The folders that are the Unity project, relative to the root: the project folder itself,
+/// or its `Assets`, `Packages` and `ProjectSettings` when the root is the Unity project (so
+/// the rest of the root stays the user's own). CedarHub only reads inside them.
+pub fn project_dirs(root: &Root) -> Vec<PathBuf> {
+    match locate(root) {
+        Some((dir, _)) if dir.as_os_str().is_empty() => ["Assets", "Packages", "ProjectSettings"].iter().map(PathBuf::from).collect(),
+        Some((dir, _)) => vec![dir],
+        None => Vec::new(),
+    }
+}
+
 /// Reads the Unity project of the root, when it has one.
 pub fn read(root: &Root) -> Option<Project> {
     let (dir, version) = locate(root)?;
@@ -185,6 +196,7 @@ mod tests {
             assert_eq!(p.packages, [("com.unity.inputsystem".to_string(), "1.20.0".to_string())]);
             assert_eq!(p.build_scenes, ["Assets/Scenes/Dock.unity"]);
             assert!(generated(&root).contains(&Path::new(at).join("Library")));
+            assert_eq!(project_dirs(&root).len(), if at.is_empty() { 3 } else { 1 });
             assert!(summary(&p).contains("editor 6000.6.4f1"));
         }
     }

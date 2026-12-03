@@ -1695,12 +1695,138 @@ fn the_gallery_lists_media_by_folder_sorts_and_moves_a_file_without_replacing() 
     assert_eq!(fs::read(f.root().join("refs/forest/a.png")).unwrap().len(), 5);
     assert_eq!(fs::read(f.root().join("refs/a.png")).unwrap().len(), 90);
 
+    fs::write(f.root().join("refs/gate/lamp.png"), TINY_PNG).unwrap();
     f.click("media-folder:refs|gate");
-    assert_eq!(names(&f), ["b.png"]);
-    // A press opens the file in Files.
-    f.click("media:refs|gate|b.png");
-    assert_eq!(f.rt.state.tab, Tab::Files);
-    assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("refs/gate/b.png")));
+    assert_eq!(names(&f).len(), 2);
+    // A press opens the file in place, and Back returns to the tiles.
+    f.click("media:refs|gate|lamp.png");
+    assert_eq!(f.rt.state.tab, Tab::Media);
+    assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("refs/gate/lamp.png")));
+    assert!(f.rt.find("asset-image").is_some() && f.rt.find("media-grid").is_none());
+    f.click("asset-close");
+    assert!(f.rt.state.asset.is_none());
+    assert!(f.rt.find("media-grid").is_some() && f.rt.find("asset-close").is_none());
+
+    // A file opened in Files closes too.
+    f.click("tab:Files");
+    f.click_path("refs");
+    f.click_path("refs/gate");
+    f.click_path("refs/gate/lamp.png");
+    assert!(f.rt.find("asset-image").is_some());
+    f.click("asset-close");
+    assert!(f.rt.state.asset.is_none() && f.rt.find("asset-close").is_none());
+}
+
+#[test]
+fn media_folders_fold_and_files_are_renamed_by_rule_and_deleted() {
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("refs/forest/deep")).unwrap();
+    for file in ["refs/b.png", "refs/a.png", "refs/c.png", "refs/forest/x.png"] {
+        fs::write(f.root().join(file), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
+    }
+    f.click("tab:Media");
+    assert_eq!(f.rt.state.media_dir, Path::new("refs"));
+
+    // Folding a folder hides the folders inside it, and nothing else.
+    assert!(f.rt.find("media-folder:refs|forest|deep").is_some());
+    f.click("media-fold:refs|forest");
+    assert!(f.rt.find("media-folder:refs|forest|deep").is_none() && f.rt.find("media-folder:refs|forest").is_some());
+    f.click("media-fold:refs|forest");
+    assert!(f.rt.find("media-folder:refs|forest|deep").is_some());
+    f.click("media-fold:refs");
+    assert!(f.rt.find("media-folder:refs|forest").is_none());
+    f.click("media-fold:refs");
+
+    // One ticked file is renamed through the usual name dialog.
+    f.click("media-pick:refs|c.png");
+    f.click("media-rename");
+    f.rt.update(|s, _| s.name_edit = rune::TextEdit::new("gate.png"));
+    f.rt.frame(0.0);
+    f.click("name-ok");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("refs/gate.png").is_file() && !f.root().join("refs/c.png").exists());
+    assert_eq!(f.rt.state.tab, Tab::Media);
+
+    // Several are renamed by a rule; the dialog shows the names first and a bad rule renames nothing.
+    f.click("media-pick-all");
+    assert_eq!(f.rt.state.picked().len(), 3);
+    f.click("media-batch");
+    assert!(f.rt.find("batch-preview").is_some());
+    f.rt.update(|s, _| s.batch_rule = rune::TextEdit::new("same"));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("batch-error").is_some(), "one name for three files is refused");
+    f.click("batch-ok");
+    assert!(f.root().join("refs/a.png").is_file(), "nothing is renamed by a refused rule");
+    f.rt.update(|s, _| s.batch_rule = rune::TextEdit::new("lamp_{n:02}"));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("batch-error").is_none());
+    f.click("batch-ok");
+    assert_eq!(f.error(), None);
+    for (old, new) in [("a.png", "lamp_01.png"), ("b.png", "lamp_02.png"), ("gate.png", "lamp_03.png")] {
+        assert!(f.root().join("refs").join(new).is_file() && !f.root().join("refs").join(old).exists(), "{old} is {new}");
+    }
+    assert!(f.rt.state.picked().is_empty());
+
+    // Delete asks first and removes only the ticked files.
+    f.click("media-pick:refs|lamp_02.png");
+    f.click("media-pick:refs|lamp_03.png");
+    f.click("media-delete");
+    assert!(f.root().join("refs/lamp_02.png").is_file(), "nothing goes before the confirmation");
+    f.click("prompt-cancel");
+    assert!(f.root().join("refs/lamp_02.png").is_file());
+    f.click("media-delete");
+    f.click("prompt-delete");
+    assert_eq!(f.error(), None);
+    assert!(!f.root().join("refs/lamp_02.png").exists() && !f.root().join("refs/lamp_03.png").exists());
+    assert!(f.root().join("refs/lamp_01.png").is_file() && f.root().join("refs/forest/x.png").is_file());
+}
+
+#[test]
+fn the_unity_project_folder_is_marked_and_only_read() {
+    let mut f = fixture();
+    let game = f.root().join("Game");
+    for dir in ["ProjectSettings", "Assets/Art"] {
+        fs::create_dir_all(game.join(dir)).unwrap();
+    }
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    fs::write(game.join("Assets/Art/lamp.png"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
+    fs::write(game.join("Assets/notes.txt"), "from Unity").unwrap();
+    fs::write(f.root().join("lamp.png"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
+    let root = f.root().to_path_buf();
+    f.rt.update(move |s, _| s.set_root(&root));
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.game_dirs, [PathBuf::from("Game")]);
+    assert!(f.rt.find("game-badge:Game").is_some(), "the tree marks the game folder");
+
+    // A text file inside opens, but Save refuses it.
+    f.click_path("Game");
+    f.click_path("Game/Assets");
+    f.click_path("Game/Assets/notes.txt");
+    assert!(f.rt.find("doc-read-only").is_some());
+    f.type_text("edit ");
+    f.cmd('s');
+    assert!(f.error().is_some_and(|e| e.contains("only reads")), "{:?}", f.error());
+    assert_eq!(fs::read_to_string(game.join("Assets/notes.txt")).unwrap(), "from Unity");
+    f.cmd('z');
+    f.rt.update(|s, _| s.notice = None);
+
+    // Delete, rename and new entries are refused inside it.
+    f.click_path("Game/Assets/notes.txt");
+    f.cmd('n');
+    assert!(f.rt.find("name-ok").is_none() && f.error().is_some_and(|e| e.contains("only reads")));
+    f.rt.update(|s, _| s.ask_delete());
+    assert!(f.rt.state.prompt.is_none());
+
+    // The gallery shows it without file commands, and nothing can be dragged into it.
+    f.click("tab:Media");
+    f.click("media-folder:Game|Assets|Art");
+    assert!(f.rt.find("media-read-only").is_some() && f.rt.find("media-commands").is_none());
+    assert!(f.rt.find("media-pick:Game|Assets|Art|lamp.png").is_none());
+    f.rt.update(|s, _| s.move_media(Path::new("lamp.png"), Path::new("Game/Assets/Art")));
+    assert!(f.error().is_some_and(|e| e.contains("only reads")));
+    assert!(f.root().join("lamp.png").is_file());
+    f.rt.update(|s, _| s.move_media(Path::new("Game/Assets/Art/lamp.png"), Path::new("")));
+    assert!(game.join("Assets/Art/lamp.png").is_file());
 }
 
 #[test]
@@ -1898,11 +2024,11 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     f.click("gen-keep");
     assert_eq!(f.error(), None);
     assert!(f.root().join("generated/a-lamp-in-fog.png").is_file());
-    assert_eq!(f.rt.state.tab, Tab::Files);
+    assert_eq!(f.rt.state.tab, Tab::Media);
     assert!(f.rt.find("asset-image").is_some(), "the saved picture is open");
 
     // A second one with the same prompt gets its own name; Discard writes nothing.
-    f.click("tab:Media");
+    f.click("asset-close");
     f.click("media-generate-image");
     f.click("gen-size:1536x1024");
     f.click("gen-prompt");

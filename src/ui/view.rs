@@ -141,6 +141,13 @@ fn page_header(s: &State, t: &Theme) -> El {
         .child(col().h_full().justify_end().child(ridge))
 }
 
+/// The mark on the Unity project folder: it is the game itself, and CedarHub only reads it.
+fn game_badge(t: &Theme, rel: &std::path::Path) -> El {
+    el().key(path_key("game-badge", rel)).label("The Unity project of the game: read only").help("The Unity project of the game. CedarHub only reads it.")
+        .h(18.0).px(4.0).center().border(2.0, t.accent_hi)
+        .child(text("GAME · READ ONLY").font(t.small).color(t.accent_hi))
+}
+
 fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
     // The open file has the bright frame; the row the tree commands act on a dim one.
     let open_here = s.open_rel() == Some(r.rel.as_path());
@@ -167,7 +174,8 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         .focus_fill(t.selected)
         .child(el().size(11.0, 10.0).center().child(chevron))
         .child(glyph)
-        .child(text(r.name.clone()).font(t.body).color(t.text).truncate())
+        .child(el().shrink().min_w(0.0).child(text(r.name.clone()).font(t.body).color(if s.game_dirs.contains(&r.rel) { t.accent_hi } else { t.text }).truncate()))
+        .children(s.game_dirs.contains(&r.rel).then(|| game_badge(t, &r.rel)))
         .on_press_tx(move |s: &mut State, tx| {
             s.selected = Some(rel.clone());
             if is_dir { s.toggle_dir(&rel) } else { s.request(Intent::Open(rel.clone()), tx) }
@@ -314,7 +322,9 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
         }
         out.child(paper_button("asset-open-outside".to_string(), "Open outside", "Open the file in the application macOS has for it").on_press_tx(|s: &mut State, tx| s.open_outside(tx)))
     };
+    let back = if s.tab == Tab::Media { "< Back" } else { "Close" };
     let mut header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(paper_button("asset-close".to_string(), back, if s.tab == Tab::Media { "Back to the folder" } else { "Close this file" }).on_press(|s: &mut State| s.close_asset()))
         .child(icon(icons::ASSETS, (11.0, 8.0), 2.0, t.ink))
         .child(el().shrink().min_w(0.0).child(text(a.name.clone()).font(t.heading).color(t.ink).truncate()));
     let body = match &a.kind {
@@ -430,7 +440,9 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner));
     };
     let dirty = doc.dirty();
-    let status = if dirty {
+    let status = if s.locked(&doc.rel) {
+        row().key("doc-read-only").child(text("Read only (Unity project)").font(t.body).color(t.accent))
+    } else if dirty {
         row().gap(8.0).items_center()
             .child(el().size(11.0, 11.0).fill(t.accent_hi))
             .child(text("Unsaved").font(t.body).color(t.accent))
@@ -769,6 +781,9 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Generate {
         return generate_dialog(s, t);
     }
+    if let Prompt::BatchRename(files) = prompt {
+        return batch_dialog(s, t, files.len());
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
         Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate => unreachable!("handled above"),
@@ -780,6 +795,20 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                 .child(spacer())
                 .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_document_confirm())),
         ),
+        Prompt::BatchRename(_) => unreachable!("handled above"),
+        Prompt::DeleteMany(files) => {
+            let how = if s.delete == crate::workspace::Delete::Trash { "They move to the Trash." } else { "This cannot be undone." };
+            let names: Vec<String> = files.iter().take(6).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+            let more = if files.len() > 6 { format!(" and {} more", files.len() - 6) } else { String::new() };
+            (
+                "Delete",
+                format!("Delete {} files: {}{more}? {how}", files.len(), names.join(", ")),
+                row().gap(16.0)
+                    .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                    .child(spacer())
+                    .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_many_confirm())),
+            )
+        }
         Prompt::ToUnity(rel) => (
             "Copy into Unity",
             format!("Copy {} into {}/ of the Unity project? Nothing is replaced and the file here stays. Unity imports the copy and writes its .meta file when its window is next active.", rel.display(), s.unity_import_dir().unwrap_or_default().display()),
@@ -940,6 +969,43 @@ fn ai_settings(s: &State, t: &Theme) -> El {
         "A local server: the text stays on this Mac. Start the server in LM Studio first."
     };
     out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap())
+}
+
+/// The batch rename dialog: a rule, and the names it gives before anything is renamed.
+fn batch_dialog(s: &State, t: &Theme, count: usize) -> El {
+    let field = text_input(&s.batch_rule, t.body).key("batch-rule").label("Rule").color(t.ink).autofocus()
+        .w_full().single_line().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(|s: &mut State| { s.batch_error = None; &mut s.batch_rule })
+        .on_submit(|s: &mut State, _| s.batch_rename_confirm());
+    let preview = s.batch_preview();
+    let mut list = col().key("batch-preview").w_full().gap(4.0);
+    match &preview {
+        Ok(names) => {
+            for (old, new) in names.iter().take(8) {
+                list = list.child(row().w_full().gap(11.0).items_center()
+                    .child(el().grow(1.0).w(0.0).min_w(0.0).child(text(old.clone()).font(t.body).color(t.muted).truncate()))
+                    .child(text(">").font(t.body).color(t.muted))
+                    .child(el().grow(1.0).w(0.0).min_w(0.0).child(text(new.clone()).font(t.body).color(if old == new { t.muted } else { t.text }).truncate())));
+            }
+            if names.len() > 8 {
+                list = list.child(text(format!("and {} more", names.len() - 8)).font(t.body).color(t.muted));
+            }
+        }
+        Err(e) => list = list.child(text(e.clone()).key("batch-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap()),
+    }
+    let inner = col().w_full().padding(22.0).gap(16.0)
+        .child(text(format!("Rename {count} files")).font(t.heading).color(t.title))
+        .child(text("{name} is the old name, {n} a number from 1 ({n:03} gives 001). Each file keeps its extension. Links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap())
+        .child(el().w_full().px(11.0).py(8.0).fill(t.paper).border(2.0, t.muted).child(field))
+        .child(list)
+        .child(row().w_full().gap(16.0)
+            .child(button(t, "prompt-cancel", "Cancel", false, false).on_press(|s: &mut State| s.prompt_cancel()))
+            .child(spacer())
+            .child(button(t, "batch-ok", "Rename", true, false).disabled(preview.is_err()).opacity(if preview.is_err() { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.batch_rename_confirm())));
+    let dialog = col().key("prompt").role("dialog").label("Rename files").w(660.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
 /// Settings: the ElevenLabs key that sound generation uses.
@@ -1404,20 +1470,16 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .on_edit(move |s: &mut State| draft_field(s, kind, 0))
         .on_submit(move |s: &mut State, _| { s.save_record(kind); });
     let header = row().mx(22.0).min_h(66.0).py(8.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .children((kind == Kind::Task).then(|| el().key("task-board").role("button").label("Back to the board").help("Back to the board").focusable(true)
+            .h(38.0).px(11.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.focus)
+            .child(text("< Back").font(t.body).color(t.ink))
+            .on_press_tx(|s: &mut State, tx| s.request(Intent::Board, tx))))
         .child(match kind {
             Kind::Task => icon(icons::CHECK, (8.0, 8.0), 2.0, t.ink),
             _ => icon(icons::BLOCKS, (11.0, 7.0), 2.0, t.ink),
         })
         .child(el().grow(1.0).min_w(0.0).child(title))
         .child(status);
-    let header = if kind == Kind::Task {
-        header.child(el().key("task-board").role("button").label("Back to the board").focusable(true)
-            .h(38.0).px(11.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.focus)
-            .child(text("Board").font(t.body).color(t.ink))
-            .on_press_tx(|s: &mut State, tx| s.request(Intent::Board, tx)))
-    } else {
-        header
-    };
     let header = header
         .child(history_buttons(s, t))
         .child(beautify_button(t))
@@ -1736,17 +1798,29 @@ fn media_list(s: &State, t: &Theme) -> El {
     if s.root.is_none() {
         list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
     }
-    for f in &s.media_folders {
+    for (f, parent) in s.media_tree() {
         let (here, target) = (f.rel == s.media_dir, s.media_drag.is_some() && s.media_drop.as_ref() == Some(&f.rel));
         let depth = f.rel.components().count();
         let name = if depth == 0 { s.root.as_ref().map(|r| r.name()).unwrap_or_default() } else { f.rel.file_name().unwrap_or_default().to_string_lossy().into_owned() };
-        let (open, hover, leave, drop) = (f.rel.clone(), f.rel.clone(), f.rel.clone(), f.rel.clone());
+        let (open, hover, leave, drop, fold) = (f.rel.clone(), f.rel.clone(), f.rel.clone(), f.rel.clone(), f.rel.clone());
+        let folded = s.media_collapsed.contains(&f.rel);
+        let game = s.game_dirs.contains(&f.rel);
+        let chevron = if parent {
+            el().key(path_key("media-fold", &f.rel)).role("button").label(if folded { format!("Show the folders in {name}") } else { format!("Hide the folders in {name}") }).focusable(true)
+                .size(22.0, 27.0).center().focus_ring(2.0, 0.0, t.focus)
+                .child(if folded { icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 2.0, t.muted) } else { icon(icons::CHEVRON_DOWN, (5.0, 3.0), 2.0, t.muted) })
+                .on_press(move |s: &mut State| s.toggle_media_folder(&fold))
+        } else {
+            el().size(22.0, 27.0)
+        };
         list = list.child(row().key(path_key("media-folder", &f.rel)).role("button").label(format!("{name}, {} media files", f.items)).focusable(true)
-            .w_full().h(33.0).pl(6.0 + depth as f32 * 16.0).pr(8.0).gap(8.0).items_center()
+            .w_full().h(33.0).pl(2.0 + depth as f32 * 16.0).pr(8.0).gap(4.0).items_center()
             .border(2.0, if target { t.accent_hi } else if here { t.focus } else { t.focus.alpha(0.0) })
             .fill(if here || target { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(chevron)
             .child(layered(&[(icons::FOLDER, t.folder), (icons::FOLDER_SHADE, t.folder_shade)], (11.0, 8.0), 2.0))
-            .child(el().grow(1.0).min_w(0.0).child(text(name).font(t.body).color(if f.items == 0 && !here { t.muted } else { t.text }).truncate()))
+            .child(el().grow(1.0).min_w(0.0).pl(4.0).child(text(name).font(t.body).color(if game { t.accent_hi } else if f.items == 0 && !here { t.muted } else { t.text }).truncate()))
+            .children(game.then(|| game_badge(t, &f.rel)))
             .child(text(if f.items == 0 { String::new() } else { f.items.to_string() }).font(t.body).color(t.muted))
             .on_press(move |s: &mut State| s.open_media_dir(&open))
             .on_payload_hover(move |s: &mut State, h: &PayloadHover, _| match h.phase() {
@@ -1769,6 +1843,10 @@ fn media_list(s: &State, t: &Theme) -> El {
 
 /// Gallery: the media of the shown folder as tiles, with the order and the kind filter above.
 fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
+    // An opened file is shown here, in place of the tiles, until Back.
+    if let (true, Some(asset)) = (s.media_view, &s.asset) {
+        return asset_panel(s, asset, t);
+    }
     let chip = |key: String, label: &str, on: bool| el().key(key).role("radio").label(label.to_string()).focusable(true).checked(on)
         .h(27.0).px(8.0).center().border(2.0, t.ink).fill(if on { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
         .child(text(label.to_string()).font(t.body).color(if on { t.paper } else { t.ink }));
@@ -1794,6 +1872,25 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
             .child(chip("media-generate-model".to_string(), "AI 3D", false).help("Generate a 3D model from a prompt through the Blender MCP server. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Model)))
             .child(chip("media-generate-sound".to_string(), "AI sound", false).help("Generate a sound from a prompt with ElevenLabs. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Sound))))
         .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
+    // The file commands act on the ticked tiles. The Unity project is only read, so it gets none.
+    let locked = s.locked(&s.media_dir);
+    let picked = s.picked().len();
+    let command = |key: &str, label: &str, help: &str, on: bool| el().key(key.to_string()).role("button").label(help.to_string()).help(help.to_string()).focusable(on).disabled(!on)
+        .h(27.0).px(8.0).center().border(2.0, t.ink).opacity(if on { 1.0 } else { 0.4 }).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text(label.to_string()).font(t.body).color(t.ink));
+    let header = if locked {
+        header.child(row().key("media-read-only").w_full().gap(11.0).items_center()
+            .child(game_badge(t, &s.media_dir))
+            .child(text("The Unity project of the game. CedarHub only reads it: change it in Unity.").font(t.body).color(t.ink_muted)))
+    } else {
+        header.child(row().key("media-commands").w_full().gap(8.0).items_center().flex_wrap()
+            .child(command("media-pick-all", if picked > 0 && picked == shown.len() { "Select none" } else { "Select all" }, "Tick every file shown, or none", !shown.is_empty()).on_press(|s: &mut State| s.pick_all()))
+            .child(text(if picked == 0 { "Tick files to change them".to_string() } else { format!("{picked} selected") }).key("media-picked").font(t.body).color(t.ink_muted))
+            .child(spacer())
+            .child(command("media-rename", "Rename", "Rename the one ticked file", picked == 1).on_press(|s: &mut State| s.ask_media_rename()))
+            .child(command("media-batch", "Rename by rule", "Rename the ticked files by a rule", picked > 0).on_press(|s: &mut State| s.ask_batch_rename()))
+            .child(command("media-delete", "Delete", "Delete the ticked files", picked > 0).on_press(|s: &mut State| s.ask_media_delete())))
+    };
 
     let mut grid = row().key("media-grid").w_full().flex_wrap().gap(11.0);
     for item in shown.iter().take(s.media_shown) {
@@ -1811,18 +1908,27 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
                 el().size(THUMB, 99.0).center().fill(t.paper).border(2.0, color).child(text(word).font(t.body).color(color))
             }
         };
-        let (open, drag, start) = (item.rel.clone(), item.rel.clone(), item.rel.clone());
+        let (open, drag, start, pick) = (item.rel.clone(), item.rel.clone(), item.rel.clone(), item.rel.clone());
         let lifted = s.media_drag.as_ref() == Some(&item.rel);
-        grid = grid.child(col().key(path_key("media", &item.rel)).role("button").label(format!("Open {}", item.name)).help("Press to open in Files; drag onto a folder to move it there").focusable(true)
-            .w(THUMB + 20.0).padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).hover_fill(t.paper).focus_ring(2.0, 2.0, t.accent_hi)
-            .opacity(if lifted { 0.45 } else { 1.0 })
+        let ticked = s.media_picked.contains(&item.rel);
+        let face = col().key(path_key("media", &item.rel)).role("button").label(format!("Open {}", item.name)).help("Press to open; drag onto a folder to move it there").focusable(true)
+            .w_full().gap(6.0).focus_ring(2.0, 2.0, t.accent_hi)
             .child(picture)
             .child(text(item.name.clone()).font(t.small).color(t.ink).truncate())
-            .child(text(crate::stats::size(item.bytes)).font(t.small).color(t.ink_muted))
             .on_press_tx(move |s: &mut State, tx| s.open_media(&open, tx))
             .drag_payload(MediaDrag(drag)).drag_preview_label(item.name.clone())
             .on_payload_drag_start(move |s: &mut State, _, _| s.media_drag = Some(start.clone()))
-            .on_payload_drag_end(|s: &mut State, _, _| (s.media_drag, s.media_drop) = (None, None)));
+            .on_payload_drag_end(|s: &mut State, _, _| (s.media_drag, s.media_drop) = (None, None));
+        let tick = el().key(path_key("media-pick", &item.rel)).role("checkbox").label(format!("Select {}", item.name)).focusable(true).checked(ticked)
+            .size(16.0, 16.0).center().border(2.0, t.ink).fill(if ticked { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+            .children(ticked.then(|| icon(icons::CHECK, (8.0, 8.0), 1.0, t.paper)))
+            .on_press(move |s: &mut State| s.toggle_pick(&pick));
+        grid = grid.child(col().w(THUMB + 20.0).padding(8.0).gap(6.0).fill(if ticked { t.paper } else { t.paper_inset }).border(2.0, if ticked { t.ink } else { t.ink_muted }).hover_fill(t.paper)
+            .opacity(if lifted { 0.45 } else { 1.0 })
+            .child(face)
+            .child(row().w_full().gap(6.0).items_center()
+                .children((!locked).then_some(tick))
+                .child(text(crate::stats::size(item.bytes)).font(t.small).color(t.ink_muted))));
     }
     let mut body = col().w_full().gap(16.0).pr(16.0);
     if shown.is_empty() {

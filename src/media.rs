@@ -171,6 +171,49 @@ pub fn sort(items: &mut [Item], by: Sort, descending: bool) {
     });
 }
 
+/// New names for `names` (files of one folder, in order) from a rule: `{name}` is the old
+/// name without its extension, `{n}` a counter from `start` (`{n:03}` pads it with zeros).
+/// Each file keeps its extension. An error when the rule gives an empty or a repeated name.
+pub fn batch_names(names: &[String], rule: &str, start: u32) -> Result<Vec<String>, String> {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return Err("Write a rule, such as ref_{n:03} or {name}_old.".to_string());
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for (i, old) in names.iter().enumerate() {
+        let (stem, ext) = match old.rfind('.').filter(|dot| *dot > 0) {
+            Some(dot) => (&old[..dot], &old[dot..]),
+            None => (old.as_str(), ""),
+        };
+        let n = start as usize + i;
+        let (mut new, mut rest) = (String::new(), rule);
+        while let Some(open) = rest.find('{') {
+            new.push_str(&rest[..open]);
+            let Some(close) = rest[open..].find('}') else { return Err("A { in the rule has no }.".to_string()) };
+            let token = &rest[open + 1..open + close];
+            match token {
+                "name" => new.push_str(stem),
+                "n" => new.push_str(&n.to_string()),
+                _ => match token.strip_prefix("n:").and_then(|w| w.parse::<usize>().ok()).filter(|w| *w <= 9) {
+                    Some(width) => new.push_str(&format!("{n:0width$}")),
+                    None => return Err(format!("{{{token}}} is not known. Use {{name}}, {{n}} or {{n:03}}.")),
+                },
+            }
+            rest = &rest[open + close + 1..];
+        }
+        new.push_str(rest);
+        if new.trim().is_empty() {
+            return Err("The rule gives an empty name.".to_string());
+        }
+        out.push(format!("{}{ext}", new.trim()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(twice) = out.iter().find(|name| !seen.insert(name.to_lowercase())) {
+        return Err(format!("The rule gives the name {twice} more than once. Add {{n}} or {{name}}."));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +243,17 @@ mod tests {
         sort(&mut got, Sort::Kind, false);
         assert_eq!(names(&got), ["a.jpg", "b.PNG", "tap.wav", "tower.fbx"]);
         assert!(items(&root, Path::new("../outside")).is_empty());
+    }
+
+    #[test]
+    fn batch_names_follow_the_rule_and_keep_extensions() {
+        let names: Vec<String> = ["a.jpg", "b.PNG", "noext"].iter().map(|n| n.to_string()).collect();
+        assert_eq!(batch_names(&names, "ref_{n:03}", 9).unwrap(), ["ref_009.jpg", "ref_010.PNG", "ref_011"]);
+        assert_eq!(batch_names(&names, " {name}-{n} ", 1).unwrap(), ["a-1.jpg", "b-2.PNG", "noext-3"]);
+        assert_eq!(batch_names(&names[..1], "tower", 1).unwrap(), ["tower.jpg"]);
+        assert_eq!(batch_names(&names, "same", 1).unwrap(), ["same.jpg", "same.PNG", "same"]);
+        let twins: Vec<String> = ["a.jpg", "b.JPG"].iter().map(|n| n.to_string()).collect();
+        assert!(batch_names(&twins, "same", 1).unwrap_err().contains("more than once"));
+        assert!(batch_names(&names, "x{n", 1).is_err() && batch_names(&names, "{date}", 1).is_err() && batch_names(&names, "  ", 1).is_err());
     }
 }
