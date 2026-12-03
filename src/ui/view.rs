@@ -313,7 +313,7 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
     let outside = || {
         let mut out = row().gap(8.0).items_center();
         if s.can_send_to_unity() {
-            out = out.child(paper_button("asset-to-unity".to_string(), "To Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
+            out = out.child(paper_button("asset-to-unity".to_string(), "Export to Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
         }
         if s.to_blender_busy.is_some() {
             out = out.child(text("Importing into Blender...").key("asset-to-blender-busy").font(t.body).color(t.ink_muted));
@@ -396,7 +396,7 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
     };
     header = header.child(spacer());
     if matches!(a.kind, AssetKind::Image(_) | AssetKind::Sound(..) | AssetKind::Video(..)) && s.can_send_to_unity() {
-        header = header.child(paper_button("asset-to-unity".to_string(), "To Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
+        header = header.child(paper_button("asset-to-unity".to_string(), "Export to Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
     }
     header = header.child(text(crate::stats::size(a.bytes as u64)).font(t.body).color(t.ink_muted));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(body);
