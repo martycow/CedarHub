@@ -87,6 +87,8 @@ pub struct Settings {
     pub ai_models: [String; 4],
     /// The address of the LM Studio local server.
     pub lm_studio_url: String,
+    /// Names of the context files in the project root that go with AI requests.
+    pub ai_context: Vec<String>,
 }
 
 /// The settings key of a provider's model.
@@ -106,6 +108,7 @@ impl Default for Settings {
             ai_provider: Provider::default(),
             ai_models: Default::default(),
             lm_studio_url: LM_STUDIO_URL.to_string(),
+            ai_context: Vec::new(),
         }
     }
 }
@@ -171,6 +174,8 @@ impl Settings {
                 "tree_width" => s.tree_width = value.parse::<f32>().ok().filter(|w| w.is_finite()).map_or(TREE_WIDTH.default, |w| TREE_WIDTH.clamp(w.round() as i32)),
                 "ai_provider" => s.ai_provider = Provider::parse(&value).unwrap_or_default(),
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
+                // Only the known names count, so the file cannot point a request at another file.
+                "ai_context" => s.ai_context = crate::ai::CONTEXT_FILES.iter().filter(|name| value.split(',').any(|v| v.trim() == **name)).map(|name| name.to_string()).collect(),
                 key => {
                     if let Some(p) = Provider::ALL.into_iter().find(|p| model_key(*p) == key) {
                         s.ai_models[p.index()] = value.trim().to_string();
@@ -191,7 +196,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -217,6 +222,9 @@ impl Settings {
         }
         if self.lm_studio_url != LM_STUDIO_URL {
             lines.push(format!("lm_studio_url = {}", quote(&self.lm_studio_url)));
+        }
+        if !self.ai_context.is_empty() {
+            lines.push(format!("ai_context = {}", quote(&self.ai_context.join(", "))));
         }
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;

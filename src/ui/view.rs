@@ -778,7 +778,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
         .child(line("Goes to", job.ask.destination()));
     inner = match &job.stage {
         AiStage::Confirm => inner
-            .child(line("Sends", format!("{}: {} characters. Nothing has been sent yet.", job.subject, job.ask.text.chars().count())))
+            .child(line("Sends", format!("{}: {} characters. Nothing has been sent yet.", job.subject, job.ask.text.chars().count() + job.ask.context.chars().count())))
             .child(boxed("ai-preview", "The text that will be sent (read-only)", &job.preview))
             .child(row().w_full().pt(11.0).child(cancel("Cancel").autofocus()).child(spacer()).child(send("Send"))),
         AiStage::Waiting => inner
@@ -806,6 +806,41 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// Settings: the context files of the project, each with Open or Create and a box that sends
+/// it with AI requests.
+fn context_settings(s: &State, t: &Theme) -> El {
+    let mut out = col().key("context-files").role("group").label("Context files").w_full().gap(8.0)
+        .child(text("Context files").font(t.body).color(t.text))
+        .child(text("Files in the project folder that tell AI tools about the project. A ticked file goes with every AI request, as background; the confirmation shows it.")
+            .font(t.body).color(t.muted).w_full().wrap());
+    if s.root.is_none() {
+        return out.child(text("Choose a project folder first.").font(t.body).color(t.muted));
+    }
+    for f in &s.context_files {
+        let name = f.name;
+        let state = match f.bytes {
+            Some(bytes) if bytes > crate::ai::MAX_CONTEXT_BYTES => format!("{}, too large to send", crate::stats::size(bytes)),
+            Some(bytes) => crate::stats::size(bytes),
+            None => "not in the project".to_string(),
+        };
+        let tick = el().key(format!("context-send:{name}")).role("checkbox").label(format!("Send {name} with AI requests")).focusable(true).checked(f.send)
+            .size(26.0, 26.0).center().border(2.0, if f.send { t.text } else { t.muted }).fill(t.bar).focus_ring(2.0, 2.0, t.focus)
+            .child(if f.send { icon(icons::CHECK, (8.0, 8.0), 2.0, t.accent_hi) } else { el() })
+            .on_press(move |s: &mut State| s.toggle_context(name));
+        let action = if f.bytes.is_some() {
+            button(t, &format!("context-open:{name}"), "Open", false, false).help("Open the file in Files").on_press_tx(move |s: &mut State, tx| s.open_context(name, tx))
+        } else {
+            button(t, &format!("context-create:{name}"), "Create", false, false).help("Create the file with a short starting text").on_press(move |s: &mut State| s.create_context(name))
+        };
+        out = out.child(row().w_full().gap(11.0).items_center()
+            .child(tick)
+            .child(el().w(132.0).child(text(name).font(t.body).color(t.text)))
+            .child(el().grow(1.0).min_w(0.0).child(text(state).key(format!("context-state:{name}")).font(t.body).color(t.muted).truncate()))
+            .child(action));
+    }
+    out
+}
+
 fn settings_dialog(s: &State, t: &Theme) -> El {
     let mut modes = row().key("smoothing").role("radiogroup").label("Font smoothing").focus_group().gap(4.0);
     for mode in Smoothing::ALL {
@@ -818,8 +853,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text(mode.label()).font(t.body).color(if on { t.text } else { t.muted }))
             .on_press_tx(move |s: &mut State, tx| s.set_smoothing(mode, tx)));
     }
-    let inner = col().w_full().padding(22.0).gap(16.0)
-        .child(text("Settings").font(t.heading).color(t.title))
+    let body = col().w_full().gap(16.0).pr(16.0)
         .child(row().w_full().gap(11.0).items_center()
             .child(text("Font smoothing").font(t.body).color(t.text))
             .child(spacer())
@@ -832,10 +866,17 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2))
         .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
             .font(t.body).color(t.muted))
+        .child(el().w_full().h(2.0).fill(t.line_dim))
         .child(ai_settings(s, t))
+        .child(el().w_full().h(2.0).fill(t.line_dim))
+        .child(context_settings(s, t));
+    // The list can grow past the window, so it scrolls between the title and Close.
+    let inner = col().w_full().padding(22.0).gap(16.0)
+        .child(text("Settings").font(t.heading).color(t.title))
+        .child(col().key("settings-scroll").w_full().max_h(660.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(spacer())
             .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
-    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(770.0)
+    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(880.0)
         .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)

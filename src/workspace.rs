@@ -223,6 +223,12 @@ impl Root {
         }
     }
 
+    /// The size of the file `rel`; `None` when it is not a file inside the root.
+    pub fn size(&self, rel: &Path) -> Option<u64> {
+        let full = self.resolve(rel).ok()?;
+        fs::metadata(full).ok().filter(|m| m.is_file()).map(|m| m.len())
+    }
+
     /// The bytes of the file `rel`, up to `max` bytes long.
     pub fn read_bytes(&self, rel: &Path, max: u64) -> Result<Vec<u8>, FsError> {
         let full = self.resolve(rel)?;

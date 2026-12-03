@@ -1371,3 +1371,53 @@ fn statistics_count_the_tracker_and_the_files_and_open_the_heaviest() {
     assert_eq!(f.rt.state.tab, Tab::Files);
     assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("notes/big.png")));
 }
+
+#[test]
+fn context_files_are_created_never_replaced_and_sent_only_when_ticked() {
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert_eq!(ask.text, "# Night watch\n\nThe lamp burns oil.\n", "the message stays the block alone");
+        assert!(ask.context.starts_with("--- AGENTS.md ---\n# AGENTS.md") && !ask.context.contains("CLAUDE"));
+        assert!(ask.system().starts_with(Mode::Revise.system()) && ask.system().ends_with(&ask.context));
+        Ok("ok".to_string())
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    fs::write(f.root().join("CLAUDE.md"), "mine\n").unwrap();
+
+    f.click("settings");
+    assert!(f.rt.find("context-create:AGENTS.md").is_some() && f.rt.find("context-open:CLAUDE.md").is_some());
+    assert!(f.rt.find("context-create:CLAUDE.md").is_none(), "an existing file offers Open, not Create");
+    f.click("context-create:AGENTS.md");
+    assert!(f.disk("AGENTS.md").starts_with("# AGENTS.md\n"));
+    assert_eq!(f.disk("CLAUDE.md"), "mine\n");
+    f.rt.update(|s, _| s.create_context("CLAUDE.md"));
+    assert_eq!(f.disk("CLAUDE.md"), "mine\n", "Create never replaces a file");
+    f.rt.update(|s, _| s.notice = None);
+
+    // Nothing is sent with requests until a file is ticked.
+    assert!(f.rt.state.settings.ai_context.is_empty());
+    f.click("context-send:AGENTS.md");
+    assert_eq!(f.rt.state.settings.ai_context, ["AGENTS.md"]);
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).ai_context, ["AGENTS.md"]);
+    f.click("settings-close");
+
+    f.click("tab:Blocks");
+    f.add("Night watch");
+    f.click("record-body");
+    f.enter("The lamp burns oil.");
+    f.cmd('s');
+    f.click("block-ai");
+    let job = f.rt.state.ai_job.as_ref().unwrap();
+    assert!(job.subject.ends_with("with the context files AGENTS.md"));
+    assert!(job.preview.text.contains("--- AGENTS.md ---") && job.preview.text.ends_with("The lamp burns oil.\n"), "the confirmation shows all that is sent");
+    f.click("ai-send");
+    f.settle("the reply", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done));
+
+    // Open leads to the file in Files.
+    f.click("prompt-cancel");
+    f.click("settings");
+    f.click("context-open:AGENTS.md");
+    assert!(!f.rt.state.settings_open && f.rt.state.tab == Tab::Files);
+    assert!(f.doc_text().starts_with("# AGENTS.md\n"));
+}

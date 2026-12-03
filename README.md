@@ -19,7 +19,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1440x900) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 85 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 86 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
@@ -44,7 +44,8 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.
 - **Project tree width:** drag the grip between the tree and the editor, 220 to 560 pt.
 - **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.
-- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width`, `text_wrap` (written as `off` only when wrapping is off), `last_root` and the AI choices (`ai_provider`, `ai_model_<provider>`, `lm_studio_url`; written only when they differ from the defaults). The Settings button in the top bar edits smoothing, text wrap, heading sizes and the AI choices. API keys are never in this file. `CEDARHUB_CONFIG_DIR` overrides the directory.
+- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width`, `text_wrap` (written as `off` only when wrapping is off), `last_root` and the AI choices (`ai_provider`, `ai_model_<provider>`, `lm_studio_url`, `ai_context`; written only when they differ from the defaults). The Settings button in the top bar edits smoothing, text wrap, heading sizes, the AI choices and the context files. API keys are never in this file. `CEDARHUB_CONFIG_DIR` overrides the directory.
+- **Context files:** Settings lists `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `README.md` of the project root with their size. Open shows the file in Files; Create writes a short starting text and never replaces a file. A ticked file (`ai_context`, nothing ticked by default) goes with every AI request as background next to the instructions, so the message stays the document or block alone; the confirmation names the files and shows their text. A file over 64 KB is not sent.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
 
 ## Tasks, design blocks and links (Stage 2)
@@ -73,7 +74,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Read-only screen** (the Stats tab), counted when it opens and on Refresh.
 - **Tracker:** open tasks, tasks per status, overdue, due in 7 days, high priority, open without a due date; done in 7 and 30 days, created in 7 days, the oldest open task; open / all tasks per tag.
 - **Design texts:** blocks per status, words, stored versions, empty blocks, the most revised block; documents, documents with stale sections, exports by state; proposals waiting in the Inbox.
-- **Files and assets** (`src/stats.rs`): files, folders and total size; count and size per kind (images, audio, 3D models, video, text and data, code, Unity, other); the eight heaviest files (a press opens one in Files), the largest top-level folder, empty files. Dot-entries and links are skipped; the scan stops at 50,000 entries and says so.
+- **Files and assets** (`src/stats.rs`): files, folders and total size; count and size per kind (images, audio, 3D models, video, text and data, code, Unity, other); the five heaviest files (a press opens one in Files), the largest top-level folder, empty files. Dot-entries and links are skipped; the scan stops at 50,000 entries and says so.
 
 ## AI providers (Stage 3)
 
