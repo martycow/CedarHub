@@ -48,7 +48,16 @@ pub fn find() -> Option<PathBuf> {
     if app.is_file() {
         return Some(app);
     }
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join("blender")).find(|p| p.is_file()))
+    if cfg!(windows) {
+        // The installer's folder: `Program Files\Blender Foundation\Blender 5.3\blender.exe`; the newest wins.
+        let base = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into())).join("Blender Foundation");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(base).into_iter().flatten().flatten().map(|e| e.path().join("blender.exe")).filter(|p| p.is_file()).collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return Some(newest);
+        }
+    }
+    crate::paths::find_program("blender", &[])
 }
 
 /// Blender's arguments for one conversion: no window, no user add-ons or preferences, no

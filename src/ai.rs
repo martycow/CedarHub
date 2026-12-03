@@ -360,14 +360,7 @@ pub fn cli_args(ask: &Ask) -> Vec<String> {
 /// The `claude` program: on `PATH`, or where its installers put it. An app started from the
 /// Finder has a short `PATH`, so those folders are looked at too.
 pub fn find_cli() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    if let Some(home) = home {
-        dirs.extend([home.join(".local/bin"), home.join(".claude/local")]);
-    }
-    dirs.into_iter().map(|d| d.join("claude")).find(|p| p.is_file())
+    crate::paths::find_program("claude", &[".claude/local"])
 }
 
 fn agent() -> ureq::Agent {

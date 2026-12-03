@@ -169,8 +169,8 @@ pub fn summary(p: &Project) -> String {
 
 // ── The Unity Editor, through its own MCP relay ─────────────────────────────────────────────
 
-/// Where Unity installs its relay on macOS, below the home folder.
-const RELAY: &str = ".unity/relay/relay_mac_arm64.app/Contents/MacOS/relay_mac_arm64";
+/// Where Unity installs its relays, below the home folder.
+const RELAY_DIR: &str = ".unity/relay";
 /// How long the relay may take to get the editor's tools after it starts.
 const TOOLS_WAIT: Duration = Duration::from_secs(8);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -179,8 +179,19 @@ pub const MAX_ANSWER_CHARS: usize = 64 * 1024;
 
 /// The relay command when the settings hold none: the installed relay, in MCP mode.
 pub fn relay_command() -> Option<String> {
-    let relay = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?).join(RELAY);
-    relay.is_file().then(|| format!("{} --mcp", relay.display()))
+    let dir = crate::paths::home()?.join(RELAY_DIR);
+    // macOS: `relay_mac_arm64.app/Contents/MacOS/relay_mac_arm64`; Windows: a `relay_win*.exe`.
+    let mut found: Vec<PathBuf> = fs::read_dir(&dir).ok()?.flatten().filter_map(|e| {
+        let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+        let stem = name.strip_suffix(".app").or_else(|| name.strip_suffix(".exe")).unwrap_or(&name).to_string();
+        let wanted = if cfg!(windows) { stem.starts_with("relay_win") } else { stem.starts_with("relay_mac") || stem.starts_with("relay_linux") };
+        let program = if name.ends_with(".app") { path.join("Contents/MacOS").join(&stem) } else { path };
+        (wanted && program.is_file()).then_some(program)
+    }).collect();
+    found.sort();
+    let relay = found.into_iter().next()?;
+    // A path with a space cannot be one word of a command line; the user sets the command then.
+    (!relay.display().to_string().contains(char::is_whitespace)).then(|| format!("{} --mcp", relay.display()))
 }
 
 /// The program and arguments that start the relay for the Unity project at `project`.

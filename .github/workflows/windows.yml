@@ -1,0 +1,35 @@
+# Builds CedarHub for Windows 11 (x64) and keeps the .exe as an artifact.
+# Started by hand: Actions > Windows build > Run workflow, or `gh workflow run windows.yml`.
+name: Windows build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/cedarhub.exe dist/CedarHub.exe
+          Copy-Item README.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CedarHub-windows-x64
+          path: dist
+          if-no-files-found: error
+      - name: Tests (reported, do not fail the build)
+        continue-on-error: true
+        run: cargo test

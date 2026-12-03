@@ -135,7 +135,7 @@ pub fn default_path() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CEDARHUB_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join(FILE));
     }
-    let home = || std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let home = crate::paths::home;
     let dir = if cfg!(target_os = "macos") {
         home()?.join("Library/Application Support/CedarHub")
     } else if cfg!(windows) {

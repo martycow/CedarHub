@@ -16,13 +16,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Folders looked at besides `PATH`: an app started from the Finder has a short `PATH`.
 fn search_dirs() -> Vec<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
-    }
-    dirs
+    crate::paths::program_dirs(&[])
 }
 
 /// Splits a command line as the settings hold it (`uvx mcp-for-blender --port 9877`) and finds
@@ -30,10 +24,10 @@ fn search_dirs() -> Vec<PathBuf> {
 pub fn command(line: &str) -> Result<(PathBuf, Vec<String>), String> {
     let mut words = line.split_whitespace().map(str::to_string);
     let program = words.next().ok_or("No MCP server command is set.")?;
-    let found = if program.contains('/') {
-        Some(PathBuf::from(&program)).filter(|p| p.is_file())
+    let found = if program.contains(['/', '\\']) {
+        crate::paths::program_at(Path::new(&program))
     } else {
-        search_dirs().into_iter().map(|d| d.join(&program)).find(|p| p.is_file())
+        crate::paths::find_program(&program, &[])
     };
     Ok((found.ok_or(format!("The command {program} was not found."))?, words.collect()))
 }

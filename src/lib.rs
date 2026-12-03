@@ -16,6 +16,7 @@ pub mod mcp_client;
 pub mod settings;
 pub mod media;
 pub mod model;
+pub mod paths;
 pub mod presets;
 pub mod stats;
 pub mod unity;
