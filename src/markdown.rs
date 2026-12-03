@@ -128,6 +128,11 @@ fn block(line: &str, at: usize, fence: &mut Option<(u8, usize)>, out: &mut Vec<D
         return;
     }
 
+    // A one-line HTML comment, such as the block trace of an assembled design document.
+    if body.starts_with("<!--") && body.trim_end().ends_with("-->") {
+        push(out, whole, Kind::Marker);
+        return;
+    }
     let at = at + indent;
     // ATX heading: one to six `#`, then a space or the end of the line.
     let hashes = body.bytes().take_while(|b| *b == b'#').count();

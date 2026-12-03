@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod document;
 pub mod markdown;
 pub mod settings;
 pub mod store;
@@ -112,6 +113,21 @@ pub fn build() -> App<State> {
                 }
                 s.ask_history();
                 s.pick_version(1);
+            }),
+            ("document", |s| {
+                records_scene(s, app::Tab::Blocks);
+                s.set_tab(app::Tab::Documents);
+                if s.documents.is_empty() {
+                    s.new_title = rune::TextEdit::new("Cedar Station design");
+                    s.add_document();
+                    for id in s.blocks.iter().map(|b| b.id.clone()).collect::<Vec<_>>() {
+                        s.ask_add_section();
+                        s.add_section(&id);
+                    }
+                }
+                if let Some(id) = s.documents.first().map(|d| d.id.clone()) {
+                    s.select_document(&id);
+                }
             }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),

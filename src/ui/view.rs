@@ -83,7 +83,7 @@ fn tabs(s: &State, t: &Theme) -> El {
         ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("Assets", icons::ASSETS, (11.0, 8.0), None),
-        ("Documents", icons::FILE, (11.0, 10.0), None),
+        ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
     ];
     let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
         .border_sides([0.0, 0.0, 2.0, 0.0], t.line);
@@ -113,6 +113,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Files => ("Project files", icon(icons::FOLDER_OUTLINE, (11.0, 8.0), 3.0, t.title)),
         Tab::Tasks => ("Tasks", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
         Tab::Blocks => ("Design blocks", icon(icons::BLOCKS, (11.0, 7.0), 3.0, t.title)),
+        Tab::Documents => ("Design documents", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -436,6 +437,9 @@ fn status_bar(s: &State, t: &Theme) -> El {
     let sep = || text("|").font(t.body).color(t.line_dim);
     let mut bar = row().key("status").w_full().h(33.0).px(22.0).gap(16.0).items_center().fill(t.bar)
         .border_sides([2.0, 0.0, 0.0, 0.0], t.bar_line);
+    if s.tab == Tab::Documents {
+        bar = bar.child(text(format!("{} documents", s.documents.len())).key("record-count").font(t.body).color(t.muted));
+    }
     if let Some(kind) = s.tab.kind() {
         let summary = match kind {
             Kind::Task => format!("{} tasks, {} open", s.tasks.len(), s.tasks.iter().filter(|t| t.status != "done").count()),
@@ -490,6 +494,7 @@ fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
         NameOp::NewFile(dir) => ("New file", format!("Create a file in {}.", place(dir)), "Create"),
         NameOp::NewDir(dir) => ("New folder", format!("Create a folder in {}.", place(dir)), "Create"),
         NameOp::Rename(rel) => ("Rename", format!("New name for {}.", rel.display()), "Rename"),
+        NameOp::RenameDocument(_) => ("Rename document", "New title for the design document.".to_string(), "Rename"),
     };
     let field = text_input(&s.name_edit, t.body).key("name-input").label("Name").color(t.ink).autofocus()
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
@@ -522,9 +527,28 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::History {
         return history_dialog(s, t);
     }
+    if *prompt == Prompt::AddSection {
+        return section_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection => unreachable!("handled above"),
+        Prompt::DeleteDocument(id) => (
+            "Delete",
+            format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
+            row().gap(16.0)
+                .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                .child(spacer())
+                .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_document_confirm())),
+        ),
+        Prompt::ExportOver(rel) => (
+            "Replace the file",
+            format!("{} exists already. Replace it with this document?", rel.display()),
+            row().gap(16.0)
+                .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                .child(spacer())
+                .child(button(t, "prompt-replace", "Replace", true, false).on_press(|s: &mut State| s.export_replace())),
+        ),
         Prompt::DeleteRecord(kind, id) => {
             let (what, title) = match kind {
                 Kind::Task => ("task", s.tasks.iter().find(|t| &t.id == id).map(|t| t.title.clone())),
@@ -889,6 +913,132 @@ fn link_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// The list of design documents, with the field that adds one.
+fn document_list(s: &State, t: &Theme) -> El {
+    let field = boxed_input(t, &s.new_title, "document-new", "New document", "New document")
+        .on_edit(|s: &mut State| &mut s.new_title)
+        .on_submit(|s: &mut State, _| s.add_document());
+    let add = row().w_full().gap(4.0).pt(8.0).items_center()
+        .child(el().grow(1.0).min_w(0.0).px(8.0).py(5.0).fill(t.paper).border(2.0, t.muted).child(field))
+        .child(small_button(t, "document-add".to_string(), "+", "Add (Return)").on_press(|s: &mut State| s.add_document()));
+    let mut list = col().key("document-list").role("list").label("Design documents").w_full().gap(4.0).padding(4.0);
+    if s.root.is_none() {
+        list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
+    } else if s.documents.is_empty() {
+        list = list.child(text("No design documents yet.").font(t.body).color(t.muted));
+    }
+    for d in &s.documents {
+        let (here, id) = (s.document.as_ref() == Some(&d.id), d.id.clone());
+        let mut item = row().key(format!("document:{}", d.id)).role("button").label(d.title.clone()).focusable(true)
+            .w_full().h(37.0).px(6.0).gap(8.0).items_center()
+            .border(2.0, if here { t.focus } else { t.focus.alpha(0.0) })
+            .fill(if here { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().grow(1.0).min_w(0.0).child(text(d.title.clone()).font(t.body).color(t.text).truncate()))
+            .on_press(move |s: &mut State| s.select_document(&id));
+        if d.stale {
+            item = item.child(tag(t, "stale", t.accent_hi));
+        }
+        list = list.child(item);
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
+        .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+            .child(text("DESIGN DOCUMENTS").font(t.body).color(t.title))
+            .child(add))
+        .child(col().key("document-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+    col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
+}
+
+/// The open design document: its sections (blocks at a version) and the assembled text.
+fn document_panel(s: &State, t: &Theme) -> El {
+    let Some(d) = s.open_document() else {
+        let inner = col().w_full().grow(1.0).center().child(text("Add a design document or select one.").font(t.body).color(t.ink_muted));
+        return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner));
+    };
+    let paper_button = |key: String, name: &str, help: &str| {
+        el().key(key).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
+            .h(27.0).min_w(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(name.to_string()).font(t.body).color(t.ink))
+    };
+    let dim = |on: bool, b: El| b.disabled(!on).opacity(if on { 1.0 } else { 0.45 });
+    let header = row().mx(22.0).h(72.0).gap(11.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(icon(icons::FILE, (11.0, 10.0), 2.0, t.ink))
+        .child(el().grow(1.0).min_w(0.0).child(text(d.title.clone()).key("document-title").font(t.heading).color(t.ink).truncate()))
+        .child(paper_button("document-rename".to_string(), "Rename", "Rename the document").on_press(|s: &mut State| s.ask_rename_document()))
+        .child(paper_button("document-delete".to_string(), "Delete", "Delete the document").on_press(|s: &mut State| s.ask_delete_document()))
+        .child(button(t, "document-export", "Export", true, true).help("Write the document as a Markdown file into documents/")
+            .on_press(|s: &mut State| s.export_document()));
+
+    let last = s.sections.len().saturating_sub(1);
+    let mut sections = col().key("sections").role("list").label("Sections").w_full().gap(4.0);
+    for (i, section) in s.sections.iter().enumerate() {
+        let mut line = row().key(format!("section:{i}")).w_full().h(33.0).gap(8.0).items_center()
+            .child(text(format!("{}.", i + 1)).font(t.body).color(t.ink_muted))
+            .child(el().grow(1.0).min_w(0.0).child(text(section.title.clone()).font(t.body).color(t.ink).truncate()))
+            .child(tag(t, &format!("v{}", section.version), t.ink_muted));
+        if section.stale() {
+            line = line.child(tag(t, "stale", t.accent))
+                .child(paper_button(format!("section-update:{i}"), &format!("Update to v{}", section.latest), "Take the newest version of the block")
+                    .on_press(move |s: &mut State| s.update_sections(Some(i))));
+        }
+        line = line
+            .child(dim(i > 0, paper_button(format!("section-up:{i}"), "^", "Move up")).on_press(move |s: &mut State| s.move_section(i, -1)))
+            .child(dim(i < last, paper_button(format!("section-down:{i}"), "v", "Move down")).on_press(move |s: &mut State| s.move_section(i, 1)))
+            .child(paper_button(format!("section-remove:{i}"), "x", "Remove from the document").on_press(move |s: &mut State| s.remove_section(i)));
+        sections = sections.child(line);
+    }
+    if s.sections.is_empty() {
+        sections = sections.child(text("No sections yet. Add design blocks in the order they should read.").font(t.body).color(t.ink_muted));
+    }
+    let mut tools = row().w_full().gap(8.0).items_center()
+        .child(paper_button("section-add".to_string(), "+ Block", "Add a design block as a section").on_press(|s: &mut State| s.ask_add_section()));
+    if d.stale {
+        tools = tools.child(paper_button("sections-update".to_string(), "Update all", "Take the newest version of every block").on_press(|s: &mut State| s.update_sections(None)))
+            .child(text("Some blocks changed after they were added.").key("document-stale").font(t.body).color(t.accent));
+    }
+    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+        .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections))
+        .child(tools);
+
+    // The assembled text is read-only: it has no edit handler, and changes are made in the blocks.
+    let preview = text_input(&s.assembled, t.body).key("document-preview").label("Assembled document (read-only)").color(t.ink)
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45));
+    let preview = decorated(preview, &s.assembled, Path::new(""), t, s);
+    let inner = col().w_full().grow(1.0).min_h(0.0)
+        .child(header)
+        .child(meta)
+        .child(col().key("document-scroll-preview").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(preview));
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
+}
+
+/// The pick of a design block to add to the open design document.
+fn section_dialog(s: &State, t: &Theme) -> El {
+    let mut list = col().w_full().gap(4.0);
+    for block in &s.blocks {
+        let id = block.id.clone();
+        let mut item = row().key(format!("pick:{}", block.id)).role("button").label(format!("Add the block {}", block.title)).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(t.panel).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(tag(t, &block.status, t.muted))
+            .child(el().grow(1.0).min_w(0.0).child(text(block.title.clone()).font(t.body).color(t.text).truncate()))
+            .on_press(move |s: &mut State| s.add_section(&id));
+        if !block.category.is_empty() {
+            item = item.child(text(block.category.clone()).font(t.body).color(t.muted));
+        }
+        list = list.child(item);
+    }
+    if s.blocks.is_empty() {
+        list = list.child(text("No design blocks yet. Add them in Blocks first.").font(t.body).color(t.muted));
+    }
+    let inner = col().w_full().padding(22.0).gap(22.0)
+        .child(text("Add a section").font(t.heading).color(t.title))
+        .child(text("The block is added at its newest version.").font(t.body).color(t.muted))
+        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
+    let dialog = col().key("prompt").role("dialog").label("Add a section").w(640.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 /// The stored versions of the open block: a list, the text of the picked one, and Restore.
 fn history_dialog(s: &State, t: &Theme) -> El {
     let mut list = col().w(286.0).gap(4.0).role("listbox").label("Versions").focus_group();
@@ -939,6 +1089,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.focus_ring(2.0, 2.0, t.focus);
     let inset = cx.titlebar_inset();
     let (side, main) = match s.tab.kind() {
+        None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };
@@ -981,7 +1132,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else { tx.focus("record-new", true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

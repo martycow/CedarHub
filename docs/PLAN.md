@@ -30,7 +30,7 @@ Left for later: Markdown markers in a left gutter, custom title bar, the pixel-a
 ## Later stages
 
 - **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), finding files moved outside CedarHub.
-- **Stage 3:** one AI provider; MCP server read-only first, future writes only through an explicit gate; design-document builder with source-only assembly/formatting; lens reviews with user-entered lens references.
+- **Stage 3 (in progress):** done: design-document builder with source-only assembly, block version traces, stale marks and Markdown export. Remaining: AI providers (OpenAI API, Claude API, Claude Code CLI, LM Studio; user decision 2026-12-03), AI formatting of documents, lens reviews with user-entered lens references, MCP server read-only first with future writes only through an explicit gate.
 - **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
 
@@ -56,7 +56,7 @@ Proposed, not implemented. Based on the user's own copy of *The Art of Game Desi
 
 ## Open questions
 
-- Storage: decided for tasks, blocks and links (SQLite in `.cedarhub/cedarhub.db` inside the project, Markdown text). Open for design documents.
+- Storage: decided for tasks, blocks and links (SQLite in `.cedarhub/cedarhub.db` inside the project, Markdown text). Design documents are stored the same way and exported to `documents/` as Markdown.
 - Entity IDs and reference semantics; behavior when files are moved/renamed.
 - Block versioning granularity and how stale documents are surfaced/updated.
 - Document templates: format and who defines them.

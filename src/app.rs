@@ -9,7 +9,8 @@ use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, TextEdit, Tx};
 
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
-use crate::store::{Block, BlockVersion, Kind, Linked, Store, Task};
+use crate::document;
+use crate::store::{Block, BlockVersion, Document, Kind, Linked, Section, Store, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -51,13 +52,14 @@ pub enum Tab {
     Files,
     Tasks,
     Blocks,
+    Documents,
 }
 
 impl Tab {
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files => None,
+            Tab::Files | Tab::Documents => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -118,6 +120,8 @@ pub enum NameOp {
     /// A new folder in this folder.
     NewDir(PathBuf),
     Rename(PathBuf),
+    /// A new title for the design document with this id.
+    RenameDocument(String),
 }
 
 /// Something the user asked for that would drop unsaved changes.
@@ -150,6 +154,12 @@ pub enum Prompt {
     Link,
     /// Shows [`State::versions`] of the open block; waits for Restore or Close.
     History,
+    /// Waits for a pick of the block to add to the open design document.
+    AddSection,
+    /// Waits for Delete or Cancel before deleting this design document.
+    DeleteDocument(String),
+    /// The exported file exists already; waits for Replace or Cancel.
+    ExportOver(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +197,13 @@ pub struct State {
     pub block_draft: Option<Draft>,
     /// The "new task" / "new block" title field.
     pub new_title: TextEdit,
+    pub documents: Vec<Document>,
+    /// The id of the design document open in Documents.
+    pub document: Option<String>,
+    /// The sections of the open design document.
+    pub sections: Vec<Section>,
+    /// The assembled Markdown of the open design document, shown read-only.
+    pub assembled: TextEdit,
     /// The stored versions of the open block while the History prompt is up, newest first.
     pub versions: Vec<BlockVersion>,
     /// The version shown in the History prompt, an index into `versions`.
@@ -232,6 +249,10 @@ impl State {
             task_draft: None,
             block_draft: None,
             new_title: TextEdit::new(""),
+            documents: Vec::new(),
+            document: None,
+            sections: Vec::new(),
+            assembled: TextEdit::new(""),
             versions: Vec::new(),
             version_pick: 0,
             notice: None,
@@ -270,6 +291,7 @@ impl State {
     /// The Markdown text field of the current section: the document, or the open record's body.
     fn active_edit(&mut self) -> Option<&mut TextEdit> {
         match self.tab.kind() {
+            None if self.tab == Tab::Documents => None,
             None => self.doc.as_mut().map(|d| &mut d.edit),
             Some(kind) => self.draft_slot(kind).as_mut().map(|d| &mut d.body),
         }
@@ -303,6 +325,7 @@ impl State {
                 self.persist_settings();
                 self.task_draft = None;
                 self.block_draft = None;
+                self.document = None;
                 self.store = None;
                 if let Some(root) = &self.root {
                     match Store::open(root) {
@@ -474,6 +497,8 @@ impl State {
     /// changed on disk since it was loaded.
     pub fn save(&mut self) -> bool {
         match self.tab.kind() {
+            // A design document has nothing unsaved: every change to it is written at once.
+            None if self.tab == Tab::Documents => true,
             None => self.save_doc(),
             Some(kind) => self.save_record(kind),
         }
@@ -594,7 +619,7 @@ impl State {
     /// Whether the current section has a Markdown text that takes formatting commands.
     pub fn can_format(&self) -> bool {
         match self.tab.kind() {
-            None => self.doc.as_ref().is_some_and(|d| markdown::is_markdown(&d.name)),
+            None => self.tab == Tab::Files && self.doc.as_ref().is_some_and(|d| markdown::is_markdown(&d.name)),
             Some(kind) => self.draft(kind).is_some(),
         }
     }
@@ -634,6 +659,7 @@ impl State {
     /// How many steps the current section's text can undo and redo.
     pub fn history(&self) -> (usize, usize) {
         match self.tab.kind() {
+            None if self.tab == Tab::Documents => (0, 0),
             None => self.doc.as_ref().map_or((0, 0), |d| d.edit.history_len()),
             Some(kind) => self.draft(kind).map_or((0, 0), |d| d.body.history_len()),
         }
@@ -702,11 +728,24 @@ impl State {
     pub fn name_submit(&mut self, tx: &mut Tx) {
         let (Some(Prompt::Name(op)), Some(root)) = (self.prompt.clone(), self.root.clone()) else { return };
         let name = self.name_edit.text.trim().to_string();
+        if let NameOp::RenameDocument(id) = &op {
+            let id = id.clone();
+            match self.store_for_write().map(|store| store.rename_document(&id, &name)) {
+                Some(Ok(())) => {
+                    self.prompt = None;
+                    self.reload_records();
+                }
+                Some(Err(e)) => self.name_error = Some(e.to_string()),
+                None => {}
+            }
+            return;
+        }
         let done = match &op {
             NameOp::NewFile(dir) => root.create_file(dir, &name),
             NameOp::NewDir(dir) => root.create_dir(dir, &name),
             NameOp::Rename(rel) if rel.file_name().is_some_and(|old| old.to_string_lossy() == name) => Ok(rel.clone()),
             NameOp::Rename(rel) => root.rename(rel, &name),
+            NameOp::RenameDocument(_) => return,
         };
         let new = match done {
             Ok(new) => new,
@@ -728,6 +767,7 @@ impl State {
                     self.request(Intent::Open(new), tx);
                 }
             }
+            NameOp::RenameDocument(_) => {}
             NameOp::Rename(old) => {
                 // File references in the database follow the rename.
                 if let Some(Err(e)) = self.store.as_ref().map(|store| store.rename_path(&old, &new)) {
@@ -834,6 +874,27 @@ impl State {
             }
         }
         (self.tasks, self.blocks) = (tasks, blocks);
+        let (mut documents, mut sections) = (Vec::new(), Vec::new());
+        if let Some(store) = &self.store {
+            match store.documents() {
+                Ok(list) => documents = list,
+                Err(e) => failed = Some(e.to_string()),
+            }
+            if let Some(id) = self.document.as_ref().filter(|id| documents.iter().any(|d| &d.id == *id)) {
+                match store.sections(id) {
+                    Ok(list) => sections = list,
+                    Err(e) => failed = Some(e.to_string()),
+                }
+            } else {
+                self.document = None;
+            }
+        }
+        (self.documents, self.sections) = (documents, sections);
+        let assembled = self.open_document().map(|d| document::assemble(&d.title, &self.sections)).unwrap_or_default();
+        if self.assembled.text != assembled {
+            self.assembled = TextEdit::new(&assembled);
+            self.assembled.set_selection(0, 0);
+        }
         if let Some(e) = failed {
             self.error(e);
         }
@@ -956,6 +1017,123 @@ impl State {
     /// tree row when it is a file.
     pub fn link_file_candidate(&self) -> Option<PathBuf> {
         self.open_rel().map(Path::to_path_buf).or_else(|| self.selected.clone().filter(|rel| self.rows.iter().any(|r| &r.rel == rel && !r.is_dir)))
+    }
+
+    // ── Design documents ───────────────────────────────────────────────────────────────────
+
+    pub fn open_document(&self) -> Option<&Document> {
+        self.documents.iter().find(|d| Some(&d.id) == self.document.as_ref())
+    }
+
+    /// Creates a design document titled as the "new" field says, and opens it.
+    pub fn add_document(&mut self) {
+        let title = self.new_title.text.clone();
+        if let Some(id) = self.db(|store| store.add_document(&title)) {
+            self.new_title = TextEdit::new("");
+            self.notice = None;
+            self.select_document(&id);
+        }
+    }
+
+    pub fn select_document(&mut self, id: &str) {
+        self.document = Some(id.to_string());
+        self.reload_records();
+    }
+
+    pub fn ask_rename_document(&mut self) {
+        if let Some((id, title)) = self.open_document().map(|d| (d.id.clone(), d.title.clone())) {
+            self.ask_name(NameOp::RenameDocument(id), &title);
+            self.name_edit.set_selection(0, title.len());
+        }
+    }
+
+    pub fn ask_delete_document(&mut self) {
+        if let (Some(id), None) = (self.document.clone(), &self.prompt) {
+            self.prompt = Some(Prompt::DeleteDocument(id));
+        }
+    }
+
+    pub fn delete_document_confirm(&mut self) {
+        let Some(Prompt::DeleteDocument(id)) = self.prompt.take() else { return };
+        if self.db(|store| store.delete_document(&id)).is_some() {
+            self.reload_records();
+        }
+    }
+
+    pub fn ask_add_section(&mut self) {
+        if self.document.is_some() && self.prompt.is_none() {
+            self.prompt = Some(Prompt::AddSection);
+        }
+    }
+
+    /// Runs a change of the open design document's sections and shows the result.
+    fn edit_document(&mut self, f: impl FnOnce(&Store, &str) -> Result<(), crate::store::StoreError>) {
+        let Some(id) = self.document.clone() else { return };
+        if self.db(|store| f(store, &id)).is_some() {
+            self.notice = None;
+            self.reload_records();
+        }
+    }
+
+    /// Add-section prompt: appends the block at its newest version.
+    pub fn add_section(&mut self, block: &str) {
+        if self.prompt.take() == Some(Prompt::AddSection) {
+            self.edit_document(|store, id| store.add_section(id, block));
+        }
+    }
+
+    pub fn remove_section(&mut self, index: usize) {
+        self.edit_document(|store, id| store.remove_section(id, index));
+    }
+
+    pub fn move_section(&mut self, index: usize, delta: i32) {
+        self.edit_document(|store, id| store.move_section(id, index, delta));
+    }
+
+    /// Takes the newest block version into one section, or into all stale ones with `None`.
+    pub fn update_sections(&mut self, index: Option<usize>) {
+        self.edit_document(|store, id| store.update_sections(id, index));
+    }
+
+    /// Where Export writes the open design document.
+    pub fn export_path(&self) -> Option<PathBuf> {
+        self.open_document().map(|d| Path::new(document::EXPORT_DIR).join(document::file_name(&d.title)))
+    }
+
+    /// Writes the assembled document to [`document::EXPORT_DIR`] in the project as a Markdown
+    /// file. An existing file is replaced only after the user says so.
+    pub fn export_document(&mut self) {
+        let (Some(root), Some(rel)) = (self.root.clone(), self.export_path()) else { return };
+        if self.prompt.is_some() {
+            return;
+        }
+        if root.read_bytes(&rel, u64::MAX).is_ok() {
+            self.prompt = Some(Prompt::ExportOver(rel));
+            return;
+        }
+        let dir = Path::new(document::EXPORT_DIR);
+        let made = if root.list(dir).is_err() { root.create_dir(Path::new(""), document::EXPORT_DIR).map(|_| ()) } else { Ok(()) };
+        let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match made.and_then(|()| root.create_file(dir, &name)) {
+            Ok(_) => self.write_export(&root, &rel),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Export prompt: replace the existing file.
+    pub fn export_replace(&mut self) {
+        let (Some(Prompt::ExportOver(rel)), Some(root)) = (self.prompt.take(), self.root.clone()) else { return };
+        self.write_export(&root, &rel);
+    }
+
+    fn write_export(&mut self, root: &Root, rel: &Path) {
+        match root.write_text(rel, &self.assembled.text) {
+            Ok(()) => {
+                self.rebuild_rows();
+                self.notice = Some(Notice::Info(format!("Exported to {}", rel.display())));
+            }
+            Err(e) => self.error(e),
+        }
     }
 
     /// Opens the version history of the open block.

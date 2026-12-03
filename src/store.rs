@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -65,6 +65,24 @@ CREATE TABLE link (
     CHECK (from_id <> to_id)
 );
 ";
+
+/// Changes since schema version 1, applied in order to a database that is older: entry `i`
+/// takes it from version `i + 1` to `i + 2`.
+const MIGRATIONS: [&str; 1] = ["
+CREATE TABLE document (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE document_section (
+    document_id   TEXT NOT NULL REFERENCES document (id) ON DELETE CASCADE,
+    position      INTEGER NOT NULL,
+    block_id      TEXT NOT NULL REFERENCES block (id) ON DELETE CASCADE,
+    block_version INTEGER NOT NULL,
+    PRIMARY KEY (document_id, position)
+);
+"];
 
 /// SQL for the current UTC time as text, e.g. `2026-12-03T09:30:00Z`.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -169,6 +187,35 @@ pub struct BlockVersion {
     pub created_at: String,
 }
 
+/// A design document: an ordered selection of design blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    pub id: String,
+    pub title: String,
+    pub sections: i64,
+    /// A block of some section has a newer version than the one the section uses.
+    pub stale: bool,
+}
+
+/// One section of a design document: a block at the version it was taken at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub block_id: String,
+    /// The block version this section shows.
+    pub version: i64,
+    /// The newest version of the block.
+    pub latest: i64,
+    /// Title and body of the block at `version`.
+    pub title: String,
+    pub body_md: String,
+}
+
+impl Section {
+    pub fn stale(&self) -> bool {
+        self.version < self.latest
+    }
+}
+
 /// The other end of a link of one entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
@@ -250,8 +297,11 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(StoreError::Newer(version));
         }
-        if version == 0 {
-            conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+        if version < SCHEMA_VERSION {
+            // A new file gets the version 1 schema first; then every later change in order.
+            let base = if version == 0 { SCHEMA } else { "" };
+            let changes = MIGRATIONS[(version.max(1) - 1) as usize..].concat();
+            conn.execute_batch(&format!("BEGIN; {base} {changes} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
         }
         Ok(Store { conn })
     }
@@ -372,6 +422,108 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ── Design documents ───────────────────────────────────────────────────────────────────
+
+    /// All documents by title.
+    pub fn documents(&self) -> Result<Vec<Document>> {
+        let mut q = self.conn.prepare(
+            "SELECT d.id, d.title, count(s.block_id), coalesce(max(s.block_version < b.version), 0)
+             FROM document d LEFT JOIN document_section s ON s.document_id = d.id LEFT JOIN block b ON b.id = s.block_id
+             GROUP BY d.id, d.title ORDER BY lower(d.title), d.id",
+        )?;
+        let rows = q.query_map([], |r| Ok(Document { id: r.get(0)?, title: r.get(1)?, sections: r.get(2)?, stale: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_document(&self, title: &str) -> Result<String> {
+        let title = check_title(title)?;
+        let id = uuid::Uuid::now_v7().to_string();
+        self.conn.execute(&format!("INSERT INTO document (id, title, created_at, updated_at) VALUES (?1, ?2, {NOW}, {NOW})"), params![id, title])?;
+        Ok(id)
+    }
+
+    pub fn rename_document(&self, id: &str, title: &str) -> Result<()> {
+        let title = check_title(title)?;
+        self.conn.execute(&format!("UPDATE document SET title = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, title])?;
+        Ok(())
+    }
+
+    /// Deletes the document and its list of sections; the blocks stay.
+    pub fn delete_document(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM document WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// The sections of the document in order, each with the block text at its version.
+    pub fn sections(&self, document: &str) -> Result<Vec<Section>> {
+        let mut q = self.conn.prepare(
+            "SELECT s.block_id, s.block_version, b.version, v.title, v.body_md
+             FROM document_section s JOIN block b ON b.id = s.block_id
+             JOIN block_version v ON v.block_id = s.block_id AND v.version = s.block_version
+             WHERE s.document_id = ?1 ORDER BY s.position",
+        )?;
+        let rows = q.query_map(params![document], |r| Ok(Section { block_id: r.get(0)?, version: r.get(1)?, latest: r.get(2)?, title: r.get(3)?, body_md: r.get(4)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replaces the section list of the document with `(block, version)` in this order.
+    fn set_sections(&self, document: &str, sections: &[(String, i64)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute("DELETE FROM document_section WHERE document_id = ?1", params![document])?;
+        for (position, (block, version)) in sections.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO document_section (document_id, position, block_id, block_version) VALUES (?1, ?2, ?3, ?4)",
+                params![document, position as i64, block, version],
+            )?;
+        }
+        self.conn.execute(&format!("UPDATE document SET updated_at = {NOW} WHERE id = ?1"), params![document])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Changes the section list of the document: `change` gets `(block, used version, newest
+    /// version)` for each section in order.
+    fn edit_sections(&self, document: &str, change: impl FnOnce(&mut Vec<(String, i64, i64)>)) -> Result<()> {
+        let mut list: Vec<_> = self.sections(document)?.into_iter().map(|s| (s.block_id, s.version, s.latest)).collect();
+        change(&mut list);
+        self.set_sections(document, &list.into_iter().map(|(block, version, _)| (block, version)).collect::<Vec<_>>())
+    }
+
+    /// Appends the block at its newest version as the last section.
+    pub fn add_section(&self, document: &str, block: &str) -> Result<()> {
+        let version: i64 = self.conn.query_row("SELECT version FROM block WHERE id = ?1", params![block], |r| r.get(0))?;
+        self.edit_sections(document, |list| list.push((block.to_string(), version, version)))
+    }
+
+    pub fn remove_section(&self, document: &str, index: usize) -> Result<()> {
+        self.edit_sections(document, |list| {
+            if index < list.len() {
+                list.remove(index);
+            }
+        })
+    }
+
+    /// Moves the section at `index` one place up (`delta` -1) or down (+1).
+    pub fn move_section(&self, document: &str, index: usize, delta: i32) -> Result<()> {
+        self.edit_sections(document, |list| {
+            let to = index as i64 + delta as i64;
+            if index < list.len() && (0..list.len() as i64).contains(&to) {
+                list.swap(index, to as usize);
+            }
+        })
+    }
+
+    /// Takes the newest block version into the section at `index`, or into all with `None`.
+    pub fn update_sections(&self, document: &str, index: Option<usize>) -> Result<()> {
+        self.edit_sections(document, |list| {
+            for (i, section) in list.iter_mut().enumerate() {
+                if index.is_none_or(|only| only == i) {
+                    section.1 = section.2;
+                }
+            }
+        })
+    }
+
     // ── Files and links ────────────────────────────────────────────────────────────────────
 
     /// The id of the reference to the project file `rel`, created when there is none.
@@ -439,6 +591,51 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documents_keep_block_versions_and_go_stale() {
+        let s = Store::in_memory().unwrap();
+        let (a, b) = (s.add_block("Controls").unwrap(), s.add_block("Enemies").unwrap());
+        let doc = s.add_document("  GDD ").unwrap();
+        s.add_section(&doc, &a).unwrap();
+        s.add_section(&doc, &b).unwrap();
+        s.move_section(&doc, 1, -1).unwrap();
+        s.move_section(&doc, 0, -1).unwrap();
+        let titles = |s: &Store| s.sections(&doc).unwrap().iter().map(|x| (x.title.clone(), x.version, x.stale())).collect::<Vec<_>>();
+        assert_eq!(titles(&s), [("Enemies".to_string(), 1, false), ("Controls".to_string(), 1, false)]);
+        assert_eq!(s.documents().unwrap(), [Document { id: doc.clone(), title: "GDD".to_string(), sections: 2, stale: false }]);
+
+        // A newer block version leaves the section on the old text, marked stale.
+        let mut block = s.blocks().unwrap().into_iter().find(|x| x.id == a).unwrap();
+        block.body_md = "WASD".to_string();
+        s.save_block(&block).unwrap();
+        assert_eq!(titles(&s)[1], ("Controls".to_string(), 1, true));
+        assert_eq!(s.sections(&doc).unwrap()[1].body_md, "");
+        assert!(s.documents().unwrap()[0].stale);
+        s.update_sections(&doc, None).unwrap();
+        assert_eq!((titles(&s)[1].clone(), s.sections(&doc).unwrap()[1].body_md.as_str()), (("Controls".to_string(), 2, false), "WASD"));
+
+        s.remove_section(&doc, 0).unwrap();
+        assert_eq!(titles(&s).len(), 1);
+        // Deleting a block takes its sections with it; deleting a document keeps the blocks.
+        s.delete(&a).unwrap();
+        assert_eq!(s.documents().unwrap()[0].sections, 0);
+        s.delete_document(&doc).unwrap();
+        assert!(s.documents().unwrap().is_empty() && s.blocks().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn a_version_1_database_is_upgraded_in_place() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 1;")).unwrap();
+        conn.execute("INSERT INTO entity (id, kind, created_at, updated_at) VALUES ('t', 'task', '', '')", []).unwrap();
+        conn.execute("INSERT INTO task (id, title) VALUES ('t', 'Kept')", []).unwrap();
+        let s = Store::init(conn).unwrap();
+        assert_eq!(s.tasks().unwrap()[0].title, "Kept");
+        assert!(s.documents().unwrap().is_empty());
+        let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
 
     #[test]
     fn tasks_round_trip_and_validate() {

@@ -775,6 +775,74 @@ fn attaching_links_a_project_file_and_copies_an_outside_one() {
 }
 
 #[test]
+fn a_design_document_is_assembled_from_blocks_goes_stale_and_exports() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let controls = f.add("Controls");
+    f.click("record-body");
+    f.enter("# Movement\n\nWASD");
+    f.cmd('s');
+    let enemies = f.add("Enemies");
+
+    f.click("tab:Documents");
+    assert_eq!(f.rt.state.tab, Tab::Documents);
+    f.click("document-new");
+    f.enter("Game: design");
+    f.click("document-add");
+    for block in [&controls, &enemies] {
+        f.click("section-add");
+        assert_eq!(f.rt.state.prompt, Some(Prompt::AddSection));
+        f.click(&format!("pick:{block}"));
+    }
+    f.click("section-down:0");
+    let text = |f: &Fixture| f.rt.state.assembled.text.clone();
+    let assembled = format!("# Game: design\n\n<!-- cedarhub:block {enemies} v1 -->\n## Enemies\n\n<!-- cedarhub:block {controls} v2 -->\n## Controls\n\n### Movement\n\nWASD\n");
+    assert_eq!(text(&f), assembled);
+
+    // The assembled text cannot be typed into.
+    f.click("document-preview");
+    f.enter("typed");
+    assert_eq!(text(&f), assembled);
+
+    // Export writes documents/<title>.md, and asks before replacing it.
+    f.click("document-export");
+    assert_eq!(f.disk("documents/Game- design.md"), assembled);
+    assert!(f.rt.state.rows.iter().any(|r| r.rel == Path::new("documents")));
+
+    // A block edited later leaves the document on the old text, marked stale, until updated.
+    f.click("tab:Blocks");
+    f.click(&format!("record:{controls}"));
+    f.click("record-body");
+    f.cmd('a');
+    f.enter("Arrows");
+    f.cmd('s');
+    f.click("tab:Documents");
+    assert_eq!(text(&f), assembled);
+    assert!(f.rt.state.documents[0].stale && f.rt.find("document-stale").is_some());
+    f.click("section-update:1");
+    assert!(!f.rt.state.documents[0].stale && text(&f).ends_with(&format!("{controls} v3 -->\n## Controls\n\nArrows\n")));
+
+    f.click("document-export");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::ExportOver(PathBuf::from("documents/Game- design.md"))));
+    f.click("prompt-cancel");
+    assert_eq!(f.disk("documents/Game- design.md"), assembled, "Cancel keeps the file");
+    f.click("document-export");
+    f.click("prompt-replace");
+    assert_eq!(f.disk("documents/Game- design.md"), text(&f));
+
+    f.click("document-rename");
+    f.rt.update(|s, _| s.name_edit = rune::TextEdit::new("GDD"));
+    f.rt.frame(0.0);
+    f.click("name-ok");
+    assert!(text(&f).starts_with("# GDD\n"));
+    f.click("section-remove:0");
+    assert_eq!(f.rt.state.sections.len(), 1);
+    f.click("document-delete");
+    f.click("prompt-delete");
+    assert!(f.rt.state.documents.is_empty() && f.db().blocks().unwrap().len() == 2);
+}
+
+#[test]
 fn block_history_shows_versions_and_restores_one_into_the_editor() {
     let mut f = fixture();
     f.click("tab:Blocks");
