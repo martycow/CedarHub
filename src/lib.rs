@@ -11,6 +11,7 @@ pub mod document;
 pub mod markdown;
 pub mod mcp;
 pub mod settings;
+pub mod model;
 pub mod stats;
 pub mod store;
 pub mod ui;
@@ -170,6 +171,12 @@ pub fn build() -> App<State> {
                     app::ChatTurn { user: false, text: "Long enough for two refills: about eight minutes of play. Shorter and the lamp never matters; longer and the walk to the tower gets dull.".to_string(), note: "LM Studio".to_string() },
                 ];
                 s.chat_edit = rune::TextEdit::new("And in winter?");
+            }),
+            ("model", |s| {
+                scene(s, false, false, false);
+                if let Some(file) = s.rows.iter().find(|r| !r.is_dir && model::is_model(&r.name)).map(|r| r.rel.clone()) {
+                    s.open(&file);
+                }
             }),
             ("stats", |s| {
                 records_scene(s, app::Tab::Tasks);

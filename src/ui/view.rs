@@ -8,7 +8,7 @@ use rune::{Color, Cursor, Cx, Drag, El, PayloadHover, PayloadHoverPhase, ImageFi
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
-use crate::app::{AiStage, Asset, CardDrag, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::app::{AiStage, Asset, AssetKind, CardDrag, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
 use crate::document;
 use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
@@ -259,21 +259,109 @@ fn tree_handle(t: &Theme) -> El {
 }
 
 /// The image viewer: the picture fitted into the panel, with its size in the header.
+/// Minutes and seconds of a clip time.
+fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Play / pause, the time, a bar to seek on and Loop, for a sound or a video.
+fn player_controls(t: &Theme, p: &rune::Player) -> El {
+    let (time, duration) = (p.time(), p.duration());
+    let done = duration.filter(|d| *d > 0.0).map_or(0.0, |d| (time / d).clamp(0.0, 1.0)) as f32;
+    let state = match p.state() {
+        rune::PlayerState::Loading => "Loading".to_string(),
+        rune::PlayerState::Failed(e) => format!("Cannot play: {e}"),
+        rune::PlayerState::Ended => "Ended".to_string(),
+        rune::PlayerState::Playing => "Playing".to_string(),
+        rune::PlayerState::Ready => "Paused".to_string(),
+        _ => String::new(),
+    };
+    let bar = row().key("player-bar").role("slider").label("Position in the clip").help("Press or drag to move through the clip").focusable(true)
+        .grow(1.0).min_w(0.0).h(26.0).border(2.0, t.ink).fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(el().grow(done.max(0.0001)).w(0.0).h_full().fill(t.ink))
+        .child(el().grow((1.0 - done).max(0.0001)).w(0.0).h_full())
+        .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| if d.w > 0.0 { s.player_seek(d.x / d.w) });
+    row().w_full().gap(11.0).items_center()
+        .child(button(t, "player-play", if p.is_playing() { "Pause" } else { "Play" }, true, true).autofocus().on_press(|s: &mut State| s.player_toggle()))
+        .child(text(format!("{} / {}", clock(time), duration.map_or("-:--".to_string(), clock))).key("player-time").font(t.body).color(t.ink))
+        .child(bar)
+        .child(el().key("player-loop").role("checkbox").label("Loop").focusable(true).checked(p.looping())
+            .h(27.0).px(8.0).center().border(2.0, t.ink).fill(if p.looping() { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Loop").font(t.body).color(if p.looping() { t.paper } else { t.ink }))
+            .on_press(|s: &mut State| s.player_loop()))
+        .child(el().w(132.0).child(text(state).key("player-state").font(t.body).color(t.ink_muted).truncate()))
+}
+
+/// The viewer of a file that is not text: a picture, a sound, a video or a 3D model.
 fn asset_panel(a: &Asset, t: &Theme) -> El {
-    let kb = (a.bytes as f32 / 1024.0).ceil();
-    let header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+    let paper_button = |key: String, name: &str, help: &str| {
+        el().key(key).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
+            .h(27.0).min_w(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(name.to_string()).font(t.body).color(t.ink))
+    };
+    let outside = || paper_button("asset-open-outside".to_string(), "Open outside", "Open the file in the application macOS has for it").on_press_tx(|s: &mut State, tx| s.open_outside(tx));
+    let mut header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
         .child(icon(icons::ASSETS, (11.0, 8.0), 2.0, t.ink))
-        .child(text(a.name.clone()).font(t.heading).color(t.ink).truncate())
-        .child(divider(t.ink, 22.0))
-        .child(text(format!("{} x {} px", a.size[0], a.size[1])).key("asset-size").font(t.body).color(t.ink_muted))
-        .child(spacer())
-        .child(text(format!("{kb} KB")).font(t.body).color(t.ink_muted));
-    // Small pictures are pixel art: scale them up without blur.
-    let filter = if a.size[0].max(a.size[1]) <= 256 { ImageFilter::Nearest } else { ImageFilter::Linear };
-    let picture = el().key("asset-image").role("img").label(a.name.clone()).w_full().grow(1.0).min_h(0.0)
-        .pixels_fit(a.image.pixels(), SurfaceFit::Fit).image_filter(filter);
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header)
-        .child(col().w_full().grow(1.0).min_h(0.0).padding(22.0).child(picture));
+        .child(el().shrink().min_w(0.0).child(text(a.name.clone()).font(t.heading).color(t.ink).truncate()));
+    let body = match &a.kind {
+        AssetKind::Image(image) => {
+            header = header.child(divider(t.ink, 22.0))
+                .child(text(format!("{} x {} px", a.size[0], a.size[1])).key("asset-size").font(t.body).color(t.ink_muted));
+            // Small pictures are pixel art: scale them up without blur.
+            let filter = if a.size[0].max(a.size[1]) <= 256 { ImageFilter::Nearest } else { ImageFilter::Linear };
+            col().w_full().grow(1.0).min_h(0.0).padding(22.0)
+                .child(el().key("asset-image").role("img").label(a.name.clone()).w_full().grow(1.0).min_h(0.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(filter))
+        }
+        AssetKind::Sound(p, _) => col().key("asset-sound").w_full().grow(1.0).min_h(0.0).padding(22.0).gap(22.0).justify_center()
+            .child(row().w_full().justify_center().a11y_hidden().gap(6.0).items_end()
+                .children([3.0f32, 6.0, 4.0, 8.0, 5.0, 7.0, 3.0, 6.0, 9.0, 4.0, 6.0, 3.0].into_iter().map(|k| el().w(11.0).h(k * 11.0).fill(if p.is_playing() { t.ink } else { t.ink_muted }))))
+            .child(player_controls(t, p)),
+        AssetKind::Video(p, _) => col().key("asset-video").w_full().grow(1.0).min_h(0.0).padding(22.0).gap(16.0)
+            .child(el().role("img").label(a.name.clone()).w_full().grow(1.0).min_h(0.0).fill(t.ink).video(p, SurfaceFit::Fit))
+            .child(player_controls(t, p)),
+        AssetKind::Model(m) => {
+            let size = m.mesh.size();
+            header = header.child(divider(t.ink, 22.0))
+                .child(text(format!("{} triangles, {} points", m.mesh.triangles.len(), m.mesh.positions.len())).key("model-count").font(t.body).color(t.ink_muted));
+            let step = |key: &str, label: &str, help: &str| paper_button(key.to_string(), label, help);
+            col().w_full().grow(1.0).min_h(0.0).padding(22.0).gap(11.0)
+                .child(el().key("model-view").role("img").label(format!("{}, drag to turn", a.name)).help("Drag to turn the model").focusable(true)
+                    .w_full().grow(1.0).min_h(0.0).cursor(Cursor::Grab).focus_ring(2.0, 2.0, t.accent_hi)
+                    .pixels_fit(&m.pixels, SurfaceFit::Fit).image_filter(ImageFilter::Nearest)
+                    .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
+                        Phase::Down => s.model_grab = s.asset.as_ref().and_then(|a| match &a.kind { AssetKind::Model(m) => Some(m.view), _ => None }).unwrap_or_default(),
+                        _ => {
+                            let from = s.model_grab;
+                            let (dx, dy) = (d.dx, d.dy);
+                            s.model_view(|_| from.turned(dx * 0.012, dy * 0.012));
+                        }
+                    })
+                    .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+                        let turn = match ev.key {
+                            Key::Left => (-0.2, 0.0),
+                            Key::Right => (0.2, 0.0),
+                            Key::Up => (0.0, -0.2),
+                            Key::Down => (0.0, 0.2),
+                            _ => return false,
+                        };
+                        s.model_view(|v| v.turned(turn.0, turn.1));
+                        true
+                    }))
+                .child(row().w_full().gap(8.0).items_center()
+                    .child(step("model-zoom-out", "-", "Zoom out").on_press(|s: &mut State| s.model_view(|v| v.zoomed(0.8))))
+                    .child(step("model-zoom-in", "+", "Zoom in").on_press(|s: &mut State| s.model_view(|v| v.zoomed(1.25))))
+                    .child(step("model-reset", "Reset", "Back to the first view").on_press(|s: &mut State| s.model_view(|_| crate::model::View::default())))
+                    .child(el().grow(1.0).min_w(0.0).child(text(format!("Size {:.2} x {:.2} x {:.2}. Drag to turn.", size[0], size[1], size[2])).key("model-size").font(t.body).color(t.ink_muted).truncate()))
+                    .child(outside()))
+        }
+        AssetKind::Foreign => col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center()
+            .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap())
+            .child(outside()),
+    };
+    header = header.child(spacer()).child(text(crate::stats::size(a.bytes as u64)).font(t.body).color(t.ink_muted));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(body);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
@@ -539,7 +627,7 @@ fn status_bar(s: &State, t: &Theme) -> El {
         let (tag, _) = file_kind(&asset.name);
         bar = bar
             .child(el().px(4.0).py(3.0).border(2.0, t.muted).child(text(tag).font(t.small).color(t.muted)))
-            .child(text("Image").font(t.body).color(t.muted));
+            .child(text(asset.kind.label()).font(t.body).color(t.muted));
     }
     match &s.notice {
         Some(Notice::Error(msg)) => {
@@ -1857,7 +1945,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let (Some(id), Some([x, y])) = (&s.dragging, s.drag_at)
         && let Some(task) = s.tasks.iter().find(|task| &task.id == id)
     {
-        root = root.child(el().key("card-ghost").a11y_hidden().pin(Some(y + 14.0), None, None, Some(x + 14.0)).max_w(330.0).px(8.0).py(6.0)
+        root = root.child(el().key("card-ghost").a11y_hidden().pin(Some(x + 14.0), Some(y + 14.0), None, None).max_w(330.0).px(8.0).py(6.0)
             .fill(t.paper).border(2.0, t.accent_hi)
             .child(text(task.title.clone()).font(t.body).color(t.ink).truncate()));
     }

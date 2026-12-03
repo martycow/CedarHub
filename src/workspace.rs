@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest image file the viewer and the live preview decode.
 pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+/// The largest 3D model file the viewer reads.
+pub const MAX_MODEL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// How [`Root::delete`] removes an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +223,12 @@ impl Root {
             Delete::Permanent if meta.is_dir() => fs::remove_dir_all(&full).map_err(io_err("delete", rel)),
             Delete::Permanent => fs::remove_file(&full).map_err(io_err("delete", rel)),
         }
+    }
+
+    /// The full path of the file `rel`, checked to be inside the root, for a reader that needs a
+    /// path (the media player, another application).
+    pub fn file_path(&self, rel: &Path) -> Result<PathBuf, FsError> {
+        self.resolve(rel)
     }
 
     /// The size of the file `rel`; `None` when it is not a file inside the root.

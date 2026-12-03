@@ -19,11 +19,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1440x900) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 92 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 98 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `board`, `stats`, `chat`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `model` opens the first 3D model of `<folder>`; `tasks`, `board`, `stats`, `chat`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -32,6 +32,8 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Root boundary:** every read and write goes through `workspace::Root`, which refuses `..`, absolute paths and symlinks that resolve outside the chosen root. Save never creates files.
 - **Tree commands:** New file, New folder, Rename and Delete act on the selected row (new entries go into the selected folder, or next to the selected file). Names are checked (`Root::check_name`), nothing existing is ever replaced, and a symlink is renamed or deleted itself, never its target. Delete always asks first and moves the entry to the macOS Trash (`trash` crate, `NSFileManager`); tests delete for good inside their temp folder. Renaming keeps the open document and its unsaved edits.
 - **Images:** PNG, JPEG, GIF, WebP and BMP files up to 32 MB open in a viewer (fitted to the panel; pictures up to 256 px are scaled without blur). A Markdown line that is only an image shows the picture when its target is an image file inside the project root, relative to the document; web addresses are never fetched, and anything else shows the placeholder.
+- **Sounds and videos (Stage 5):** MP3, WAV, OGG, FLAC, AIFF and M4A files open in a player (Play / Pause, time, a bar to seek on, Loop); MP4, MOV and M4V show the picture above the same controls. Playback is Rune's `Player` (AVFoundation on macOS). Nothing plays before Play, and opening another file stops the clip.
+- **3D models (Stage 5):** OBJ, STL, glTF and GLB files up to 128 MB and 1.5 million triangles open in a viewer (`src/model.rs`): the model is drawn in software into a 480 x 360 picture with flat shading in six bands and scaled up without blur. Drag (or the arrow keys) turns it, `-` / `+` zoom, Reset returns. glTF node transforms and material base colours are used; textures, OBJ materials and animation are not. A buffer file a glTF names is read through the root boundary; web addresses are never fetched. FBX, .blend, DAE, 3DS and USD are named but not read: "Open outside" hands the file to the application macOS has for it.
 - **Unsaved changes:** switching file, changing folder, closing or quitting with unsaved edits asks Save / Discard / Cancel.
 - **External changes:** Save asks Overwrite / Reload / Cancel when the file changed on disk since it was opened.
 - **Errors:** read, write and settings errors show in the status bar.
@@ -99,7 +101,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/model.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
 - `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Inbox and Statistics screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 

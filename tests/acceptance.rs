@@ -617,6 +617,7 @@ fn images_open_in_the_viewer_and_show_in_the_live_preview() {
     f.click_path("art/tower.png");
     let asset = f.rt.state.asset.as_ref().expect("the image opens in the viewer");
     assert_eq!(asset.size, [2, 1]);
+    assert!(matches!(asset.kind, cedarhub::app::AssetKind::Image(_)));
     assert!(f.rt.state.doc.is_none() && f.rt.find("asset-image").is_some() && f.rt.find("save").is_none());
 
     f.click_path("broken.png");
@@ -1566,4 +1567,76 @@ fn a_card_is_dragged_to_another_column_and_a_plain_press_still_opens_it() {
 
     f.click(&format!("card:{wind}"));
     assert_eq!(f.rt.state.task_draft.as_ref().map(|d| d.id.clone()), Some(wind.clone()));
+}
+
+#[test]
+fn a_3d_model_opens_in_the_viewer_turns_and_zooms() {
+    use cedarhub::app::AssetKind;
+    let mut f = fixture();
+    let cube = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\nf 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
+    fs::write(f.root().join("notes/crate.obj"), cube).unwrap();
+    fs::write(f.root().join("notes/broken.obj"), "v 0 0 0\n").unwrap();
+    fs::write(f.root().join("notes/tower.fbx"), [0u8; 16]).unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    f.click_path("notes");
+    f.click_path("notes/crate.obj");
+    let view = |f: &Fixture| match &f.rt.state.asset.as_ref().expect("the model opens").kind {
+        AssetKind::Model(m) => (m.view, m.mesh.triangles.len()),
+        _ => panic!("not a model"),
+    };
+    let first = view(&f);
+    assert_eq!(first.1, 12);
+    assert!(f.rt.find("model-view").is_some() && f.rt.find("model-count").is_some() && f.rt.find("save").is_none());
+    assert_eq!(f.disk("notes/crate.obj"), cube, "looking changes nothing");
+
+    f.click("model-zoom-in");
+    assert!(view(&f).0.zoom > first.0.zoom);
+    let ([x, y, w, h], _) = f.rt.presented("model-view").unwrap();
+    f.rt.pointer_move(x + w / 2.0, y + h / 2.0);
+    f.rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    f.rt.pointer_move(x + w / 2.0 + 50.0, y + h / 2.0);
+    f.rt.pointer_up(x + w / 2.0 + 50.0, y + h / 2.0);
+    f.rt.frame(0.0);
+    assert!(view(&f).0.yaw > first.0.yaw, "a drag turns the model");
+    f.click("model-reset");
+    assert_eq!(view(&f).0, first.0);
+
+    // A file that is not a model keeps what was shown; FBX is named, not read.
+    f.click_path("notes/broken.obj");
+    assert!(f.error().is_some_and(|e| e.contains("no triangles")) && view(&f).1 == 12);
+    f.click_path("notes/tower.fbx");
+    assert!(matches!(f.rt.state.asset.as_ref().unwrap().kind, AssetKind::Foreign) && f.rt.find("asset-open-outside").is_some());
+}
+
+#[test]
+fn a_sound_opens_in_the_player_without_playing() {
+    use cedarhub::app::AssetKind;
+    let mut f = fixture();
+    // A one-sample 8-bit WAV.
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&37u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 1] { wav.extend_from_slice(&v.to_le_bytes()); }
+    for v in [8000u32, 8000] { wav.extend_from_slice(&v.to_le_bytes()); }
+    for v in [1u16, 8] { wav.extend_from_slice(&v.to_le_bytes()); }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&1u32.to_le_bytes());
+    wav.push(128);
+    fs::write(f.root().join("notes/tap.wav"), &wav).unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    f.click_path("notes");
+    f.click_path("notes/tap.wav");
+    let asset = f.rt.state.asset.as_ref().expect("the sound opens in the player");
+    let AssetKind::Sound(player, _) = &asset.kind else { panic!("not a sound") };
+    assert!(!player.is_playing(), "nothing plays before Play");
+    assert!(f.rt.state.doc.is_none());
+    for key in ["asset-sound", "player-play", "player-bar", "player-time", "player-loop"] {
+        assert!(f.rt.find(key).is_some(), "{key} is shown");
+    }
+    f.click("player-loop");
+    assert!(f.rt.state.asset.as_ref().unwrap().kind.player().unwrap().looping());
+    assert_eq!(fs::read(f.root().join("notes/tap.wav")).unwrap(), wav);
 }

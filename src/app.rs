@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rune::credentials::Credentials;
-use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, Latest, TextEdit, Tx, Waker};
+use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, Latest, Pixels, Player, PlayerState, TextEdit, Tx, Waker};
 
 use crate::ai::{self, Ask, KeyOp, KeyState, Mode, Provider};
 
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::document;
+use crate::model::{self, Mesh};
 use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Tag, Task};
-use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
+use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, MAX_MODEL_BYTES, Root};
 
 /// One visible line of the project tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,15 +108,103 @@ impl Draft {
     }
 }
 
-/// The open image.
+/// The open file that is not text: a picture, a sound, a video or a 3D model.
 pub struct Asset {
     pub rel: PathBuf,
     pub name: String,
-    pub image: Image,
-    /// Width and height in pixels.
+    pub kind: AssetKind,
+    /// Width and height in pixels; zero for anything but a picture.
     pub size: [u32; 2],
     /// File size in bytes.
     pub bytes: usize,
+}
+
+pub enum AssetKind {
+    Image(Image),
+    /// A sound or a video and the redraw ticker that runs while it plays.
+    Sound(Player, Ticker),
+    Video(Player, Ticker),
+    Model(Box<ModelView>),
+    /// A format CedarHub names but cannot show (FBX, .blend); it opens in its own application.
+    Foreign,
+}
+
+impl AssetKind {
+    pub fn player(&self) -> Option<&Player> {
+        match self {
+            AssetKind::Sound(p, _) | AssetKind::Video(p, _) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// A word for the status bar.
+    pub fn label(&self) -> &'static str {
+        match self {
+            AssetKind::Image(_) => "Image",
+            AssetKind::Sound(..) => "Sound",
+            AssetKind::Video(..) => "Video",
+            AssetKind::Model(_) | AssetKind::Foreign => "3D model",
+        }
+    }
+}
+
+/// A 3D model in the viewer: its triangles, how it is turned and the picture drawn from that.
+pub struct ModelView {
+    pub mesh: Mesh,
+    pub view: model::View,
+    pub pixels: Pixels,
+}
+
+/// The size of the picture a model is drawn into; it is scaled up without blur.
+pub const MODEL_PICTURE: (usize, usize) = (480, 360);
+
+impl ModelView {
+    fn draw(&self) {
+        let (w, h) = MODEL_PICTURE;
+        // A clear background, so the model sits on the paper like a picture.
+        self.pixels.set(w as u32, h as u32, model::render(&self.mesh, self.view, w, h, [0, 0, 0, 0], [0x6f, 0xa5, 0x8a]));
+    }
+}
+
+/// Wakes the window a few times a second while a clip plays, so its time is redrawn. It stops
+/// when dropped.
+pub struct Ticker(Arc<std::sync::atomic::AtomicBool>);
+
+impl Ticker {
+    fn start(waker: Option<Waker>) -> Ticker {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        if let Some(waker) = waker {
+            let flag = alive.clone();
+            std::thread::spawn(move || {
+                while flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    waker();
+                }
+            });
+        }
+        Ticker(alive)
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn has_ext(name: &str, exts: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Sounds the player takes, by extension.
+pub fn is_sound(name: &str) -> bool {
+    has_ext(name, &[".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".m4a"])
+}
+
+/// Videos the player takes, by extension.
+pub fn is_video(name: &str) -> bool {
+    has_ext(name, &[".mp4", ".mov", ".m4v"])
 }
 
 /// Whether `name` is an image the viewer and the live preview can show, by its extension.
@@ -246,6 +335,9 @@ pub struct State {
     pub doc: Option<Doc>,
     /// The open image; `doc` is `None` while one is shown.
     pub asset: Option<Asset>,
+    /// Model viewer: the view when the drag that turns it began.
+    pub model_grab: model::View,
+    waker: Option<Waker>,
     /// The tree row the New / Rename / Delete commands act on.
     pub selected: Option<PathBuf>,
     /// The field of the name dialog, and what is wrong with its content.
@@ -350,6 +442,8 @@ impl State {
             rows: Vec::new(),
             doc: None,
             asset: None,
+            model_grab: model::View::default(),
+            waker: None,
             selected: None,
             name_edit: TextEdit::new(""),
             name_error: None,
@@ -597,10 +691,100 @@ impl State {
         match self.decode(rel) {
             Ok((image, size, bytes)) => {
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.asset = Some(Asset { rel: rel.to_path_buf(), name, image, size, bytes });
-                self.doc = None;
-                self.inline.borrow_mut().clear();
-                self.notice = None;
+                self.show_asset(Asset { rel: rel.to_path_buf(), name, kind: AssetKind::Image(image), size, bytes });
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    fn show_asset(&mut self, asset: Asset) {
+        self.asset = Some(asset);
+        self.doc = None;
+        self.inline.borrow_mut().clear();
+        self.notice = None;
+    }
+
+    /// Opens a sound, a video, a 3D model or a model format only another application reads.
+    fn load_media(&mut self, rel: &Path) {
+        let Some(root) = self.root.clone() else { return };
+        let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(bytes) = root.size(rel) else { return self.error(format!("Cannot open {}", rel.display())) };
+        let kind = if model::is_model(&name) {
+            let folder = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+            // Another file a glTF names is read through the same root boundary.
+            let sibling = |file: &str| workspace::normalize(&folder.join(file)).and_then(|rel| root.read_bytes(&rel, MAX_MODEL_BYTES).ok());
+            let mesh = root.read_bytes(rel, MAX_MODEL_BYTES).map_err(|e| e.to_string()).and_then(|data| model::parse(&name, &data, &sibling));
+            match mesh {
+                Ok(mesh) => {
+                    let view = ModelView { mesh, view: model::View::default(), pixels: Pixels::new() };
+                    view.draw();
+                    AssetKind::Model(Box::new(view))
+                }
+                Err(e) => return self.error(format!("Cannot show {}: {e}", rel.display())),
+            }
+        } else if model::is_foreign_model(&name) {
+            AssetKind::Foreign
+        } else {
+            let path = match root.file_path(rel) {
+                Ok(path) => path,
+                Err(e) => return self.error(e),
+            };
+            let video = is_video(&name);
+            let player = if video { Player::file(path) } else { Player::audio(path) };
+            if video {
+                player.set_muted(false);
+            }
+            if let Some(waker) = &self.waker {
+                player.set_waker(waker.clone());
+            }
+            player.preload();
+            let ticker = Ticker::start(self.waker.clone());
+            if video { AssetKind::Video(player, ticker) } else { AssetKind::Sound(player, ticker) }
+        };
+        self.show_asset(Asset { rel: rel.to_path_buf(), name, kind, size: [0, 0], bytes: bytes as usize });
+    }
+
+    /// Player: play or pause; from the end it starts again.
+    pub fn player_toggle(&mut self) {
+        if let Some(p) = self.asset.as_ref().and_then(|a| a.kind.player()) {
+            if p.is_playing() { p.pause() } else { p.play() }
+        }
+    }
+
+    /// Player: jumps to `fraction` of the clip (0 to 1).
+    pub fn player_seek(&mut self, fraction: f32) {
+        if let Some(p) = self.asset.as_ref().and_then(|a| a.kind.player())
+            && let Some(duration) = p.duration()
+        {
+            p.seek(duration * f64::from(fraction.clamp(0.0, 1.0)));
+        }
+    }
+
+    pub fn player_loop(&mut self) {
+        if let Some(p) = self.asset.as_ref().and_then(|a| a.kind.player()) {
+            p.set_looping(!p.looping());
+        }
+    }
+
+    /// Model viewer: turn, zoom or reset the view, then draw it again.
+    pub fn model_view(&mut self, change: impl FnOnce(model::View) -> model::View) {
+        if let Some(AssetKind::Model(m)) = self.asset.as_mut().map(|a| &mut a.kind) {
+            let next = change(m.view);
+            if next != m.view {
+                m.view = next;
+                m.draw();
+            }
+        }
+    }
+
+    /// Opens the shown file in the application macOS has for it (Blender for a .blend).
+    pub fn open_outside(&mut self, tx: &mut Tx) {
+        let (Some(root), Some(rel)) = (self.root.clone(), self.asset.as_ref().map(|a| a.rel.clone())) else { return };
+        match root.file_path(&rel) {
+            Ok(path) => {
+                if let Err(e) = tx.open_path(&path) {
+                    self.error(format!("Cannot open {}: {e:?}", rel.display()));
+                }
             }
             Err(e) => self.error(e),
         }
@@ -624,8 +808,12 @@ impl State {
     }
 
     fn load(&mut self, rel: &Path) {
-        if is_image(&rel.to_string_lossy()) {
+        let name = rel.to_string_lossy();
+        if is_image(&name) {
             return self.load_image(rel);
+        }
+        if is_sound(&name) || is_video(&name) || model::is_model(&name) || model::is_foreign_model(&name) {
+            return self.load_media(rel);
         }
         let Some(root) = &self.root else { return };
         match root.read_text(rel) {
@@ -1642,6 +1830,7 @@ impl State {
 impl State {
     /// Background answers wake the window through `waker`.
     pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
         self.ai_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
@@ -1649,7 +1838,8 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+        // A clip that plays moves its time display.
+        let mut changed = self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
         if let Some(state) = self.key_reply.take() {
             self.key_state = state;
             changed = true;
