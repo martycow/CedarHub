@@ -233,8 +233,8 @@ impl Ask {
         match self.provider {
             Provider::OpenAi => "api.openai.com (OpenAI)".to_string(),
             Provider::Claude => "api.anthropic.com (Anthropic)".to_string(),
-            Provider::ClaudeCode => "the claude command on this Mac, which sends it to Anthropic".to_string(),
-            Provider::LmStudio => format!("{} (LM Studio on this Mac)", self.lm_url),
+            Provider::ClaudeCode => "the claude command on this computer, which sends it to Anthropic".to_string(),
+            Provider::LmStudio => format!("{} (LM Studio on this computer)", self.lm_url),
         }
     }
 

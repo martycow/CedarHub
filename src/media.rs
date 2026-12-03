@@ -230,7 +230,7 @@ mod tests {
         }
         let root = Root::open(dir).unwrap();
         let (list, partial) = folders(&root);
-        let seen: Vec<(String, usize)> = list.iter().map(|f| (f.rel.to_string_lossy().into_owned(), f.items)).collect();
+        let seen: Vec<(String, usize)> = list.iter().map(|f| (crate::workspace::slashed(&f.rel), f.items)).collect();
         assert_eq!(seen, [(String::new(), 0), ("empty".to_string(), 0), ("refs".to_string(), 4), ("refs/forest".to_string(), 1)]);
         assert!(!partial);
 

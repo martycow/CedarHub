@@ -56,7 +56,7 @@ impl What {
         match self {
             What::Image => "api.openai.com (Images API), billed to your OpenAI key",
             What::Sound => "api.elevenlabs.io (sound effects), billed to your ElevenLabs key",
-            What::Model => "the Blender MCP server on this Mac, which sends the prompt to the 3D generator set up in its Blender add-on; that can use one of your generations there. The model also appears in the open Blender scene",
+            What::Model => "the Blender MCP server on this computer, which sends the prompt to the 3D generator set up in its Blender add-on; that can use one of your generations there. The model also appears in the open Blender scene",
         }
     }
 

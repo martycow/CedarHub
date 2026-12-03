@@ -36,3 +36,9 @@ pub fn program_dirs(extra: &[&str]) -> Vec<PathBuf> {
 pub fn find_program(name: &str, extra: &[&str]) -> Option<PathBuf> {
     program_dirs(extra).into_iter().find_map(|dir| program_at(&dir.join(name)))
 }
+
+/// Words for this platform, as the interface says them.
+pub const KEY_STORE: &str = if cfg!(windows) { "Windows Credential Manager" } else { "the macOS Keychain" };
+pub const KEY_STORE_SHORT: &str = if cfg!(windows) { "Credential Manager" } else { "the Keychain" };
+pub const TRASH: &str = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
+pub const SYSTEM: &str = if cfg!(windows) { "Windows" } else { "macOS" };

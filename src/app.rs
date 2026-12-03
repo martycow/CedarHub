@@ -1431,7 +1431,7 @@ impl State {
                 self.expanded.retain(|p| !p.starts_with(&rel));
                 self.inline.borrow_mut().clear();
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let how = if self.delete == Delete::Trash { "Moved to Trash" } else { "Deleted" };
+                let how = if self.delete == Delete::Trash { format!("Moved to {}", crate::paths::TRASH) } else { "Deleted".to_string() };
                 self.notice = Some(Notice::Info(format!("{how}: {name}")));
             }
             Err(e) => self.error(e),
@@ -1794,7 +1794,7 @@ impl State {
         self.selected = None;
         self.rebuild_rows();
         self.refresh_media();
-        let how = if self.delete == Delete::Trash { "Moved to Trash" } else { "Deleted" };
+        let how = if self.delete == Delete::Trash { format!("Moved to {}", crate::paths::TRASH) } else { "Deleted".to_string() };
         match failed {
             Some(e) => self.error(format!("{how}: {gone} of {}. {e}", files.len())),
             None => self.notice = Some(Notice::Info(format!("{how}: {gone} files"))),

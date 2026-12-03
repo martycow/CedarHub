@@ -16,6 +16,8 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 
 Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm64, 2026-12-03.
 
+**Windows 11 (x64):** the workflow `.github/workflows/windows.yml` builds `CedarHub.exe` on a GitHub `windows-latest` runner and keeps it as the artifact `CedarHub-windows-x64`. It is started by hand (`gh workflow run windows.yml`, then `gh run download <run id> -n CedarHub-windows-x64`). The .exe is one file: the font is inside it. On Windows keys live in Credential Manager, Delete uses the Recycle Bin, the shortcuts use Ctrl where macOS uses Cmd, and settings are in `%APPDATA%\CedarHub`. Project paths are stored with `/` so a project database reads the same on both systems. Verified: the build and the tests on the runner. Not verified: the window on a real Windows machine (the pixel font needs a whole display scale, 100% or 200%; at 125% or 150% text may blur), sound and video playback there, Blender and the Unity relay there.
+
 | Command | What it does | Last result |
 |---|---|---|
 | `cargo run` | Opens the window (1440x900) with the last project folder | starts, window stays up |

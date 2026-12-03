@@ -327,7 +327,7 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
         } else if s.can_send_to_blender() {
             out = out.child(paper_button("asset-to-blender".to_string(), "To Blender", "Import this model into the scene open in Blender, through its MCP server. Asks first.").on_press(|s: &mut State| s.ask_to_blender()));
         }
-        out.child(paper_button("asset-open-outside".to_string(), "Open outside", "Open the file in the application macOS has for it").on_press_tx(|s: &mut State, tx| s.open_outside(tx)))
+        out.child(paper_button("asset-open-outside".to_string(), "Open outside", &format!("Open the file in the application {} has for it", crate::paths::SYSTEM)).on_press_tx(|s: &mut State, tx| s.open_outside(tx)))
     };
     let back = if s.tab == Tab::Media { "< Back" } else { "Close" };
     let mut header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
@@ -393,7 +393,7 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
                 note = note.child(text("Blender is converting a copy for the viewer...").key("asset-blender-busy").font(t.body).color(t.ink).w_full().wrap());
             } else if s.can_preview_with_blender() {
                 note = note
-                    .child(text("Blender on this Mac can convert it for the viewer. It runs without a window, runs no scripts from the file and does not change the file.").font(t.body).color(t.ink_muted).w_full().wrap())
+                    .child(text("Blender on this computer can convert it for the viewer. It runs without a window, runs no scripts from the file and does not change the file.").font(t.body).color(t.ink_muted).w_full().wrap())
                     .child(paper_button("asset-blender".to_string(), "Preview with Blender", "Run Blender without a window to show this model here").on_press(|s: &mut State| s.preview_with_blender()));
             } else if crate::blender::converts(&a.name) {
                 note = note.child(text("With Blender installed, CedarHub could show it here.").font(t.body).color(t.ink_muted).w_full().wrap());
@@ -810,7 +810,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
         ),
         Prompt::BatchRename(_) => unreachable!("handled above"),
         Prompt::DeleteMany(files) => {
-            let how = if s.delete == crate::workspace::Delete::Trash { "They move to the Trash." } else { "This cannot be undone." };
+            let how = if s.delete == crate::workspace::Delete::Trash { format!("They move to {}.", crate::paths::TRASH) } else { "This cannot be undone.".to_string() };
             let names: Vec<String> = files.iter().take(6).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
             let more = if files.len() > 6 { format!(" and {} more", files.len() - 6) } else { String::new() };
             (
@@ -862,7 +862,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
         }
         Prompt::Delete(rel) => {
             let is_dir = s.rows.iter().any(|r| &r.rel == rel && r.is_dir);
-            let how = if s.delete == crate::workspace::Delete::Trash { "It moves to the Trash." } else { "This cannot be undone." };
+            let how = if s.delete == crate::workspace::Delete::Trash { format!("It moves to {}.", crate::paths::TRASH) } else { "This cannot be undone.".to_string() };
             let mut body = format!("Delete {}{}? {how}", rel.display(), if is_dir { " and everything in it" } else { "" });
             if s.delete_drops_edits(rel) {
                 body.push_str(" Unsaved changes in the open document will be lost.");
@@ -990,7 +990,7 @@ fn ai_settings(s: &State, t: &Theme) -> El {
     }
     let note = if provider.service().is_some() {
         let (state, color) = match &s.key_state {
-            KeyState::Stored => ("stored in the Keychain".to_string(), t.title),
+            KeyState::Stored => (format!("stored in {}", crate::paths::KEY_STORE_SHORT), t.title),
             KeyState::Missing => ("none stored".to_string(), t.accent),
             KeyState::Failed(e) => (e.clone(), t.accent),
             KeyState::Checking | KeyState::Unknown => ("checking".to_string(), t.muted),
@@ -1005,11 +1005,11 @@ fn ai_settings(s: &State, t: &Theme) -> El {
             .child(in_box(t, field).grow(1.0))
             .child(button(t, "ai-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_key()))
             .child(button(t, "ai-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_key())));
-        "The key is kept in the macOS Keychain, never in a file. Text is sent only after you confirm it."
+        format!("The key is kept in {}, never in a file. Text is sent only after you confirm it.", crate::paths::KEY_STORE)
     } else if provider == Provider::ClaudeCode {
-        "Uses the claude command installed on this Mac and its own sign-in. It runs without tools."
+        "Uses the claude command installed on this computer and its own sign-in. It runs without tools.".to_string()
     } else {
-        "A local server: the text stays on this Mac. Start the server in LM Studio first."
+        "A local server: the text stays on this computer. Start the server in LM Studio first.".to_string()
     };
     out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap())
 }
@@ -1054,7 +1054,7 @@ fn batch_dialog(s: &State, t: &Theme, count: usize) -> El {
 /// Settings: the ElevenLabs key that sound generation uses.
 fn sound_key_settings(s: &State, t: &Theme) -> El {
     let (state, color) = match &s.sound_key_state {
-        KeyState::Stored => ("stored in the Keychain".to_string(), t.title),
+        KeyState::Stored => (format!("stored in {}", crate::paths::KEY_STORE_SHORT), t.title),
         KeyState::Missing => ("none stored".to_string(), t.accent),
         KeyState::Failed(e) => (e.clone(), t.accent),
         KeyState::Checking | KeyState::Unknown => ("checking".to_string(), t.muted),
@@ -1074,7 +1074,7 @@ fn sound_key_settings(s: &State, t: &Theme) -> El {
             .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
         .child(col().w_full().gap(8.0).child(text("Unity MCP relay command").font(t.body).color(t.text))
             .child(in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
-        .child(text("Pictures are generated with the OpenAI key above (Images API), sounds with this key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in the macOS Keychain, and a prompt is sent only when you press Send.").font(t.body).color(t.muted).w_full().wrap())
+        .child(text(format!("Pictures are generated with the OpenAI key above (Images API), sounds with this key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap())
 }
 
 /// The media generation dialog: the prompt and where it goes, then the wait, then the result.
@@ -2492,7 +2492,7 @@ fn chat_panel(s: &State, t: &Theme) -> El {
         Provider::OpenAi => "api.openai.com".to_string(),
         Provider::Claude => "api.anthropic.com".to_string(),
         Provider::ClaudeCode => "the claude command, then Anthropic".to_string(),
-        Provider::LmStudio => "LM Studio on this Mac".to_string(),
+        Provider::LmStudio => "LM Studio on this computer".to_string(),
     };
     let goes = text(format!("Send goes to {} ({}{}). Change it in Settings.", provider.label(), to, if model.is_empty() { String::new() } else { format!(", {model}") }))
         .key("chat-destination").font(t.body).color(t.muted).w_full().wrap();

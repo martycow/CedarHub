@@ -780,6 +780,7 @@ impl Store {
 
     /// Remembers what the document was last exported as.
     pub fn set_exported(&self, id: &str, path: &str, hash: &str) -> Result<()> {
+        let path = crate::workspace::slashed(Path::new(path));
         self.conn.execute(&format!("UPDATE document SET exported_path = ?2, exported_hash = ?3, exported_at = {NOW} WHERE id = ?1"), params![id, path, hash])?;
         Ok(())
     }
@@ -882,7 +883,7 @@ impl Store {
 
     /// The id of the reference to the project file `rel`, created when there is none.
     pub fn file_ref(&self, rel: &Path) -> Result<String> {
-        let path = rel.to_string_lossy();
+        let path = crate::workspace::slashed(rel);
         if let Some(id) = self.conn.query_row("SELECT id FROM file_ref WHERE rel_path = ?1", params![path], |r| r.get(0)).optional()? {
             return Ok(id);
         }
@@ -906,7 +907,7 @@ impl Store {
         for (id, path) in refs {
             if let Ok(rest) = Path::new(&path).strip_prefix(old) {
                 let moved = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
-                self.conn.execute("UPDATE OR IGNORE file_ref SET rel_path = ?2 WHERE id = ?1", params![id, moved.to_string_lossy()])?;
+                self.conn.execute("UPDATE OR IGNORE file_ref SET rel_path = ?2 WHERE id = ?1", params![id, crate::workspace::slashed(&moved)])?;
             }
         }
         Ok(())

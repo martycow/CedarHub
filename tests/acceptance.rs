@@ -981,7 +981,7 @@ fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
     assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
     let job = f.rt.state.ai_job.as_ref().unwrap();
     assert_eq!((job.ask.text.as_str(), job.preview.text.as_str()), (assembled.as_str(), assembled.as_str()));
-    assert!(job.ask.destination().contains("on this Mac"));
+    assert!(job.ask.destination().contains("on this computer"));
     assert!(f.rt.find("ai-preview").is_some() && f.rt.find("ai-keep").is_none());
     // Cancel sends nothing.
     f.click("prompt-cancel");

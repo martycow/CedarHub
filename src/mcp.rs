@@ -236,7 +236,7 @@ impl Server {
         if entries.is_empty() {
             return Ok("(empty folder)\n".to_string());
         }
-        Ok(entries.iter().map(|e| format!("{}{}\n", e.rel.display(), if e.is_dir { "/" } else { "" })).collect())
+        Ok(entries.iter().map(|e| format!("{}{}\n", crate::workspace::slashed(&e.rel), if e.is_dir { "/" } else { "" })).collect())
     }
 
     fn read_file(&self, args: &Value) -> ToolResult {

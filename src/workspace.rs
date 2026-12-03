@@ -353,6 +353,12 @@ fn to_trash(path: &Path) -> io::Result<()> {
     ctx.delete(path).map_err(io::Error::other)
 }
 
+/// `rel` as text with `/` between its parts on every platform: how a project path is stored
+/// and shown, so a project database reads the same on macOS and Windows.
+pub fn slashed(rel: &Path) -> String {
+    rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
 /// `rel` with `.` and `..` folded away, or `None` when it climbs above the root.
 pub fn normalize(rel: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
