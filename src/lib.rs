@@ -9,6 +9,7 @@ pub mod ai;
 pub mod app;
 pub mod document;
 pub mod markdown;
+pub mod mcp;
 pub mod settings;
 pub mod store;
 pub mod ui;

@@ -3,6 +3,19 @@
 use cedarhub::{app, settings};
 
 fn main() {
+    // `cedarhub --mcp <folder>` is the read-only MCP server on stdin / stdout; no window opens.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--mcp") {
+        let Some(folder) = args.get(1) else {
+            eprintln!("usage: cedarhub --mcp <project folder>");
+            std::process::exit(2);
+        };
+        if let Err(e) = cedarhub::mcp::serve(std::path::Path::new(folder)) {
+            eprintln!("cedarhub --mcp: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Font smoothing must be known before the first frame; the rest loads in `init`.
     let mode = settings::default_path().map(|p| settings::Settings::load(&p).font_smoothing).unwrap_or_default();
     cedarhub::build().font_smoothing(app::rune_smoothing(mode)).run();

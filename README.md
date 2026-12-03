@@ -5,7 +5,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
-- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. The MCP server is not there yet.
+- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. A read-only MCP server lets an AI client read the project.
 - **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
@@ -18,8 +18,9 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 69 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 73 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
+| `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `review` and `ai` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
@@ -76,9 +77,17 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Always reviewed:** the reply is shown read-only. "Save as file" writes `documents/<title> (AI format).md` or `(AI ideas).md` (a taken name gets a number, nothing is replaced); "Insert into review" adds an `## AI questions (provider, model)` section before Findings as one undoable edit, written on Save. Design blocks are never changed by AI. A reply is treated as text only: nothing in it is run.
 - **Verified:** request and reply shapes by unit tests; the whole flow by acceptance tests with a fake provider; the `claude` command live with a one-word prompt (2026-12-03). Not verified live: OpenAI and Claude API calls (no keys here), LM Studio (no server running), typing into the masked key field in a real window.
 
+## MCP server (Stage 3)
+
+- **What it is:** `cedarhub --mcp <project folder>` speaks MCP on stdin / stdout, so an MCP client starts it itself; there is no network port. The folder is always given, never guessed.
+- **Read-only:** five tools, all declared `readOnlyHint`: `project_overview`, `list_records` (task, block, document, lens, review), `get_record` (full text and links; a block at any stored version; a document assembled with its traces and stale sections), `list_files`, `read_file`. The database is opened read-only and is neither created nor upgraded; files go through the same root boundary as the app, and hidden entries (`.cedarhub`, `.git`, `.env`) are not served.
+- **Protocol:** revision `2026-07-28` (no handshake, version in each request's `_meta`, `server/discover`) and the `initialize` revisions `2025-11-25`, `2025-06-18`, `2025-03-26`.
+- **Connecting a client:** an entry such as `{"mcpServers": {"cedarhub": {"command": "<repo>/target/debug/cedarhub", "args": ["--mcp", "<project folder>"]}}}`. Verified on 2026-12-03 with Claude Code (`claude -p --mcp-config <file> --strict-mcp-config`) against a sample project; other clients are not tried yet.
+- Writes through MCP do not exist. When they come, they go through an explicit gate in the app.
+
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/ai.rs`: core logic, no UI.
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
 - `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Lenses and Reviews screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 

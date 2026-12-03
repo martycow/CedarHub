@@ -331,6 +331,25 @@ impl Store {
         Store::init(Connection::open(dir.join(FILE))?)
     }
 
+    /// Opens the database of `root` for reading only: nothing is created and nothing is
+    /// upgraded, so a database of an older CedarHub is refused until the app has opened it.
+    pub fn open_read_only(root: &Root) -> Result<Option<Store>> {
+        if !Store::path(root).is_file() {
+            return Ok(None);
+        }
+        let dir = fs::canonicalize(root.path().join(DIR))?;
+        if !dir.starts_with(root.path()) {
+            return Err(StoreError::Outside(PathBuf::from(DIR)));
+        }
+        let conn = Connection::open_with_flags(dir.join(FILE), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            v if v > SCHEMA_VERSION => Err(StoreError::Newer(v)),
+            v if v < SCHEMA_VERSION => Err(StoreError::Invalid("The project database is from an older CedarHub. Open the project in CedarHub once to upgrade it.".to_string())),
+            _ => Ok(Some(Store { conn })),
+        }
+    }
+
     /// A database in memory, for tests.
     pub fn in_memory() -> Result<Store> {
         Store::init(Connection::open_in_memory()?)
