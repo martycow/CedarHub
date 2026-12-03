@@ -928,6 +928,13 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
         .child(line("Goes to", job.ask.destination()));
     inner = match &job.stage {
         AiStage::Confirm => inner
+            .children(match job.ask.mode {
+                Mode::Generate(picked) => Some(row().key("ai-kinds").role("radiogroup").label("What to generate").w_full().gap(8.0).items_center()
+                    .child(el().w(113.0).child(text("Generate").font(t.body).color(t.muted)))
+                    .children(crate::ai::Gen::ALL.into_iter().map(|g| button(t, &format!("ai-kind:{}", g.label()), g.label(), g == picked, false)
+                        .on_press(move |s: &mut State| s.ai_pick(g))))),
+                _ => None,
+            })
             .child(line("Sends", format!("{}: {} characters. Nothing has been sent yet.", job.subject, job.ask.text.chars().count() + job.ask.context.chars().count())))
             .child(boxed("ai-preview", "The text that will be sent (read-only)", &job.preview))
             .child(row().w_full().pt(11.0).child(cancel("Cancel").autofocus()).child(spacer()).child(send("Send"))),
@@ -944,6 +951,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                 Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
                 Mode::Tasks => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
                 Mode::Chat => ("", "Close"),
+                Mode::Generate(_) => ("AI material, not design. It becomes a block proposal in the Inbox; nothing is a block until you apply it there, and your blocks do not change.", "Send to Inbox"),
             };
             inner
                 .child(el().w_full().child(text(note).key("ai-note").font(t.body).color(t.accent).w_full().wrap()))
@@ -1345,7 +1353,12 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
                 .help("Ask the AI provider which tasks this block calls for. You confirm before anything is sent; the tasks wait in the Inbox.")
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
                 .child(text("AI tasks").font(t.body).color(t.ink))
-                .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)));
+                .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)))
+            .child(el().key("block-ai-generate").role("button").label("AI generate").focusable(true)
+                .help("Ask the AI provider for ideas, hypotheses, names or gameplay situations from this block. You pick which and confirm before anything is sent; the reply waits in the Inbox.")
+                .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("AI generate").font(t.body).color(t.ink))
+                .on_press(|s: &mut State| s.ask_ai(Mode::Generate(crate::ai::Gen::Ideas))));
     }
 
     let mut links = row().key("links").w_full().gap(8.0).items_center().flex_wrap().child(label("Links"));
@@ -1523,7 +1536,9 @@ fn document_panel(s: &State, t: &Theme) -> El {
         .child(dim(has_text, paper_button("document-ai-ideas".to_string(), "AI ideas", "Ask the AI provider for suggestions about this document. You confirm before anything is sent."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)))
         .child(dim(has_text, paper_button("document-ai-tasks".to_string(), "AI tasks", "Ask the AI provider which tasks this document calls for. You confirm before anything is sent; the tasks wait in the Inbox."))
-            .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)));
+            .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)))
+        .child(dim(has_text, paper_button("document-ai-generate".to_string(), "AI generate", "Ask the AI provider for ideas, hypotheses, names or gameplay situations from this document. You pick which and confirm before anything is sent; the reply waits in the Inbox."))
+            .on_press(|s: &mut State| s.ask_ai(Mode::Generate(crate::ai::Gen::Ideas))));
     let mut meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
         .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections).scroll_bar_styled(bars(t, true)))
         .child(tools);
