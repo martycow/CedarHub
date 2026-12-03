@@ -56,6 +56,18 @@ impl Fixture {
     fn doc_text(&self) -> String {
         self.rt.state.doc.as_ref().expect("a document is open").edit.text.clone()
     }
+    /// Runs frames until background work has landed its answer.
+    fn settle(&mut self, what: &str, done: impl Fn(&State) -> bool) {
+        for _ in 0..400 {
+            self.rt.frame(0.05);
+            if done(&self.rt.state) {
+                self.rt.frame(0.05);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {what}");
+    }
     fn error(&self) -> Option<String> {
         match &self.rt.state.notice {
             Some(Notice::Error(e)) => Some(e.clone()),
@@ -969,4 +981,183 @@ fn links_join_tasks_blocks_and_files_and_follow_a_rename() {
     f.click(&format!("link:{file}"));
     assert_eq!(f.rt.state.tab, Tab::Files);
     assert_eq!(f.rt.state.doc.as_ref().unwrap().rel, Path::new("notes/tower.md"));
+}
+
+// ── AI (Stage 3). A fake runner stands in for the provider: no test reaches a network. ──────
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cedarhub::ai::{Ask, KeyState, Mode, Provider};
+use cedarhub::app::AiStage;
+use rune::credentials::Credentials;
+
+fn stage(s: &State) -> Option<AiStage> {
+    s.ai_job.as_ref().map(|j| j.stage.clone())
+}
+
+#[test]
+fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        assert_eq!((ask.provider, ask.model.as_str()), (Provider::LmStudio, ""));
+        Ok(format!("{} reply to {} bytes\n", if ask.mode == Mode::Format { "FORMAT" } else { "IDEAS" }, ask.text.len()))
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Blocks");
+    let controls = f.add("Controls");
+    f.click("record-body");
+    f.enter("WASD");
+    f.cmd('s');
+    f.click("tab:Documents");
+    f.click("document-new");
+    f.enter("Game");
+    f.click("document-add");
+    f.click("section-add");
+    f.click(&format!("pick:{controls}"));
+    let assembled = f.rt.state.assembled.text.clone();
+
+    // The first press only shows what would be sent and where.
+    f.click("document-ai-format");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Ai));
+    assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
+    let job = f.rt.state.ai_job.as_ref().unwrap();
+    assert_eq!((job.ask.text.as_str(), job.preview.text.as_str()), (assembled.as_str(), assembled.as_str()));
+    assert!(job.ask.destination().contains("on this Mac"));
+    assert!(f.rt.find("ai-preview").is_some() && f.rt.find("ai-keep").is_none());
+    // Cancel sends nothing.
+    f.click("prompt-cancel");
+    assert!(f.rt.state.prompt.is_none() && f.rt.state.ai_job.is_none());
+    f.rt.frame(0.5);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+    f.click("document-ai-format");
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    let reply = format!("FORMAT reply to {} bytes", assembled.len());
+    assert_eq!(f.rt.state.ai_job.as_ref().unwrap().result.text, reply);
+    // The reply is only shown: nothing is written before the user keeps it.
+    assert!(!f.root().join("documents").exists());
+    f.click("ai-keep");
+    assert!(f.rt.state.prompt.is_none() && f.error().is_none());
+    let saved = f.disk("documents/Game (AI format).md");
+    assert_eq!(saved, format!("<!-- cedarhub:ai format, source-only; LM Studio, the first model the server lists -->\n\n{reply}\n"));
+
+    // Suggestions are labelled as such, go to their own file, and a taken name is not replaced.
+    for name in ["Game (AI ideas).md", "Game (AI ideas 2).md"] {
+        f.click("document-ai-ideas");
+        f.click("ai-send");
+        f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+        f.click("ai-keep");
+        assert!(f.disk(&format!("documents/{name}")).starts_with("> AI suggestions (LM Studio"), "{name}");
+    }
+    // A discarded reply leaves nothing behind.
+    f.click("document-ai-ideas");
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    f.click("prompt-cancel");
+    assert!(!f.root().join("documents/Game (AI ideas 3).md").exists());
+
+    // The source block and the document are as they were.
+    let block = f.db().blocks().unwrap().into_iter().find(|b| b.id == controls).unwrap();
+    assert_eq!((block.body_md.as_str(), block.version), ("WASD", 2));
+    assert_eq!(f.rt.state.assembled.text, assembled);
+}
+
+#[test]
+fn ai_questions_enter_a_review_as_an_undoable_edit_and_errors_are_shown() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert_eq!(ask.mode, Mode::Questions);
+        // The review goes with the block linked to it.
+        assert!(ask.text.starts_with("## Subject") && ask.text.contains("## Under review, block: Night watch\n\nThe lamp burns oil."));
+        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { Err("Cannot reach LM Studio: refused".to_string()) } else { Ok("- What runs out first?".to_string()) }
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Blocks");
+    let block = f.add("Night watch");
+    f.click("record-body");
+    f.enter("The lamp burns oil.");
+    f.cmd('s');
+    f.click("tab:Reviews");
+    f.add("First pass");
+    f.click("link-add");
+    f.click(&format!("pick:{block}"));
+    let body = |f: &Fixture| f.rt.state.draft(Kind::Review).unwrap().body.text.clone();
+    let before = body(&f);
+
+    f.click("review-ai");
+    assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
+    f.click("ai-send");
+    f.settle("the error", |s| matches!(stage(s), Some(AiStage::Failed(_))));
+    assert_eq!(stage(&f.rt.state), Some(AiStage::Failed("Cannot reach LM Studio: refused".to_string())));
+    assert!(f.rt.find("ai-error").is_some());
+    assert_eq!(body(&f), before);
+    // "Try again" sends the same request once more.
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    assert_eq!(body(&f), before, "a reply changes nothing until it is inserted");
+    f.click("ai-keep");
+    assert_eq!(
+        body(&f),
+        "## Subject\n\n\n## AI questions (LM Studio, the first model the server lists)\n\n- What runs out first?\n\n## Findings\n\n\n## Decisions\n\n"
+    );
+    // The insert is an edit of the open review: unsaved, and one undo takes it back.
+    assert!(f.rt.state.dirty());
+    assert_eq!(f.db().notes(Kind::Review).unwrap()[0].body_md, before);
+    f.rt.state.review_draft.as_mut().unwrap().body.undo();
+    assert_eq!(body(&f), before);
+}
+
+#[test]
+fn api_keys_go_to_the_credential_store_and_never_to_a_file() {
+    let mut f = fixture();
+    let keys = Credentials::memory();
+    f.rt.state.keys = keys.clone();
+    f.click("settings");
+    assert_eq!(f.rt.state.settings.ai_provider, Provider::LmStudio);
+    assert!(f.rt.find("ai-key").is_none() && f.rt.find("ai-url").is_some());
+    f.click("provider:claude");
+    f.settle("the key lookup", |s| s.key_state == KeyState::Missing);
+    f.click("ai-key");
+    // A secure field takes no IME text; typed characters reach it as key events.
+    f.rt.key(KeyEvent { key: Key::Text("sk-secret-123".into()), mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert!(f.rt.state.key_edit.is_secure());
+    f.click("ai-key-save");
+    assert_eq!(f.rt.state.key_edit.text, "", "the field is cleared at once");
+    f.settle("the key to be stored", |s| s.key_state == KeyState::Stored);
+    let service = Provider::Claude.service().unwrap();
+    assert_eq!(keys.read(service).unwrap().unwrap().secret(), b"sk-secret-123");
+    // OpenAI has its own key.
+    f.click("provider:openai");
+    f.settle("the key lookup", |s| s.key_state == KeyState::Missing);
+    f.click("provider:claude");
+    f.settle("the key lookup", |s| s.key_state == KeyState::Stored);
+
+    // The model is a setting; the key is not.
+    f.click("ai-model");
+    f.enter("claude-sonnet-5-5");
+    f.click("settings-close");
+    assert!(!f.rt.state.settings_open);
+    let loaded = Settings::load(&f.settings());
+    assert_eq!((loaded.ai_provider, loaded.ai_models[Provider::Claude.index()].as_str()), (Provider::Claude, "claude-sonnet-5-5"));
+    fn holds_key(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().flatten().any(|e| {
+            let path = e.path();
+            if path.is_dir() { holds_key(&path) } else { fs::read(&path).is_ok_and(|b| String::from_utf8_lossy(&b).contains("sk-secret")) }
+        })
+    }
+    assert!(!holds_key(f.tmp.path()), "the key is in no settings or project file");
+
+    f.click("settings");
+    f.settle("the key lookup", |s| s.key_state == KeyState::Stored);
+    f.click("ai-key-remove");
+    f.settle("the key to be removed", |s| s.key_state == KeyState::Missing);
+    assert!(keys.read(service).unwrap().is_none());
 }

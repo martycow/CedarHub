@@ -30,7 +30,7 @@ Left for later: Markdown markers in a left gutter, custom title bar, the pixel-a
 ## Later stages
 
 - **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), finding files moved outside CedarHub.
-- **Stage 3 (in progress):** done: design-document builder with source-only assembly, block version traces, stale marks and Markdown export; lens reviews with user-entered lenses, links to what is reviewed and follow-up tasks. Remaining: AI providers (OpenAI API, Claude API, Claude Code CLI, LM Studio; user decision 2026-12-03), AI formatting of documents, AI questions in lens reviews, MCP server read-only first with future writes only through an explicit gate.
+- **Stage 3 (in progress):** done: design-document builder with source-only assembly, block version traces, stale marks and Markdown export; lens reviews with user-entered lenses, links to what is reviewed and follow-up tasks; AI providers (OpenAI API, Claude API, Claude Code CLI, LM Studio; user decision 2026-12-03) with keys in the Keychain, a confirmation before every request and a review of every reply; AI formatting of documents (source-only), labelled AI suggestions, AI questions in lens reviews. Remaining: MCP server read-only first with future writes only through an explicit gate; applying an accepted suggestion to a block from the review dialog (today the user moves it by hand).
 - **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
 
@@ -62,6 +62,6 @@ Proposed, not implemented. Based on the user's own copy of *The Art of Game Desi
 - Document templates: format and who defines them.
 - Lens metadata, import format, licensing constraints, and how much of the review can be automated.
 - Concurrency and sharing for two people.
-- Adapter boundaries: API vs CLI; credential storage and authentication.
+- Adapter boundaries: decided for AI (HTTP APIs for OpenAI, Claude and LM Studio, the CLI for Claude Code; keys in the OS credential store). Open for MCP, Unity and Blender.
 - Which generation providers to use for each content type.
 - Metric definitions for the statistics screen.

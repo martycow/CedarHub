@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod app;
 pub mod document;
 pub mod markdown;
@@ -34,7 +35,9 @@ fn init() -> State {
 /// Headless snapshot scenes (`--snap out.png --scene dirty`): the first text file of the open root,
 /// optionally edited, with the unsaved-changes prompt or with the settings dialog.
 fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
-    s.settings_open = settings;
+    if settings {
+        s.open_settings();
+    }
     while let Some(dir) = s.rows.iter().find(|r| r.is_dir && !r.open).map(|r| r.rel.clone()) {
         s.set_dir_open(&dir, true);
     }
@@ -158,6 +161,23 @@ pub fn build() -> App<State> {
                     s.open_record(store::Kind::Review, &id);
                 }
             }),
+            ("ai", |s| {
+                // The confirmation only: a snapshot sends nothing.
+                records_scene(s, app::Tab::Blocks);
+                s.set_tab(app::Tab::Documents);
+                if s.documents.is_empty() {
+                    s.new_title = rune::TextEdit::new("Cedar Station design");
+                    s.add_document();
+                    for id in s.blocks.iter().map(|b| b.id.clone()).collect::<Vec<_>>() {
+                        s.ask_add_section();
+                        s.add_section(&id);
+                    }
+                }
+                if let Some(id) = s.documents.first().map(|d| d.id.clone()) {
+                    s.select_document(&id);
+                }
+                s.ask_ai(ai::Mode::Format);
+            }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),
             ("image", |s| {
@@ -167,6 +187,9 @@ pub fn build() -> App<State> {
                 }
             }),
         ],
+        setup: Some(|s, waker| s.set_waker(waker)),
+        // Background answers (an AI reply, a Keychain lookup) land here.
+        poll: Some(|s, _, _| s.poll()),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
     App::new(spec)

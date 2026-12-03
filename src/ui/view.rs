@@ -6,7 +6,8 @@ use rune::{Color, Cursor, Cx, Drag, El, ImageFilter, Key, KeyEvent, LineFill, Ph
 
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
-use crate::app::{Asset, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::ai::{KeyState, Mode, Provider};
+use crate::app::{AiStage, Asset, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
 use crate::store::{self, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
 use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WIDTH};
@@ -59,7 +60,7 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .h(33.0).px(11.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected)
         .focus_ring(2.0, 2.0, t.focus)
         .child(text("Settings").font(t.body).color(t.text))
-        .on_press(|s: &mut State| s.settings_open = true);
+        .on_press(|s: &mut State| s.open_settings());
 
     // The logo starts after the window buttons, so they never cover it.
     row().key("top-bar").w_full().h(44.0).pl((inset + 16.0).max(22.0)).pr(22.0).gap(16.0).items_center().fill(t.bar)
@@ -539,9 +540,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::PickLens {
         return lens_dialog(s, t);
     }
+    if *prompt == Prompt::Ai {
+        return ai_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::PickLens => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::PickLens | Prompt::Ai => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -643,6 +647,107 @@ fn stepper(t: &Theme, id: &str, label: &str, steps: u16, limits: Limits, level: 
         .child(side(format!("{id}-inc"), "+", format!("Larger {label}"), steps < limits.max, 1))
 }
 
+/// The AI part of the settings dialog: provider, model, LM Studio address and the API key.
+fn ai_settings(s: &State, t: &Theme) -> El {
+    let provider = s.settings.ai_provider;
+    let mut providers = row().key("ai-provider").role("radiogroup").label("AI provider").focus_group().gap(4.0);
+    for p in Provider::ALL {
+        let on = provider == p;
+        providers = providers.child(el().key(format!("provider:{}", p.id())).role("radio").label(p.label()).focusable(true).checked(on)
+            .h(33.0).px(11.0).center()
+            .border(2.0, if on { t.muted } else { t.line_dim })
+            .fill(if on { t.selected } else { t.bar })
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(text(p.label()).font(t.body).color(if on { t.text } else { t.muted }))
+            .on_press(move |s: &mut State| s.set_provider(p)));
+    }
+    let name = |label: &str| text(label.to_string()).font(t.body).color(t.text);
+    let model_hint = match (provider.default_model(), provider) {
+        ("", Provider::ClaudeCode) => "the CLI default",
+        ("", _) => "the first loaded model",
+        (model, _) => model,
+    };
+    let mut out = col().w_full().gap(16.0)
+        .child(row().w_full().gap(11.0).items_center().child(name("AI provider")).child(spacer()).child(providers))
+        .child(row().w_full().gap(11.0).items_center().child(name("Model")).child(spacer())
+            .child(in_box(t, boxed_input(t, &s.model_edit, "ai-model", "Model", model_hint).on_edit(|s: &mut State| &mut s.model_edit)).w(374.0)));
+    if provider == Provider::LmStudio {
+        out = out.child(row().w_full().gap(11.0).items_center().child(name("Server address")).child(spacer())
+            .child(in_box(t, boxed_input(t, &s.lm_url_edit, "ai-url", "LM Studio server address", crate::ai::LM_STUDIO_URL).on_edit(|s: &mut State| &mut s.lm_url_edit)).w(374.0)));
+    }
+    let note = if provider.service().is_some() {
+        let (state, color) = match &s.key_state {
+            KeyState::Stored => ("stored in the Keychain".to_string(), t.title),
+            KeyState::Missing => ("none stored".to_string(), t.accent),
+            KeyState::Failed(e) => (e.clone(), t.accent),
+            KeyState::Checking | KeyState::Unknown => ("checking".to_string(), t.muted),
+        };
+        let field = boxed_input(t, &s.key_edit, "ai-key", "New API key", "paste a new key").secure()
+            .on_edit(|s: &mut State| &mut s.key_edit)
+            .on_submit(|s: &mut State, _| s.save_key());
+        out = out.child(row().w_full().gap(11.0).items_center()
+            .child(name("API key"))
+            .child(el().grow(1.0).min_w(0.0).child(text(state).key("ai-key-state").font(t.body).color(color).truncate())))
+            .child(row().w_full().gap(11.0).items_center()
+            .child(in_box(t, field).grow(1.0))
+            .child(button(t, "ai-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_key()))
+            .child(button(t, "ai-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_key())));
+        "The key is kept in the macOS Keychain, never in a file. Text is sent only after you confirm it."
+    } else if provider == Provider::ClaudeCode {
+        "Uses the claude command installed on this Mac and its own sign-in. It runs without tools."
+    } else {
+        "A local server: the text stays on this Mac. Start the server in LM Studio first."
+    };
+    out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap())
+}
+
+/// The AI request dialog: what is sent and where, then the wait, then the reply to review.
+fn ai_dialog(s: &State, t: &Theme) -> El {
+    let Some(job) = &s.ai_job else { return el() };
+    let line = |name: &str, value: String| row().w_full().gap(11.0).items_start()
+        .child(el().w(121.0).child(text(name.to_string()).font(t.body).color(t.muted)))
+        .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap()));
+    // Read-only: these fields have no edit handler.
+    let boxed = |key: &str, label: &str, edit: &TextEdit| col().key(format!("{key}-scroll")).w_full().h(264.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45)));
+    let cancel = |label: &str| button(t, "prompt-cancel", label, false, false).on_press(|s: &mut State| s.prompt_cancel());
+    let send = |label: &str| button(t, "ai-send", label, true, false).on_press(|s: &mut State| s.ai_send());
+    let mut inner = col().w_full().padding(22.0).gap(11.0)
+        .child(el().pb(11.0).child(text(job.ask.mode.title()).font(t.heading).color(t.title)))
+        .child(line("Provider", job.ask.provider.label().to_string()))
+        .child(line("Model", job.ask.model_label()))
+        .child(line("Goes to", job.ask.destination()));
+    inner = match &job.stage {
+        AiStage::Confirm => inner
+            .child(line("Sends", format!("{}: {} characters. Nothing has been sent yet.", job.subject, job.ask.text.chars().count())))
+            .child(boxed("ai-preview", "The text that will be sent (read-only)", &job.preview))
+            .child(row().w_full().pt(11.0).child(cancel("Cancel").autofocus()).child(spacer()).child(send("Send"))),
+        AiStage::Waiting => inner
+            .child(el().py(22.0).child(text("Sent. Waiting for the reply.").key("ai-waiting").font(t.body).color(t.title)))
+            .child(row().w_full().child(cancel("Cancel").autofocus())),
+        AiStage::Failed(e) => inner
+            .child(el().w_full().py(11.0).child(text(e.clone()).key("ai-error").font(t.body).color(t.accent).w_full().wrap()))
+            .child(row().w_full().child(cancel("Close").autofocus()).child(spacer()).child(send("Try again"))),
+        AiStage::Done => {
+            let (note, keep) = match job.ask.mode {
+                Mode::Format => ("AI text, source-only by instruction. Check it against the document before you rely on it.", "Save as file"),
+                Mode::Suggest => ("AI suggestions, not design. Your blocks do not change.", "Save as file"),
+                Mode::Questions => ("AI questions. Insert adds them to the review text; Save writes it.", "Insert into review"),
+            };
+            inner
+                .child(el().w_full().child(text(note).key("ai-note").font(t.body).color(t.accent).w_full().wrap()))
+                .child(boxed("ai-result", "The reply (read-only)", &job.result))
+                .child(row().w_full().pt(11.0).child(cancel("Discard").autofocus()).child(spacer())
+                    .child(button(t, "ai-keep", keep, true, false).on_press(|s: &mut State| s.ai_keep())))
+        }
+    };
+    let dialog = col().key("prompt").role("dialog").label(job.ask.mode.title()).w(770.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 fn settings_dialog(s: &State, t: &Theme) -> El {
     let mut modes = row().key("smoothing").role("radiogroup").label("Font smoothing").focus_group().gap(4.0);
     for mode in Smoothing::ALL {
@@ -655,7 +760,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text(mode.label()).font(t.body).color(if on { t.text } else { t.muted }))
             .on_press_tx(move |s: &mut State, tx| s.set_smoothing(mode, tx)));
     }
-    let inner = col().w_full().padding(22.0).gap(22.0)
+    let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Settings").font(t.heading).color(t.title))
         .child(row().w_full().gap(11.0).items_center()
             .child(text("Font smoothing").font(t.body).color(t.text))
@@ -665,10 +770,11 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2))
         .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
             .font(t.body).color(t.muted))
+        .child(ai_settings(s, t))
         .child(row().w_full().child(spacer())
-            .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.settings_open = false)));
-    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(640.0)
-        .modal(true, |s: &mut State| s.settings_open = false)
+            .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
+    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(770.0)
+        .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
@@ -865,6 +971,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .child(paper_button("review-lens", "+ Lens").help("Apply a lens: adds its section to the review").on_press(|s: &mut State| s.ask_lens()))
             .child(paper_button("review-task", "+ Task").help("Add a follow-up task, titled with the selected text").preserve_focus_on_press(true)
                 .on_press(|s: &mut State| s.follow_up_task()))
+            .child(paper_button("review-ai", "AI questions").help("Ask the AI provider for questions about this review. You confirm before anything is sent.")
+                .on_press(|s: &mut State| s.ask_ai(Mode::Questions)))
             .child(label("Link the blocks or the document under review below."));
     } else if kind == Kind::Task {
         let priority = s.tasks.iter().find(|x| x.id == id).map_or(0, |x| x.priority);
@@ -1063,6 +1171,12 @@ fn document_panel(s: &State, t: &Theme) -> El {
         tools = tools.child(paper_button("sections-update".to_string(), "Update all", "Take the newest version of every block").on_press(|s: &mut State| s.update_sections(None)))
             .child(text("Some blocks changed after they were added.").key("document-stale").font(t.body).color(t.accent));
     }
+    let has_text = !s.sections.is_empty();
+    tools = tools.child(spacer())
+        .child(dim(has_text, paper_button("document-ai-format".to_string(), "AI format", "Ask the AI provider to format this document, adding nothing. You confirm before anything is sent."))
+            .on_press(|s: &mut State| s.ask_ai(Mode::Format)))
+        .child(dim(has_text, paper_button("document-ai-ideas".to_string(), "AI ideas", "Ask the AI provider for suggestions about this document. You confirm before anything is sent."))
+            .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)));
     let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
         .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections))
         .child(tools);

@@ -5,7 +5,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, TextEdit, Tx};
+use rune::credentials::Credentials;
+use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, Latest, TextEdit, Tx, Waker};
+
+use crate::ai::{self, Ask, KeyOp, KeyState, Mode, Provider};
 
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
@@ -172,6 +175,32 @@ pub enum Prompt {
     DeleteDocument(String),
     /// The exported file exists already; waits for Replace or Cancel.
     ExportOver(PathBuf),
+    /// The AI request in [`State::ai_job`]: confirm, wait, then review the reply.
+    Ai,
+}
+
+/// Where an AI request stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiStage {
+    /// Nothing is sent yet; waits for Send or Cancel.
+    Confirm,
+    Waiting,
+    /// The reply is in [`AiJob::result`]; waits for the user to keep or discard it.
+    Done,
+    Failed(String),
+}
+
+/// One AI request, from the confirmation to the reviewed reply.
+pub struct AiJob {
+    pub ask: Ask,
+    pub stage: AiStage,
+    /// What is sent, in words: "the design document X".
+    pub subject: String,
+    /// The text that is sent and the reply, both shown read-only.
+    pub preview: TextEdit,
+    pub result: TextEdit,
+    /// The title of the document or the id of the review the request is about.
+    target: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,8 +257,36 @@ pub struct State {
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
     pub settings_open: bool,
+    /// The AI request the [`Prompt::Ai`] dialog shows.
+    pub ai_job: Option<AiJob>,
+    /// Sends AI requests; tests replace it, so they never reach a provider.
+    pub ai_runner: ai::Runner,
+    /// The credential store API keys live in: the Keychain in the app, memory in headless runs.
+    pub keys: Credentials,
+    ai_reply: Latest<Result<String, String>>,
+    key_reply: Latest<KeyState>,
+    /// Settings fields: the model of the chosen provider, the LM Studio address, a new API key.
+    pub model_edit: TextEdit,
+    pub lm_url_edit: TextEdit,
+    /// The key field is secure from the start: masked, no undo, no copy, wiped on drop.
+    pub key_edit: TextEdit,
+    pub key_state: KeyState,
     /// Target for editor events that arrive after the document closed.
     pub scratch: TextEdit,
+}
+
+/// Adds `section` to a review text before its "Findings" heading, or at the end when there is
+/// none, as one undoable edit.
+fn insert_before_findings(body: &mut TextEdit, section: String) {
+    let at = if body.text.starts_with("## Findings") { Some(0) } else { body.text.find("\n## Findings").map(|i| i + 1) };
+    let (at, text) = match at {
+        Some(at) => (at, section),
+        None => (body.text.len(), format!("{}{section}", if body.text.is_empty() || body.text.ends_with("\n\n") { "" } else if body.text.ends_with('\n') { "\n" } else { "\n\n" })),
+    };
+    body.undo_group(|e| {
+        e.set_selection(at, at);
+        e.insert(&text);
+    });
 }
 
 pub fn rune_smoothing(mode: Smoothing) -> FontSmoothing {
@@ -278,6 +335,15 @@ impl State {
             notice: None,
             prompt: None,
             settings_open: false,
+            ai_job: None,
+            ai_runner: ai::run,
+            keys: Credentials::system(),
+            ai_reply: Latest::default(),
+            key_reply: Latest::default(),
+            model_edit: TextEdit::new(""),
+            lm_url_edit: TextEdit::new(""),
+            key_edit: TextEdit::new("").secure(),
+            key_state: KeyState::Unknown,
             scratch: TextEdit::new(""),
         };
         if let Some(path) = root.or_else(|| s.settings.last_root.clone()) {
@@ -595,6 +661,11 @@ impl State {
     }
 
     pub fn prompt_cancel(&mut self) {
+        if self.prompt == Some(Prompt::Ai) {
+            // A request on its way is dropped: its reply never lands.
+            self.ai_reply.cancel();
+            self.ai_job = None;
+        }
         self.prompt = None;
     }
 
@@ -1319,16 +1390,7 @@ impl State {
         }
         section.push_str("**Answers**\n\n\n");
         if let Some(draft) = self.review_draft.as_mut() {
-            let body = &mut draft.body;
-            let at = if body.text.starts_with("## Findings") { Some(0) } else { body.text.find("\n## Findings").map(|i| i + 1) };
-            let (at, text) = match at {
-                Some(at) => (at, section),
-                None => (body.text.len(), format!("{}{section}", if body.text.is_empty() || body.text.ends_with("\n\n") { "" } else if body.text.ends_with('\n') { "\n" } else { "\n\n" })),
-            };
-            body.undo_group(|e| {
-                e.set_selection(at, at);
-                e.insert(&text);
-            });
+            insert_before_findings(&mut draft.body, section);
         }
         self.reload_records();
     }
@@ -1380,6 +1442,213 @@ impl State {
                 self.selected = Some(PathBuf::from(&link.title));
                 self.request(Intent::Open(PathBuf::from(&link.title)), tx);
             }
+        }
+    }
+}
+
+/// AI: settings, API keys and requests.
+impl State {
+    /// Background answers wake the window through `waker`.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.ai_reply.set_waker(waker.clone());
+        self.key_reply.set_waker(waker);
+    }
+
+    /// Lands the answers of background work; true when one arrived.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(state) = self.key_reply.take() {
+            self.key_state = state;
+            changed = true;
+        }
+        if let Some(reply) = self.ai_reply.take() {
+            if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Waiting) {
+                match reply {
+                    Ok(text) => {
+                        job.result = TextEdit::new(text.trim());
+                        job.stage = AiStage::Done;
+                    }
+                    Err(e) => job.stage = AiStage::Failed(e),
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.load_ai_fields();
+    }
+
+    pub fn close_settings(&mut self) {
+        self.commit_ai_fields();
+        self.key_edit = TextEdit::new("").secure();
+        self.settings_open = false;
+    }
+
+    /// Fills the AI fields of the settings dialog for the chosen provider and looks up its key.
+    fn load_ai_fields(&mut self) {
+        let provider = self.settings.ai_provider;
+        self.model_edit = TextEdit::new(&self.settings.ai_models[provider.index()]);
+        self.lm_url_edit = TextEdit::new(&self.settings.lm_studio_url);
+        self.key_edit = TextEdit::new("").secure();
+        self.key_state = KeyState::Unknown;
+        self.key_request(KeyOp::Check);
+    }
+
+    /// Stores the model and the LM Studio address typed in the settings dialog.
+    fn commit_ai_fields(&mut self) {
+        let before = self.settings.clone();
+        self.settings.ai_models[self.settings.ai_provider.index()] = self.model_edit.text.trim().to_string();
+        let url = self.lm_url_edit.text.trim();
+        self.settings.lm_studio_url = if url.is_empty() { ai::LM_STUDIO_URL.to_string() } else { url.to_string() };
+        if self.settings != before {
+            self.persist_settings();
+        }
+    }
+
+    pub fn set_provider(&mut self, provider: Provider) {
+        self.commit_ai_fields();
+        if self.settings.ai_provider != provider {
+            self.settings.ai_provider = provider;
+            self.persist_settings();
+        }
+        self.load_ai_fields();
+    }
+
+    /// Runs a key store call off the UI thread: the store can block and show a system prompt.
+    fn key_request(&mut self, op: KeyOp) {
+        let provider = self.settings.ai_provider;
+        if provider.service().is_none() {
+            self.key_reply.cancel();
+            self.key_state = KeyState::Unknown;
+            return;
+        }
+        self.key_state = KeyState::Checking;
+        self.key_reply.request((op, self.keys.clone()), move |(op, keys)| ai::key_op(provider, op, &keys));
+    }
+
+    /// Settings: stores the typed API key of the chosen provider in the Keychain. The field is
+    /// cleared at once; the key is not kept anywhere else.
+    pub fn save_key(&mut self) {
+        let key = self.key_edit.text.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        self.key_edit = TextEdit::new("").secure();
+        self.key_request(KeyOp::Save(key));
+    }
+
+    /// Settings: removes the stored API key of the chosen provider.
+    pub fn remove_key(&mut self) {
+        self.key_edit = TextEdit::new("").secure();
+        self.key_request(KeyOp::Remove);
+    }
+
+    /// The text an AI request about the open review sends: the review itself, then the design
+    /// blocks and documents linked to it.
+    fn review_material(&mut self, id: &str, body: &str) -> String {
+        let mut text = body.trim_end().to_string();
+        let links = self.db(|store| store.linked(id)).unwrap_or_default();
+        for link in links {
+            match link.kind {
+                Kind::Block => {
+                    if let Some(block) = self.blocks.iter().find(|b| b.id == link.id) {
+                        text.push_str(&format!("\n\n## Under review, block: {}\n\n{}", block.title, block.body_md.trim()));
+                    }
+                }
+                Kind::Document => {
+                    if let Some(sections) = self.db(|store| store.sections(&link.id)) {
+                        text.push_str(&format!("\n\n## Under review, document\n\n{}", document::assemble(&link.title, &sections).trim()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.push('\n');
+        text
+    }
+
+    /// Opens the confirmation of an AI request about the open design document or review.
+    /// Nothing is sent before [`State::ai_send`].
+    pub fn ask_ai(&mut self, mode: Mode) {
+        if self.prompt.is_some() {
+            return;
+        }
+        let (subject, target, text) = match mode {
+            Mode::Questions => {
+                let Some((id, title, body)) = self.review_draft.as_ref().map(|d| (d.id.clone(), d.title.text.clone(), d.body.text.clone())) else { return };
+                let text = self.review_material(&id, &body);
+                (format!("the lens review \"{title}\" with the blocks and documents linked to it"), id, text)
+            }
+            Mode::Format | Mode::Suggest => {
+                let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
+                (format!("the design document \"{title}\""), title, self.assembled.text.clone())
+            }
+        };
+        if text.trim().is_empty() {
+            self.error("There is no text to send yet.");
+            return;
+        }
+        let provider = self.settings.ai_provider;
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text };
+        self.ai_job = Some(AiJob { preview: TextEdit::new(&ask.text), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
+        self.prompt = Some(Prompt::Ai);
+    }
+
+    /// AI prompt: the user confirmed, so the request goes out, off the UI thread.
+    pub fn ai_send(&mut self) {
+        let Some(job) = self.ai_job.as_mut().filter(|j| matches!(j.stage, AiStage::Confirm | AiStage::Failed(_))) else { return };
+        job.stage = AiStage::Waiting;
+        let runner = self.ai_runner;
+        self.ai_reply.request((job.ask.clone(), self.keys.clone()), move |(ask, keys)| runner(&ask, &keys));
+    }
+
+    /// AI prompt: keeps the reviewed reply. Questions go into the open review as one undoable
+    /// edit, written on Save. A formatted document or suggestions become a new file next to the
+    /// exported document. Design blocks are never changed.
+    pub fn ai_keep(&mut self) {
+        if self.prompt != Some(Prompt::Ai) {
+            return;
+        }
+        let Some(job) = self.ai_job.take().filter(|j| j.stage == AiStage::Done) else { return };
+        self.prompt = None;
+        let by = format!("{}, {}", job.ask.provider.label(), job.ask.model_label());
+        let reply = job.result.text.trim();
+        if job.ask.mode == Mode::Questions {
+            match self.review_draft.as_mut().filter(|d| d.id == job.target) {
+                Some(draft) => insert_before_findings(&mut draft.body, format!("## AI questions ({by})\n\n{reply}\n\n")),
+                None => self.error("The review is no longer open."),
+            }
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        let (kind, text) = match job.ask.mode {
+            Mode::Format => ("AI format", format!("<!-- cedarhub:ai format, source-only; {by} -->\n\n{reply}\n")),
+            _ => ("AI ideas", format!("> AI suggestions ({by}). Not part of the design: move what you accept into a block yourself.\n\n{reply}\n")),
+        };
+        let exported = document::file_name(&job.target);
+        let stem = exported.strip_suffix(".md").unwrap_or(&exported);
+        let dir = Path::new(document::EXPORT_DIR);
+        let made = if root.list(dir).is_err() { root.create_dir(Path::new(""), document::EXPORT_DIR).map(|_| ()) } else { Ok(()) };
+        // Never over an existing file: a taken name gets a number.
+        let created = made.and_then(|()| {
+            let mut n = 1;
+            loop {
+                let name = if n == 1 { format!("{stem} ({kind}).md") } else { format!("{stem} ({kind} {n}).md") };
+                match root.create_file(dir, &name) {
+                    Err(_) if n < 99 && root.read_bytes(&dir.join(&name), u64::MAX).is_ok() => n += 1,
+                    other => break other,
+                }
+            }
+        });
+        match created.and_then(|rel| root.write_text(&rel, &text).map(|()| rel)) {
+            Ok(rel) => {
+                self.rebuild_rows();
+                self.notice = Some(Notice::Info(format!("Saved to {}", rel.display())));
+            }
+            Err(e) => self.error(e),
         }
     }
 }

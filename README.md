@@ -5,7 +5,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
-- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. AI providers and the MCP server are not there yet.
+- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. The MCP server is not there yet.
 - **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
@@ -18,9 +18,9 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 62 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 69 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document` and `review` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `review` and `ai` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -39,7 +39,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.
 - **Project tree width:** drag the grip between the tree and the editor, 220 to 560 pt.
 - **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.
-- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width` and `last_root`. The Settings button in the top bar edits smoothing and heading sizes. `CEDARHUB_CONFIG_DIR` overrides the directory.
+- **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width`, `last_root` and the AI choices (`ai_provider`, `ai_model_<provider>`, `lm_studio_url`; written only when they differ from the defaults). The Settings button in the top bar edits smoothing, heading sizes and the AI choices. API keys are never in this file. `CEDARHUB_CONFIG_DIR` overrides the directory.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
 
 ## Tasks, design blocks and links (Stage 2)
@@ -67,9 +67,18 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - Findings are the designer's notes, not scores. AI questions are not there yet.
 - Storage: tables `lens` and `review` (schema version 3), both `entity` rows, so the generic links apply.
 
+## AI providers (Stage 3)
+
+- **Providers** (Settings, one is chosen at a time): OpenAI (API key, `/v1/chat/completions`, default model `gpt-6.1-terra`), Claude (API key, Messages API version `2026-10-21`, default model `claude-opus-5-5`), Claude Code (the local `claude` command with its own sign-in, run with `-p --tools "" --no-session-persistence` in the temp folder, the text on stdin) and LM Studio (local server, `http://localhost:1234/v1` by default, the first listed model unless one is set; this is the default provider, so nothing leaves the Mac until another one is picked). The model field overrides the default.
+- **Keys:** stored with `rune::credentials` in the macOS Keychain (services `app.cedarhub.openai.api-key`, `app.cedarhub.anthropic.api-key`), read for one request, off the UI thread. They are never written to `settings.toml`, the project database or the project folder. The key field is masked and cleared on Save key. Headless runs and tests use an in-memory store.
+- **What can be asked:** in Documents, "AI format" (source-only: restructure and format, add nothing, keep the trace comments) and "AI ideas" (suggestions, labelled as such); in Reviews, "AI questions" (the review text plus the blocks and documents linked to it).
+- **Always confirmed:** the first press only opens a dialog with the provider, the model, where the text goes and the exact text. Nothing is sent before Send. Cancel while waiting drops the reply.
+- **Always reviewed:** the reply is shown read-only. "Save as file" writes `documents/<title> (AI format).md` or `(AI ideas).md` (a taken name gets a number, nothing is replaced); "Insert into review" adds an `## AI questions (provider, model)` section before Findings as one undoable edit, written on Save. Design blocks are never changed by AI. A reply is treated as text only: nothing in it is run.
+- **Verified:** request and reply shapes by unit tests; the whole flow by acceptance tests with a fake provider; the `claude` command live with a one-word prompt (2026-12-03). Not verified live: OpenAI and Claude API calls (no keys here), LM Studio (no server running), typing into the masked key field in a real window.
+
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`: core logic, no UI.
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/ai.rs`: core logic, no UI.
 - `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Lenses and Reviews screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
