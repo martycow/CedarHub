@@ -1198,3 +1198,68 @@ fn an_ai_revision_reaches_a_block_only_through_the_editor_and_save() {
     assert_eq!(stored(&f), ("The lamp burns oil.\n\nIt lasts six hours. (AI)".to_string(), 3));
     assert_eq!(f.db().block_history(&block).unwrap().len(), 3, "the earlier version stays in the history");
 }
+
+/// One `tools/call` to an MCP server started on the fixture with proposals allowed.
+fn propose(f: &Fixture, tool: &str, arguments: serde_json::Value) -> String {
+    let server = cedarhub::mcp::Server::open(&f.root(), true).unwrap();
+    let request = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": arguments,
+        "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { "name": "probe", "version": "1" } } } });
+    server.handle(&request.to_string()).expect("a reply")
+}
+
+#[test]
+fn mcp_proposals_change_nothing_until_applied_in_the_inbox() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let block = f.add("Night watch");
+    f.click("record-body");
+    f.enter("The lamp burns oil for six hours.");
+    f.cmd('s');
+    assert_eq!(f.db().blocks().unwrap()[0].version, 2);
+
+    // An MCP client leaves three proposals while the app is open.
+    assert!(propose(&f, "propose_block_edit", serde_json::json!({ "id": block, "body": "The lamp burns oil for eight hours.", "note": "Six felt short." })).contains("\"isError\":false"));
+    assert!(propose(&f, "propose_task", serde_json::json!({ "title": "Playtest the longer night", "notes": "Until dawn." })).contains("\"isError\":false"));
+    assert!(propose(&f, "propose_block", serde_json::json!({ "title": "Fog", "body": "Fog rolls in at dusk." })).contains("\"isError\":false"));
+    let db = f.db();
+    assert_eq!((db.blocks().unwrap().len(), db.tasks().unwrap().len(), db.blocks().unwrap()[0].version), (1, 0, 2), "a proposal is not a change");
+
+    f.click("tab:Inbox");
+    assert_eq!(f.rt.state.proposals.len(), 3);
+    assert!(f.rt.find("inbox-count").is_some());
+    assert_eq!(f.rt.state.open_proposal().unwrap().source, "probe");
+    assert_eq!((f.rt.state.proposed_now.text.as_str(), f.rt.state.proposed.text.as_str()), ("The lamp burns oil for six hours.", "The lamp burns oil for eight hours."));
+    assert!(f.rt.find("proposal-note").is_some() && f.rt.find("proposal-stale").is_none());
+
+    // Unsaved edits of that block in Blocks hold the proposal back.
+    f.click("tab:Blocks");
+    f.click("record-body");
+    f.enter(" And smokes.");
+    f.click("tab:Inbox");
+    f.click("proposal-apply");
+    assert!(f.error().unwrap().contains("unsaved edits"));
+    assert_eq!(f.db().blocks().unwrap()[0].version, 2);
+    f.click("tab:Blocks");
+    f.cmd('s');
+    f.click("tab:Inbox");
+    assert!(f.rt.find("proposal-stale").is_some(), "the block moved on since the proposal");
+
+    // Apply stores the text as a new version and refreshes the open editor.
+    f.click("proposal-apply");
+    assert_eq!(f.error(), None);
+    let b = f.db().blocks().unwrap().remove(0);
+    assert_eq!((b.body_md.as_str(), b.version), ("The lamp burns oil for eight hours.", 4));
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().body.text, "The lamp burns oil for eight hours.");
+    assert!(!f.rt.state.dirty());
+    assert_eq!(f.rt.state.proposals.len(), 2);
+
+    // The next one is the task: reject it, then apply the new block.
+    assert_eq!(f.rt.state.open_proposal().unwrap().title, "Playtest the longer night");
+    f.click("proposal-reject");
+    assert!(f.db().tasks().unwrap().is_empty());
+    f.click("proposal-apply");
+    let blocks = f.db().blocks().unwrap();
+    assert!(blocks.iter().any(|b| b.title == "Fog" && b.body_md == "Fog rolls in at dusk."));
+    assert!(f.rt.state.proposals.is_empty() && f.rt.find("inbox-count").is_none());
+    assert!(f.db().proposals().unwrap().is_empty());
+}

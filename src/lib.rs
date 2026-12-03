@@ -179,6 +179,17 @@ pub fn build() -> App<State> {
                 }
                 s.ask_ai(ai::Mode::Format);
             }),
+            ("inbox", |s| {
+                // Sample proposals, as an MCP client would leave them.
+                records_scene(s, app::Tab::Blocks);
+                if let (true, Some(root), Some(block)) = (s.proposals.is_empty(), s.root.clone(), s.blocks.first().cloned())
+                    && let Ok(Some(store)) = store::Store::open_existing(&root)
+                {
+                    let _ = store.add_proposal("sample client", store::Action::EditBlock, Some(&block.id), &block.title, "# Night watch\n\nThe lamp burns oil for **eight** hours.\n\n- Refill at the relay tower.\n", "Six hours ended before dawn in the playtest notes.");
+                    let _ = store.add_proposal("sample client", store::Action::NewTask, None, "Playtest the longer night", "Check that eight hours of oil reach dawn.", "");
+                }
+                s.set_tab(app::Tab::Inbox);
+            }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),
             ("image", |s| {

@@ -6,11 +6,13 @@ fn main() {
     // `cedarhub --mcp <folder>` is the read-only MCP server on stdin / stdout; no window opens.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--mcp") {
-        let Some(folder) = args.get(1) else {
-            eprintln!("usage: cedarhub --mcp <project folder>");
+        // Read-only unless the user allows proposals, which still change nothing by themselves.
+        let propose = args.iter().any(|a| a == "--allow-proposals");
+        let Some(folder) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+            eprintln!("usage: cedarhub --mcp <project folder> [--allow-proposals]");
             std::process::exit(2);
         };
-        if let Err(e) = cedarhub::mcp::serve(std::path::Path::new(folder)) {
+        if let Err(e) = cedarhub::mcp::serve(std::path::Path::new(folder), propose) {
             eprintln!("cedarhub --mcp: {e}");
             std::process::exit(1);
         }

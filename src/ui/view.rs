@@ -8,7 +8,7 @@ use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
 use crate::app::{AiStage, Asset, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
-use crate::store::{self, Kind};
+use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
 use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WIDTH};
 
@@ -79,13 +79,14 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
 type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
 
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 7] = [
+    let entries: [TabEntry; 8] = [
         ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
         ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
         ("Lenses", icons::LENS, (9.0, 9.0), Some(Tab::Lenses)),
         ("Reviews", icons::CHECK, (8.0, 8.0), Some(Tab::Reviews)),
+        ("Inbox", icons::FILE, (11.0, 10.0), Some(Tab::Inbox)),
         ("Assets", icons::ASSETS, (11.0, 8.0), None),
     ];
     let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
@@ -95,11 +96,15 @@ fn tabs(s: &State, t: &Theme) -> El {
         let color = if on { t.text } else if tab.is_some() { t.muted } else { t.line_dim };
         // Sections that do not exist yet are shown disabled.
         let mut item = row().key(format!("tab:{name}")).role("tab").label(name).checked(on).disabled(tab.is_none()).focusable(tab.is_some())
-            .h(44.0).px(22.0).gap(11.0).items_center()
+            .h(44.0).px(16.0).gap(11.0).items_center()
             .border_sides([0.0, 0.0, if on { 4.0 } else { 0.0 }, 0.0], t.accent_hi)
             .focus_ring(2.0, -4.0, t.focus)
             .child(icon(path, grid, 2.0, color))
             .child(text(name).font(t.body).color(color));
+        // Waiting proposals are counted on the tab, so they are seen from any section.
+        if tab == Some(Tab::Inbox) && !s.proposals.is_empty() {
+            item = item.child(text(s.proposals.len().to_string()).key("inbox-count").font(t.body).color(t.accent_hi));
+        }
         if let Some(tab) = tab {
             item = item.on_press(move |s: &mut State| s.set_tab(tab));
         }
@@ -119,6 +124,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Documents => ("Design documents", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Lenses => ("Lenses", icon(icons::LENS, (9.0, 9.0), 3.0, t.title)),
         Tab::Reviews => ("Lens reviews", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
+        Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -444,6 +450,9 @@ fn status_bar(s: &State, t: &Theme) -> El {
         .border_sides([2.0, 0.0, 0.0, 0.0], t.bar_line);
     if s.tab == Tab::Documents {
         bar = bar.child(text(format!("{} documents", s.documents.len())).key("record-count").font(t.body).color(t.muted));
+    }
+    if s.tab == Tab::Inbox {
+        bar = bar.child(text(format!("{} proposals waiting", s.proposals.len())).key("record-count").font(t.body).color(t.muted));
     }
     if let Some(kind) = s.tab.kind() {
         let summary = match kind {
@@ -1198,6 +1207,96 @@ fn document_panel(s: &State, t: &Theme) -> El {
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
 }
 
+/// The proposals MCP clients left, oldest first.
+fn inbox_list(s: &State, t: &Theme) -> El {
+    let mut list = col().key("inbox-list").role("list").label("Proposals").w_full().gap(4.0).padding(4.0);
+    if s.root.is_none() {
+        list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
+    } else if s.proposals.is_empty() {
+        list = list.child(text("No proposals are waiting.").font(t.body).color(t.muted));
+    }
+    for p in &s.proposals {
+        let (here, id) = (s.proposal.as_ref() == Some(&p.id), p.id.clone());
+        let short = match p.action {
+            Action::NewTask => "task",
+            Action::NewBlock => "block",
+            Action::EditBlock => "edit",
+        };
+        list = list.child(row().key(format!("proposal:{}", p.id)).role("button").label(format!("{}: {}", p.action.label(), p.title)).focusable(true)
+            .w_full().h(37.0).px(6.0).gap(8.0).items_center()
+            .border(2.0, if here { t.focus } else { t.focus.alpha(0.0) })
+            .fill(if here { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(tag(t, short, t.muted))
+            .child(el().grow(1.0).min_w(0.0).child(text(p.title.clone()).font(t.body).color(t.text).truncate()))
+            .on_press(move |s: &mut State| s.select_proposal(&id)));
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
+        .child(row().w_full().pb(11.0).gap(8.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+            .child(text("PROPOSALS").font(t.body).color(t.title))
+            .child(spacer())
+            .child(small_button(t, "inbox-refresh".to_string(), "Refresh", "Read the proposals again").on_press(|s: &mut State| s.refresh_inbox())))
+        .child(col().key("inbox-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+    col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
+}
+
+/// One proposal: who sent it, what it would do, its text and, for a block edit, the text it
+/// would replace. Apply and Reject are the only things that act on it.
+fn inbox_panel(s: &State, t: &Theme) -> El {
+    let Some(p) = s.open_proposal() else {
+        let inner = col().w_full().grow(1.0).center().padding(44.0).gap(11.0)
+            .child(text("Nothing is waiting.").font(t.body).color(t.ink_muted))
+            .child(text("An AI client connected with `cedarhub --mcp <folder> --allow-proposals` can propose tasks and blocks. They change nothing until you apply them here.")
+                .font(t.body).color(t.ink_muted).w_full().wrap());
+        return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner));
+    };
+    let block = s.proposal_block(p);
+    let header = row().mx(22.0).h(72.0).gap(11.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(tag(t, p.action.label(), t.ink))
+        .child(el().grow(1.0).min_w(0.0).child(text(p.title.clone()).key("proposal-title").font(t.heading).color(t.ink).truncate()))
+        .child(el().key("proposal-reject").role("button").label("Reject").help("Drop this proposal; nothing else changes").focusable(true)
+            .h(38.0).px(22.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Reject").font(t.body).color(t.ink))
+            .on_press(|s: &mut State| s.reject_proposal()))
+        .child(button(t, "proposal-apply", "Apply", true, true).help("Do what the proposal asks")
+            .on_press(|s: &mut State| s.apply_proposal()));
+
+    let effect = match (p.action, block) {
+        (Action::NewTask, _) => "Apply adds a task with this title and these notes.".to_string(),
+        (Action::NewBlock, _) => "Apply adds a design block with this title and text.".to_string(),
+        (Action::EditBlock, Some(b)) => format!("Apply replaces the text of the block \"{}\" as version {}. The earlier versions stay in its history.", b.title, b.version + 1),
+        (Action::EditBlock, None) => "The block of this proposal is gone.".to_string(),
+    };
+    let mut meta = col().mx(22.0).py(11.0).gap(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+        .child(text(format!("From: {} (as the client names itself), {}", p.source, p.created_at.replace('T', " ").replace('Z', " UTC"))).key("proposal-source").font(t.body).color(t.ink_muted).w_full().wrap())
+        .child(text(effect).key("proposal-effect").font(t.body).color(t.ink).w_full().wrap());
+    if !p.note.is_empty() {
+        meta = meta.child(text(format!("Its reason: {}", p.note)).key("proposal-note").font(t.body).color(t.ink).w_full().wrap());
+    }
+    if let (Some(b), Some(base)) = (block, p.base_version)
+        && b.version != base
+    {
+        meta = meta.child(text(format!("The block changed after this was proposed (v{base} then, v{} now). Compare the texts before applying.", b.version))
+            .key("proposal-stale").font(t.body).color(t.accent).w_full().wrap());
+    }
+    meta = meta.child(text("The text below was written by an AI client. It is shown as text only; nothing in it is run.").font(t.small).color(t.ink_muted).w_full().wrap());
+
+    // Read-only texts: no edit handler.
+    let pane = |key: &str, title: String, edit: &TextEdit| {
+        let field = text_input(edit, t.body).key(key.to_string()).label(format!("{title} (read-only)")).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45));
+        col().grow(1.0).w(0.0).min_w(0.0).h_full().gap(8.0)
+            .child(text(title.to_uppercase()).font(t.small).color(t.ink_muted))
+            .child(col().key(format!("{key}-scroll")).w_full().grow(1.0).min_h(0.0).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
+                .scroll(ScrollSpec { stick_bottom: false }).child(decorated(field, edit, Path::new(""), t, s)))
+    };
+    let mut texts = row().w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).gap(16.0);
+    if let (Action::EditBlock, Some(b)) = (p.action, block) {
+        texts = texts.child(pane("proposal-now", format!("Now (v{})", b.version), &s.proposed_now));
+    }
+    texts = texts.child(pane("proposal-text", "Proposed".to_string(), &s.proposed));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(texts);
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
+}
+
 /// The pick of a lens to apply to the open review.
 fn lens_dialog(s: &State, t: &Theme) -> El {
     let used = |id: &str| s.review_draft.as_ref().is_some_and(|d| d.links.iter().any(|l| l.id == id));
@@ -1310,6 +1409,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let inset = cx.titlebar_inset();
     let (side, main) = match s.tab.kind() {
         None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
+        None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };
@@ -1352,7 +1452,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if s.tab != Tab::Inbox { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

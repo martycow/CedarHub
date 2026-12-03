@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 2] = ["
+const MIGRATIONS: [&str; 3] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -106,7 +106,74 @@ CREATE TABLE review (
     title   TEXT NOT NULL,
     body_md TEXT NOT NULL DEFAULT ''
 );
+", "
+CREATE TABLE proposal (
+    id           TEXT PRIMARY KEY,
+    created_at   TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    action       TEXT NOT NULL CHECK (action IN ('new_task', 'new_block', 'edit_block')),
+    target       TEXT REFERENCES entity (id) ON DELETE CASCADE,
+    base_version INTEGER,
+    title        TEXT NOT NULL,
+    body_md      TEXT NOT NULL DEFAULT '',
+    note         TEXT NOT NULL DEFAULT ''
+);
 "];
+
+/// How many proposals may wait at once; more are refused until the user has dealt with some.
+pub const MAX_PROPOSALS: usize = 50;
+/// The longest text a proposal may carry.
+pub const MAX_PROPOSAL_BYTES: usize = 256 * 1024;
+
+/// What a proposal would do when the user applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    NewTask,
+    NewBlock,
+    EditBlock,
+}
+
+impl Action {
+    pub const ALL: [Action; 3] = [Action::NewTask, Action::NewBlock, Action::EditBlock];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Action::NewTask => "new_task",
+            Action::NewBlock => "new_block",
+            Action::EditBlock => "edit_block",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::NewTask => "New task",
+            Action::NewBlock => "New design block",
+            Action::EditBlock => "Change to a design block",
+        }
+    }
+}
+
+/// A change an outside client (an MCP client) asks for. It waits in the project database and
+/// changes nothing until the user applies it in the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub id: String,
+    /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub created_at: String,
+    /// Who sent it, as the client names itself; not verified.
+    pub source: String,
+    pub action: Action,
+    /// The block an edit is for.
+    pub target: Option<String>,
+    /// The version of that block the client had read.
+    pub base_version: Option<i64>,
+    /// The title of the new record, or the new title of the block.
+    pub title: String,
+    /// The task notes or the block text.
+    pub body_md: String,
+    /// The client's reason, shown to the user.
+    pub note: String,
+}
 
 /// SQL for the current UTC time as text, e.g. `2026-12-03T09:30:00Z`.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -334,6 +401,16 @@ impl Store {
     /// Opens the database of `root` for reading only: nothing is created and nothing is
     /// upgraded, so a database of an older CedarHub is refused until the app has opened it.
     pub fn open_read_only(root: &Root) -> Result<Option<Store>> {
+        Store::open_as_is(root, false)
+    }
+
+    /// As [`Store::open_read_only`], but able to write: for adding proposals. It still never
+    /// creates or upgrades the database.
+    pub fn open_existing(root: &Root) -> Result<Option<Store>> {
+        Store::open_as_is(root, true)
+    }
+
+    fn open_as_is(root: &Root, write: bool) -> Result<Option<Store>> {
         if !Store::path(root).is_file() {
             return Ok(None);
         }
@@ -341,7 +418,10 @@ impl Store {
         if !dir.starts_with(root.path()) {
             return Err(StoreError::Outside(PathBuf::from(DIR)));
         }
-        let conn = Connection::open_with_flags(dir.join(FILE), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let flags = if write { rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE } else { rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY };
+        let conn = Connection::open_with_flags(dir.join(FILE), flags)?;
+        // The app may hold the file while it writes.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             v if v > SCHEMA_VERSION => Err(StoreError::Newer(v)),
@@ -356,6 +436,7 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Store> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
@@ -394,6 +475,93 @@ impl Store {
     pub fn delete(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM entity WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    // ── Proposals ──────────────────────────────────────────────────────────────────────────
+
+    /// The waiting proposals, oldest first.
+    pub fn proposals(&self) -> Result<Vec<Proposal>> {
+        let mut q = self.conn.prepare("SELECT id, created_at, source, action, target, base_version, title, body_md, note FROM proposal ORDER BY created_at, id")?;
+        let rows = q.query_map([], |r| {
+            let action: String = r.get(3)?;
+            Ok(Proposal {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                source: r.get(2)?,
+                action: Action::ALL.into_iter().find(|a| a.id() == action).unwrap_or(Action::NewTask),
+                target: r.get(4)?,
+                base_version: r.get(5)?,
+                title: r.get(6)?,
+                body_md: r.get(7)?,
+                note: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores a proposal to wait for the user. Nothing else in the project changes. An edit
+    /// must name an existing block; its current version is recorded as the base.
+    pub fn add_proposal(&self, source: &str, action: Action, target: Option<&str>, title: &str, body_md: &str, note: &str) -> Result<String> {
+        let title = check_title(title)?;
+        if body_md.len() > MAX_PROPOSAL_BYTES || note.len() > MAX_PROPOSAL_BYTES {
+            return Err(StoreError::Invalid("The text is too long for a proposal".to_string()));
+        }
+        let waiting: i64 = self.conn.query_row("SELECT count(*) FROM proposal", [], |r| r.get(0))?;
+        if waiting as usize >= MAX_PROPOSALS {
+            return Err(StoreError::Invalid(format!("{MAX_PROPOSALS} proposals are waiting already; the user has to apply or reject some first")));
+        }
+        let (target, base) = match action {
+            Action::EditBlock => {
+                let id = target.ok_or_else(|| StoreError::Invalid("An edit needs the id of a block".to_string()))?;
+                let version = self.conn.query_row("SELECT version FROM block WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).optional()?;
+                (Some(id), Some(version.ok_or_else(|| StoreError::Invalid(format!("No design block has the id {id}")))?))
+            }
+            _ => (None, None),
+        };
+        let id = uuid::Uuid::now_v7().to_string();
+        let source: String = source.chars().filter(|c| !c.is_control()).take(80).collect();
+        self.conn.execute(
+            &format!("INSERT INTO proposal (id, created_at, source, action, target, base_version, title, body_md, note) VALUES (?1, {NOW}, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+            params![id, source.trim(), action.id(), target, base, title, body_md, note.trim()],
+        )?;
+        Ok(id)
+    }
+
+    /// Removes a proposal without doing what it asks.
+    pub fn reject_proposal(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM proposal WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Does what the proposal asks and removes it. Returns the kind and id of the record that
+    /// was made or changed. A block edit becomes a new version; the earlier ones stay.
+    pub fn apply_proposal(&self, id: &str) -> Result<(Kind, String)> {
+        let proposal = self.proposals()?.into_iter().find(|p| p.id == id).ok_or_else(|| StoreError::Invalid("The proposal is gone".to_string()))?;
+        let done = match proposal.action {
+            Action::NewTask => {
+                let task = self.add_task(&proposal.title)?;
+                if !proposal.body_md.is_empty() {
+                    let mut t = self.tasks()?.into_iter().find(|t| t.id == task).ok_or_else(|| StoreError::Invalid("The new task is gone".to_string()))?;
+                    t.notes_md = proposal.body_md.clone();
+                    self.save_task(&t)?;
+                }
+                (Kind::Task, task)
+            }
+            Action::NewBlock | Action::EditBlock => {
+                let block = match (&proposal.action, &proposal.target) {
+                    (Action::EditBlock, Some(target)) => target.clone(),
+                    (Action::EditBlock, None) => return Err(StoreError::Invalid("The block of this proposal is gone".to_string())),
+                    _ => self.add_block(&proposal.title)?,
+                };
+                let mut b = self.blocks()?.into_iter().find(|b| b.id == block).ok_or_else(|| StoreError::Invalid("The block of this proposal is gone".to_string()))?;
+                b.title = proposal.title.clone();
+                b.body_md = proposal.body_md.clone();
+                self.save_block(&b)?;
+                (Kind::Block, block)
+            }
+        };
+        self.reject_proposal(id)?;
+        Ok(done)
     }
 
     // ── Tasks ──────────────────────────────────────────────────────────────────────────────
@@ -744,6 +912,42 @@ mod tests {
         assert_eq!(s.documents().unwrap()[0].sections, 0);
         s.delete_document(&doc).unwrap();
         assert!(s.documents().unwrap().is_empty() && s.blocks().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn proposals_wait_until_applied_or_rejected() {
+        let s = Store::in_memory().unwrap();
+        let block = s.add_block("Night watch").unwrap();
+        let edit = s.add_proposal("probe\n", Action::EditBlock, Some(&block), "Night watch", "Eight hours.", " why ").unwrap();
+        let task = s.add_proposal("probe", Action::NewTask, None, "Tune the lamp", "Notes.", "").unwrap();
+        let new = s.add_proposal("probe", Action::NewBlock, None, "Fog", "Dusk.", "").unwrap();
+        assert!(s.add_proposal("probe", Action::EditBlock, Some("nope"), "x", "y", "").is_err());
+        assert!(s.add_proposal("probe", Action::EditBlock, None, "x", "y", "").is_err());
+        assert!(s.add_proposal("probe", Action::NewTask, None, " ", "", "").is_err());
+        assert!(s.add_proposal("probe", Action::NewBlock, None, "Big", &"x".repeat(MAX_PROPOSAL_BYTES + 1), "").is_err());
+        let waiting = s.proposals().unwrap();
+        assert_eq!(waiting.len(), 3);
+        assert_eq!((waiting[0].source.as_str(), waiting[0].note.as_str(), waiting[0].base_version), ("probe", "why", Some(1)));
+        // Nothing has changed yet.
+        assert_eq!((s.blocks().unwrap().len(), s.tasks().unwrap().len(), s.blocks().unwrap()[0].version), (1, 0, 1));
+
+        assert_eq!(s.apply_proposal(&edit).unwrap(), (Kind::Block, block.clone()));
+        let b = s.blocks().unwrap().into_iter().find(|b| b.id == block).unwrap();
+        assert_eq!((b.body_md.as_str(), b.version, s.block_versions(&block).unwrap()), ("Eight hours.", 2, 2));
+        let (kind, id) = s.apply_proposal(&task).unwrap();
+        assert_eq!((kind, s.tasks().unwrap()[0].id == id, s.tasks().unwrap()[0].notes_md.as_str()), (Kind::Task, true, "Notes."));
+        s.reject_proposal(&new).unwrap();
+        assert!(s.proposals().unwrap().is_empty() && s.blocks().unwrap().len() == 1);
+        assert!(s.apply_proposal(&new).is_err());
+
+        // A proposal for a block goes with the block; the inbox has a limit.
+        let gone = s.add_proposal("probe", Action::EditBlock, Some(&block), "t", "b", "").unwrap();
+        s.delete(&block).unwrap();
+        assert!(s.proposals().unwrap().iter().all(|p| p.id != gone));
+        for i in 0..MAX_PROPOSALS {
+            s.add_proposal("probe", Action::NewTask, None, &format!("t{i}"), "", "").unwrap();
+        }
+        assert!(s.add_proposal("probe", Action::NewTask, None, "one more", "", "").is_err());
     }
 
     #[test]

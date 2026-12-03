@@ -5,7 +5,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
-- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. A read-only MCP server lets an AI client read the project.
+- **Stage 3 is implemented:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. An MCP server lets an AI client read the project and, when allowed, leave proposals that wait in the Inbox for Apply or Reject.
 - **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
@@ -18,10 +18,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 74 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 77 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `review` and `ai` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `review`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -83,12 +84,14 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Read-only:** five tools, all declared `readOnlyHint`: `project_overview`, `list_records` (task, block, document, lens, review), `get_record` (full text and links; a block at any stored version; a document assembled with its traces and stale sections), `list_files`, `read_file`. The database is opened read-only and is neither created nor upgraded; files go through the same root boundary as the app, and hidden entries (`.cedarhub`, `.git`, `.env`) are not served.
 - **Protocol:** revision `2026-07-28` (no handshake, version in each request's `_meta`, `server/discover`) and the `initialize` revisions `2025-11-25`, `2025-06-18`, `2025-03-26`.
 - **Connecting a client:** an entry such as `{"mcpServers": {"cedarhub": {"command": "<repo>/target/debug/cedarhub", "args": ["--mcp", "<project folder>"]}}}`. Verified on 2026-12-03 with Claude Code (`claude -p --mcp-config <file> --strict-mcp-config`) against a sample project; other clients are not tried yet.
-- Writes through MCP do not exist. When they come, they go through an explicit gate in the app.
+- **Proposals (the only write, off by default):** started with `--allow-proposals`, the server adds `propose_task`, `propose_block` and `propose_block_edit`. Each one only stores a row in the `proposal` table (schema version 4) through `Store::open_existing`, which never creates or upgrades the database. No task or block changes. At most 50 proposals wait at once, each up to 256 KB.
+- **The gate is the Inbox tab:** it lists the waiting proposals (the tab shows their count; Refresh reads them again) with the client's self-reported name, its reason, the proposed text and, for a block edit, the block's text now next to it, with a warning when the block changed after the proposal was made. Apply does what the proposal asks (a block edit becomes a new version, so the earlier text stays in the history) and is refused while that block has unsaved edits in Blocks. Reject drops the proposal. Proposal text is shown as text only.
+- Verified on 2026-12-03: Claude Code left a proposal through the server on a sample project. There are no other MCP writes: no files, no deletes, no direct edits.
 
 ## Code layout
 
 - `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Lenses and Reviews screens).
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Lenses, Reviews and Inbox screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
 ## CedarHub ≠ Cedar Station

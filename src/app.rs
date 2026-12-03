@@ -13,7 +13,7 @@ use crate::ai::{self, Ask, KeyOp, KeyState, Mode, Provider};
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::document;
-use crate::store::{Block, BlockVersion, Document, Kind, Linked, Note, Section, Store, Task};
+use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Note, Proposal, Section, Store, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -58,13 +58,20 @@ pub enum Tab {
     Documents,
     Lenses,
     Reviews,
+    /// What AI clients proposed through the MCP server, waiting for Apply or Reject.
+    Inbox,
 }
 
 impl Tab {
+    /// Sections with nothing to save: every change in them is written at once.
+    pub fn immediate(self) -> bool {
+        matches!(self, Tab::Documents | Tab::Inbox)
+    }
+
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents => None,
+            Tab::Files | Tab::Documents | Tab::Inbox => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
             Tab::Lenses => Some(Kind::Lens),
@@ -253,6 +260,12 @@ pub struct State {
     pub versions: Vec<BlockVersion>,
     /// The version shown in the History prompt, an index into `versions`.
     pub version_pick: usize,
+    /// The waiting proposals of MCP clients, oldest first, and the id of the one shown.
+    pub proposals: Vec<Proposal>,
+    pub proposal: Option<String>,
+    /// The text of the shown proposal and, for a block edit, the block's text now. Read-only.
+    pub proposed: TextEdit,
+    pub proposed_now: TextEdit,
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
@@ -326,6 +339,10 @@ impl State {
             task_draft: None,
             block_draft: None,
             new_title: TextEdit::new(""),
+            proposals: Vec::new(),
+            proposal: None,
+            proposed: TextEdit::new(""),
+            proposed_now: TextEdit::new(""),
             documents: Vec::new(),
             document: None,
             sections: Vec::new(),
@@ -385,7 +402,7 @@ impl State {
     /// The Markdown text field of the current section: the document, or the open record's body.
     fn active_edit(&mut self) -> Option<&mut TextEdit> {
         match self.tab.kind() {
-            None if self.tab == Tab::Documents => None,
+            None if self.tab.immediate() => None,
             None => self.doc.as_mut().map(|d| &mut d.edit),
             Some(kind) => self.draft_slot(kind).as_mut().map(|d| &mut d.body),
         }
@@ -594,7 +611,7 @@ impl State {
     pub fn save(&mut self) -> bool {
         match self.tab.kind() {
             // A design document has nothing unsaved: every change to it is written at once.
-            None if self.tab == Tab::Documents => true,
+            None if self.tab.immediate() => true,
             None => self.save_doc(),
             Some(kind) => self.save_record(kind),
         }
@@ -759,7 +776,7 @@ impl State {
     /// How many steps the current section's text can undo and redo.
     pub fn history(&self) -> (usize, usize) {
         match self.tab.kind() {
-            None if self.tab == Tab::Documents => (0, 0),
+            None if self.tab.immediate() => (0, 0),
             None => self.doc.as_ref().map_or((0, 0), |d| d.edit.history_len()),
             Some(kind) => self.draft(kind).map_or((0, 0), |d| d.body.history_len()),
         }
@@ -1000,6 +1017,29 @@ impl State {
             self.assembled = TextEdit::new(&assembled);
             self.assembled.set_selection(0, 0);
         }
+        // Proposals are written by another process (the MCP server), so they are read again
+        // with everything else.
+        let mut proposals = Vec::new();
+        if let Some(store) = &self.store {
+            match store.proposals() {
+                Ok(list) => proposals = list,
+                Err(e) => failed = Some(e.to_string()),
+            }
+        }
+        self.proposals = proposals;
+        if !self.proposals.iter().any(|p| Some(&p.id) == self.proposal.as_ref()) {
+            self.proposal = self.proposals.first().map(|p| p.id.clone());
+        }
+        let (proposed, now) = match self.open_proposal() {
+            Some(p) => (p.body_md.clone(), self.proposal_block(p).map(|b| b.body_md.clone()).unwrap_or_default()),
+            None => Default::default(),
+        };
+        for (edit, text) in [(&mut self.proposed, proposed), (&mut self.proposed_now, now)] {
+            if edit.text != text {
+                *edit = TextEdit::new(&text);
+                edit.set_selection(0, 0);
+            }
+        }
         if let Some(e) = failed {
             self.error(e);
         }
@@ -1008,6 +1048,66 @@ impl State {
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.new_title = TextEdit::new("");
+        if tab == Tab::Inbox {
+            self.reload_records();
+        }
+    }
+
+    // ── Inbox: proposals of MCP clients ────────────────────────────────────────────────────
+
+    /// The proposal shown in Inbox.
+    pub fn open_proposal(&self) -> Option<&Proposal> {
+        self.proposals.iter().find(|p| Some(&p.id) == self.proposal.as_ref())
+    }
+
+    /// The block a proposal would change.
+    pub fn proposal_block(&self, p: &Proposal) -> Option<&Block> {
+        self.blocks.iter().find(|b| Some(&b.id) == p.target.as_ref())
+    }
+
+    pub fn select_proposal(&mut self, id: &str) {
+        self.proposal = Some(id.to_string());
+        self.notice = None;
+        self.reload_records();
+    }
+
+    /// Reads the proposals again: an MCP client may have added some since.
+    pub fn refresh_inbox(&mut self) {
+        self.notice = None;
+        self.reload_records();
+    }
+
+    /// Does what the shown proposal asks. This is the only way a proposal changes the project.
+    pub fn apply_proposal(&mut self) {
+        let Some(p) = self.open_proposal().cloned() else { return };
+        // The block's open editor would otherwise save over the applied text, or lose edits.
+        if p.action == Action::EditBlock && self.block_draft.as_ref().is_some_and(|d| Some(&d.id) == p.target.as_ref() && d.dirty()) {
+            self.error("This block is open in Blocks with unsaved edits. Save or discard them first.");
+            return;
+        }
+        let Some((kind, id)) = self.db(|store| store.apply_proposal(&p.id)) else {
+            self.reload_records();
+            return;
+        };
+        self.reload_records();
+        if self.draft(kind).is_some_and(|d| d.id == id) {
+            self.open_record(kind, &id);
+        }
+        let done = match p.action {
+            Action::NewTask => "Task added",
+            Action::NewBlock => "Block added",
+            Action::EditBlock => "Block changed, as a new version",
+        };
+        self.notice = Some(Notice::Info(format!("{done}: {}", p.title)));
+    }
+
+    /// Drops the shown proposal; nothing else changes.
+    pub fn reject_proposal(&mut self) {
+        let Some(p) = self.open_proposal().cloned() else { return };
+        if self.db(|store| store.reject_proposal(&p.id)).is_some() {
+            self.notice = Some(Notice::Info(format!("Proposal rejected: {}", p.title)));
+        }
+        self.reload_records();
     }
 
     /// Creates a task or block (by the current section) titled as the "new" field says, and
