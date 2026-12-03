@@ -162,6 +162,31 @@ pub fn build() -> App<State> {
                 s.set_tab(app::Tab::Inbox);
             }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
+            ("board", |s| {
+                records_scene(s, app::Tab::Tasks);
+                if s.tags.is_empty() {
+                    let samples = [("Mix the night ambience", 2, "audio"), ("Model the relay tower", 1, "art"), ("Write the first watch", 0, "design"), ("Fix the gate collider", 3, "bug")];
+                    for (i, (title, moves, tag)) in samples.into_iter().enumerate() {
+                        if let Some(id) = s.create_record(store::Kind::Task, title) {
+                            s.open_record(store::Kind::Task, &id);
+                            s.tag_edit = rune::TextEdit::new(tag);
+                            s.add_tag();
+                            if i == 0 {
+                                s.tag_edit = rune::TextEdit::new("art");
+                                s.add_tag();
+                            }
+                            for _ in 0..moves.min(2) {
+                                s.move_task(&id, 1);
+                            }
+                            if moves == 3 {
+                                s.move_task(&id, -1);
+                                s.set_priority(&id, 3);
+                            }
+                        }
+                    }
+                }
+                s.task_draft = None;
+            }),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),
             ("image", |s| {
                 scene(s, false, false, false);

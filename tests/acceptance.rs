@@ -1229,3 +1229,60 @@ fn text_wrap_can_be_switched_off_and_long_lines_scroll_sideways() {
     assert!(!fs::read_to_string(f.settings()).unwrap().contains("text_wrap"));
     assert!(f.rt.presented("editor").unwrap().0[2] <= view[2]);
 }
+
+#[test]
+fn the_board_moves_tasks_between_columns_and_tags_colour_and_filter_them() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    assert!(f.rt.find("board").is_some(), "the board shows when no task is open");
+    let wind = f.add("Record wind");
+    assert!(f.rt.find("board").is_none() && f.rt.find("record-title").is_some());
+    // Tags are written at once; a new tag takes the next colour.
+    f.click("tag-new");
+    f.enter("audio");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.db().tasks().unwrap()[0].tags, ["audio"]);
+    assert!(f.rt.state.tag_edit.text.is_empty());
+    f.click("tag:audio");
+    assert_eq!(f.db().tags().unwrap()[0].color, 1);
+    let gate = f.add("Sketch the gate");
+    f.click("tag-new");
+    f.enter("a,b");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert!(f.error().unwrap().contains("without commas"));
+
+    // Back to the board: a card per task, in the column of its status.
+    f.click("task-board");
+    assert!(f.rt.state.task_draft.is_none() && f.rt.find("board").is_some());
+    let status = |f: &Fixture, id: &str| f.db().tasks().unwrap().into_iter().find(|t| t.id == id).unwrap().status;
+    f.click(&format!("card-right:{wind}"));
+    assert_eq!(status(&f, &wind), "doing");
+    f.click(&format!("card-right:{wind}"));
+    assert_eq!(status(&f, &wind), "done");
+    assert!(f.db().tasks().unwrap().into_iter().find(|t| t.id == wind).unwrap().done_at.is_some());
+    f.click(&format!("card-left:{gate}"));
+    assert_eq!(status(&f, &gate), "backlog");
+
+    // The tag filter narrows the board and the list; a second press shows all again.
+    f.click("filter:audio");
+    assert!(f.rt.find(&format!("card:{wind}")).is_some() && f.rt.find(&format!("card:{gate}")).is_none());
+    assert!(f.rt.find(&format!("record:{gate}")).is_none());
+    f.click("filter:audio");
+    assert!(f.rt.find(&format!("card:{gate}")).is_some());
+
+    // A card opens its task; unsaved text is asked about before the board comes back.
+    f.click(&format!("card:{gate}"));
+    f.click("record-body");
+    f.enter("Two posts and a bar.");
+    f.click("task-board");
+    assert!(matches!(f.rt.state.prompt, Some(Prompt::Unsaved(_))));
+    f.click("prompt-save");
+    assert!(f.rt.state.task_draft.is_none());
+    assert_eq!(f.db().tasks().unwrap().into_iter().find(|t| t.id == gate).unwrap().notes_md, "Two posts and a bar.");
+    // Taking the last use of a tag away forgets the tag.
+    f.click(&format!("card:{wind}"));
+    f.click("untag:audio");
+    assert!(f.db().tags().unwrap().is_empty() && f.rt.find("tag-filter").is_none());
+}

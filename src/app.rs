@@ -13,7 +13,7 @@ use crate::ai::{self, Ask, KeyOp, KeyState, Mode, Provider};
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::document;
-use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Task};
+use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Tag, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -140,6 +140,8 @@ pub enum Intent {
     Open(PathBuf),
     /// Open this task or block for editing.
     Record(Kind, String),
+    /// Close the open task and show the board again.
+    Board,
     ChooseRoot,
     Close,
     Quit,
@@ -232,6 +234,12 @@ pub struct State {
     /// The project database; `None` until the project has one (it is created on first write).
     store: Option<Store>,
     pub tasks: Vec<Task>,
+    /// The tags tasks carry, the tag the board and the list are narrowed to, the "add a tag"
+    /// field of the open task, and today's date (`YYYY-MM-DD`) for overdue marks.
+    pub tags: Vec<Tag>,
+    pub tag_filter: Option<String>,
+    pub tag_edit: TextEdit,
+    pub today: String,
     pub blocks: Vec<Block>,
     pub task_draft: Option<Draft>,
     pub block_draft: Option<Draft>,
@@ -307,6 +315,10 @@ impl State {
             tab: Tab::Files,
             store: None,
             tasks: Vec::new(),
+            tags: Vec::new(),
+            tag_filter: None,
+            tag_edit: TextEdit::new(""),
+            today: String::new(),
             blocks: Vec::new(),
             task_draft: None,
             block_draft: None,
@@ -473,6 +485,7 @@ impl State {
                 Some(open) if &open.id == id => return,
                 open => open.is_some_and(Draft::dirty),
             },
+            Intent::Board => self.task_draft.as_ref().is_some_and(Draft::dirty),
             _ => self.dirty(),
         };
         if at_risk {
@@ -486,6 +499,7 @@ impl State {
         match intent {
             Intent::Open(rel) => self.load(&rel),
             Intent::Record(kind, id) => self.open_record(kind, &id),
+            Intent::Board => self.task_draft = None,
             Intent::ChooseRoot => {
                 let options = FileDialogOptions {
                     title: "Choose project folder".into(),
@@ -626,6 +640,7 @@ impl State {
         let saved = match &intent {
             Intent::Open(_) => self.save_doc(),
             Intent::Record(kind, _) => self.save_record(*kind),
+            Intent::Board => self.save_record(Kind::Task),
             // Closing or changing the project: everything must be saved first.
             _ => {
                 (!self.doc_dirty() || self.save_doc())
@@ -985,6 +1000,17 @@ impl State {
             self.assembled = TextEdit::new(&assembled);
             self.assembled.set_selection(0, 0);
         }
+        let mut tags = Vec::new();
+        if let Some(store) = &self.store {
+            match (store.tags(), store.today()) {
+                (Ok(list), Ok(today)) => (tags, self.today) = (list, today),
+                (Err(e), _) | (_, Err(e)) => failed = Some(e.to_string()),
+            }
+        }
+        self.tags = tags;
+        if self.tag_filter.as_ref().is_some_and(|f| !self.tags.iter().any(|g| &g.name == f)) {
+            self.tag_filter = None;
+        }
         // Proposals are written by another process (the MCP server), so they are read again
         // with everything else.
         let mut proposals = Vec::new();
@@ -1157,6 +1183,61 @@ impl State {
             }),
         };
         if done.is_some() {
+            self.reload_records();
+        }
+    }
+
+    /// The tasks the board and the list show: all, or those with the picked tag.
+    pub fn shown_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|t| self.tag_filter.as_ref().is_none_or(|f| t.tags.contains(f)))
+    }
+
+    /// Whether a task that is not done is past its due date.
+    pub fn overdue(&self, task: &Task) -> bool {
+        task.status != "done" && !self.today.is_empty() && task.due_date.as_deref().is_some_and(|d| d < self.today.as_str())
+    }
+
+    /// The colour number of a tag.
+    pub fn tag_color(&self, name: &str) -> i64 {
+        self.tags.iter().find(|g| g.name == name).map_or(0, |g| g.color)
+    }
+
+    /// Moves a task one column of the board left or right; written at once.
+    pub fn move_task(&mut self, id: &str, delta: i32) {
+        let Some(task) = self.tasks.iter().find(|t| t.id == id) else { return };
+        let at = crate::store::TASK_STATUSES.iter().position(|(s, _)| *s == task.status).unwrap_or(0) as i32;
+        if let Some((status, _)) = usize::try_from(at + delta).ok().and_then(|i| crate::store::TASK_STATUSES.get(i)) {
+            self.set_status(Kind::Task, id, status);
+        }
+    }
+
+    /// Narrows the board and the list to one tag, or shows everything again.
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        self.tag_filter = if self.tag_filter == tag { None } else { tag };
+    }
+
+    /// Puts the tag typed into the tag field on the open task; written at once.
+    pub fn add_tag(&mut self) {
+        let Some(id) = self.task_draft.as_ref().map(|d| d.id.clone()) else { return };
+        let name = self.tag_edit.text.clone();
+        if self.db(|store| store.tag_task(&id, &name)).is_some() {
+            self.tag_edit = TextEdit::new("");
+            self.notice = None;
+            self.reload_records();
+        }
+    }
+
+    /// Takes a tag off the open task.
+    pub fn remove_tag(&mut self, name: &str) {
+        let Some(id) = self.task_draft.as_ref().map(|d| d.id.clone()) else { return };
+        if self.db(|store| store.untag_task(&id, name)).is_some() {
+            self.reload_records();
+        }
+    }
+
+    /// Gives a tag its next colour, everywhere it shows.
+    pub fn cycle_tag_color(&mut self, name: &str) {
+        if self.db(|store| store.cycle_tag_color(name)).is_some() {
             self.reload_records();
         }
     }

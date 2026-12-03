@@ -652,6 +652,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
             "Unsaved changes",
             match intent {
                 Intent::Open(_) => format!("{name} has unsaved changes."),
+                Intent::Board => format!("\"{}\" has unsaved changes.", s.draft(Kind::Task).map(|d| d.title.text.clone()).unwrap_or_default()),
                 Intent::Record(kind, _) => format!("\"{}\" has unsaved changes.", s.draft(*kind).map(|d| d.title.text.clone()).unwrap_or_default()),
                 _ => {
                     let mut dirty = Vec::new();
@@ -869,6 +870,62 @@ fn tag(t: &Theme, label: &str, color: Color) -> El {
     el().px(4.0).py(3.0).border(2.0, color).child(text(label.to_uppercase()).font(t.small).color(color))
 }
 
+/// A tag of a task: its name on the tag's colour.
+fn tag_chip(t: &Theme, name: &str, color: i64) -> El {
+    el().h(22.0).px(6.0).center().fill(t.tags[color.rem_euclid(t.tags.len() as i64) as usize])
+        .child(text(name.to_string()).font(t.small).color(t.paper))
+}
+
+/// The task board: one column per status, a card per task. A card opens its task; its arrows
+/// move it to the next column.
+fn board(s: &State, t: &Theme) -> El {
+    let last = store::TASK_STATUSES.len() - 1;
+    let mut columns = row().key("board").w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0);
+    for (i, (status, name)) in store::TASK_STATUSES.into_iter().enumerate() {
+        let tasks: Vec<_> = s.shown_tasks().filter(|x| x.status == status).collect();
+        let mut cards = col().w_full().gap(8.0).padding(8.0);
+        for task in &tasks {
+            let arrow = |key: String, label: &str, help: &str, on: bool| el().key(key).role("button").label(help.to_string()).help(help.to_string()).focusable(on)
+                .disabled(!on).opacity(if on { 1.0 } else { 0.25 })
+                .size(22.0, 22.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(label.to_string()).font(t.small).color(t.ink));
+            let (open, left, right) = (task.id.clone(), task.id.clone(), task.id.clone());
+            let mut marks = row().w_full().gap(4.0).items_center().flex_wrap();
+            for name in &task.tags {
+                marks = marks.child(tag_chip(t, name, s.tag_color(name)));
+            }
+            if let Some(due) = &task.due_date {
+                let late = s.overdue(task);
+                marks = marks.child(text(if late { format!("late {due}") } else { due.clone() }).font(t.small).color(if late { t.accent } else { t.ink_muted }));
+            }
+            let title = row().key(format!("card:{}", task.id)).role("button").label(format!("Open {}", task.title)).focusable(true)
+                .w_full().focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(task.title.clone()).font(t.body).color(if status == "done" { t.ink_muted } else { t.ink }).w_full().wrap().max_lines(3))
+                .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Task, open.clone()), tx));
+            let foot = row().w_full().gap(4.0).items_center()
+                .child(text("!".repeat(task.priority as usize)).font(t.body).color(t.accent))
+                .child(spacer())
+                .child(arrow(format!("card-left:{}", task.id), "<", "Move to the column on the left", i > 0).on_press(move |s: &mut State| s.move_task(&left, -1)))
+                .child(arrow(format!("card-right:{}", task.id), ">", "Move to the column on the right", i < last).on_press(move |s: &mut State| s.move_task(&right, 1)));
+            // The stripe takes the colour of the first tag.
+            let stripe = task.tags.first().map_or(t.ink_muted, |name| t.tags[s.tag_color(name).rem_euclid(t.tags.len() as i64) as usize]);
+            cards = cards.child(col().w_full().padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).border_sides([2.0, 2.0, 2.0, 6.0], stripe)
+                .child(title).child(marks).child(foot));
+        }
+        if tasks.is_empty() {
+            cards = cards.child(text("Nothing here.").font(t.small).color(t.ink_muted));
+        }
+        columns = columns.child(col().key(format!("column:{status}")).role("list").label(format!("{name}, {} tasks", tasks.len()))
+            .grow(1.0).w(0.0).min_w(0.0).h_full().border(2.0, t.ink_muted)
+            .child(row().w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(t.ink)
+                .child(text(name.to_uppercase()).font(t.body).color(t.paper))
+                .child(spacer())
+                .child(text(tasks.len().to_string()).key(format!("column-count:{status}")).font(t.body).color(t.paper)))
+            .child(col().key(format!("column-scroll:{status}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(cards).scroll_bar_styled(bars(t, true))));
+    }
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, columns))
+}
+
 /// The list of tasks or blocks, with the field that adds one.
 fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
     let (heading, hint) = match kind {
@@ -903,12 +960,13 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         if s.tasks.is_empty() {
             list = list.child(text("No tasks yet.").font(t.body).color(t.muted));
         }
-        for task in &s.tasks {
+        for task in s.shown_tasks() {
             let done = task.status == "done";
             let (id, next) = (task.id.clone(), if done { "todo" } else { "done" });
             let mark = match task.status.as_str() {
                 "done" => "x",
                 "doing" => "~",
+                "backlog" => ".",
                 _ => "",
             };
             let check = el().key(format!("task-check:{}", task.id)).role("checkbox").label(format!("Done: {}", task.title)).checked(done).focusable(true)
@@ -931,10 +989,22 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
             list = list.child(frame(&block.id, row().child(body)));
         }
     }
+    let mut top = col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+        .child(text(heading).font(t.body).color(t.title))
+        .child(add);
+    if kind == Kind::Task && !s.tags.is_empty() {
+        // Narrow the board and the list to one tag; a second press shows everything again.
+        let mut chips = row().key("tag-filter").role("group").label("Show one tag").w_full().pt(8.0).gap(4.0).flex_wrap();
+        for g in &s.tags {
+            let (name, on) = (g.name.clone(), s.tag_filter.as_ref() == Some(&g.name));
+            chips = chips.child(tag_chip(t, &g.name, g.color).key(format!("filter:{}", g.name)).role("button").label(format!("Show only {} ({} tasks)", g.name, g.tasks))
+                .checked(on).focusable(true).focus_ring(2.0, 2.0, t.focus).opacity(if on || s.tag_filter.is_none() { 1.0 } else { 0.45 })
+                .on_press(move |s: &mut State| s.set_tag_filter(Some(name.clone()))));
+        }
+        top = top.child(chips);
+    }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
-        .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
-            .child(text(heading).font(t.body).color(t.title))
-            .child(add))
+        .child(top)
         .child(col().key("record-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().key("record-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
@@ -976,7 +1046,16 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             _ => icon(icons::BLOCKS, (11.0, 7.0), 2.0, t.ink),
         })
         .child(el().grow(1.0).min_w(0.0).child(title))
-        .child(status)
+        .child(status);
+    let header = if kind == Kind::Task {
+        header.child(el().key("task-board").role("button").label("Back to the board").focusable(true)
+            .h(38.0).px(11.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.focus)
+            .child(text("Board").font(t.body).color(t.ink))
+            .on_press_tx(|s: &mut State, tx| s.request(Intent::Board, tx)))
+    } else {
+        header
+    };
+    let header = header
         .child(history_buttons(s, t))
         .child(beautify_button(t))
         .child(save);
@@ -984,11 +1063,11 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     let label = |name: &str| text(name.to_string()).font(t.body).color(t.ink_muted);
     let id = d.id.clone();
     let (current, statuses) = match kind {
-        Kind::Task => (s.tasks.iter().find(|x| x.id == id).map(|x| x.status.clone()), store::TASK_STATUSES),
-        _ => (s.blocks.iter().find(|x| x.id == id).map(|x| x.status.clone()), store::BLOCK_STATUSES),
+        Kind::Task => (s.tasks.iter().find(|x| x.id == id).map(|x| x.status.clone()), &store::TASK_STATUSES[..]),
+        _ => (s.blocks.iter().find(|x| x.id == id).map(|x| x.status.clone()), &store::BLOCK_STATUSES[..]),
     };
     let mut status_row = row().role("radiogroup").label("Status").focus_group().gap(4.0).items_center();
-    for (value, name) in statuses {
+    for &(value, name) in statuses {
         let id = id.clone();
         status_row = status_row.child(choice(t, format!("status:{value}"), name, current.as_deref() == Some(value))
             .on_press(move |s: &mut State| s.set_status(kind, &id, value)));
@@ -1014,6 +1093,22 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
         // The field keeps its width (the row wraps instead), so the date never breaks in two.
         meta = meta.child(row().gap(11.0).items_center().child(label("Priority")).child(row_)).child(row().gap(11.0).items_center().child(label("Due")).child(in_box(t, due).w(187.0).min_w(187.0)));
+        // Tags are written at once: press a tag to change its colour, x to take it off.
+        let mut tags = row().key("task-tags").gap(4.0).items_center().flex_wrap().child(label("Tags"));
+        for name in s.tasks.iter().find(|x| x.id == id).map(|x| x.tags.clone()).unwrap_or_default() {
+            let (paint, cut) = (name.clone(), name.clone());
+            tags = tags.child(row().items_center()
+                .child(tag_chip(t, &name, s.tag_color(&name)).key(format!("tag:{name}")).role("button").label(format!("Change the colour of {name}")).focusable(true)
+                    .focus_ring(2.0, 2.0, t.accent_hi).on_press(move |s: &mut State| s.cycle_tag_color(&paint)))
+                .child(el().key(format!("untag:{name}")).role("button").label(format!("Remove the tag {name}")).focusable(true)
+                    .h(22.0).px(6.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text("x").font(t.small).color(t.ink_muted))
+                    .on_press(move |s: &mut State| s.remove_tag(&cut))));
+        }
+        let new_tag = boxed_input(t, &s.tag_edit, "tag-new", "New tag", "+ tag")
+            .on_edit(|s: &mut State| &mut s.tag_edit)
+            .on_submit(|s: &mut State, _| s.add_tag());
+        meta = meta.child(tags.child(in_box(t, new_tag).w(132.0).min_w(132.0)));
     } else {
         let version = s.blocks.iter().find(|x| x.id == id).map_or(1, |x| x.version);
         let category = boxed_input(t, &d.extra, "record-extra", "Category", "e.g. mechanic")
@@ -1390,6 +1485,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t)),
+        Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };
     let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0).child(side).child(tree_handle(&t)).child(main);

@@ -168,7 +168,7 @@ impl Server {
         let e = |e: crate::store::StoreError| e.to_string();
         let lines: Vec<String> = match kind {
             Kind::Task => store.tasks().map_err(e)?.into_iter()
-                .map(|t| format!("{} | {} | {}{}", t.id, t.title, t.status, t.due_date.map(|d| format!(" | due {d}")).unwrap_or_default()))
+                .map(|t| format!("{} | {} | {}{}{}", t.id, t.title, t.status, t.due_date.map(|d| format!(" | due {d}")).unwrap_or_default(), if t.tags.is_empty() { String::new() } else { format!(" | tags: {}", t.tags.join(", ")) }))
                 .collect(),
             Kind::Block => store.blocks().map_err(e)?.into_iter()
                 .map(|b| format!("{} | {} | {} | v{}{}", b.id, b.title, b.status, b.version, if b.category.is_empty() { String::new() } else { format!(" | {}", b.category) }))
@@ -187,7 +187,7 @@ impl Server {
         let e = |e: crate::store::StoreError| e.to_string();
         let mut out = if let Some(t) = store.tasks().map_err(e)?.into_iter().find(|t| t.id == id) {
             let priority = PRIORITIES.iter().find(|(p, _)| *p == t.priority).map_or("None", |(_, name)| name);
-            format!("# Task: {}\n\nStatus: {}\nPriority: {priority}\nDue: {}\n\n{}\n", t.title, t.status, t.due_date.as_deref().unwrap_or("none"), t.notes_md.trim())
+            format!("# Task: {}\n\nStatus: {}\nPriority: {priority}\nDue: {}\nTags: {}\n\n{}\n", t.title, t.status, t.due_date.as_deref().unwrap_or("none"), if t.tags.is_empty() { "none".to_string() } else { t.tags.join(", ") }, t.notes_md.trim())
         } else if let Some(b) = store.blocks().map_err(e)?.into_iter().find(|b| b.id == id) {
             match version.filter(|v| *v != b.version) {
                 None => format!("# Design block: {}\n\nStatus: {}\nCategory: {}\nVersion: {} (newest)\n\n{}\n", b.title, b.status, b.category, b.version, b.body_md.trim()),

@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 3] = ["
+const MIGRATIONS: [&str; 4] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -120,7 +120,51 @@ CREATE TABLE proposal (
     body_md      TEXT NOT NULL DEFAULT '',
     note         TEXT NOT NULL DEFAULT ''
 );
+", "
+-- Version 5: the task tracker. Tasks get a backlog status and the time they were done (the
+-- status check cannot be altered in place, so the table is rebuilt), and coloured tags. A
+-- document remembers its last export, so an out-of-date exported file can be found.
+CREATE TABLE task_new (
+    id       TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    title    TEXT NOT NULL,
+    status   TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('backlog', 'todo', 'doing', 'done')),
+    notes_md TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 3),
+    due_date TEXT,
+    done_at  TEXT
+);
+INSERT INTO task_new (id, title, status, notes_md, priority, due_date, done_at)
+    SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date,
+           CASE WHEN t.status = 'done' THEN (SELECT e.updated_at FROM entity e WHERE e.id = t.id) END
+    FROM task t;
+DROP TABLE task;
+ALTER TABLE task_new RENAME TO task;
+CREATE TABLE tag (
+    name  TEXT PRIMARY KEY COLLATE NOCASE,
+    color INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE task_tag (
+    task_id TEXT NOT NULL REFERENCES task (id) ON DELETE CASCADE,
+    tag     TEXT NOT NULL COLLATE NOCASE REFERENCES tag (name) ON DELETE CASCADE ON UPDATE CASCADE,
+    PRIMARY KEY (task_id, tag)
+);
+ALTER TABLE document ADD COLUMN exported_path TEXT;
+ALTER TABLE document ADD COLUMN exported_hash TEXT;
+ALTER TABLE document ADD COLUMN exported_at TEXT;
 "];
+
+/// How many colours a tag can have; the UI maps the number to a colour.
+pub const TAG_COLORS: i64 = 8;
+/// The longest tag name, in characters.
+pub const MAX_TAG_CHARS: usize = 24;
+
+/// A tag of tasks: a name, one of [`TAG_COLORS`] colours and how many tasks carry it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    pub name: String,
+    pub color: i64,
+    pub tasks: i64,
+}
 
 /// How many proposals may wait at once; more are refused until the user has dealt with some.
 pub const MAX_PROPOSALS: usize = 50;
@@ -247,7 +291,7 @@ impl Kind {
     }
 }
 
-pub const TASK_STATUSES: [(&str, &str); 3] = [("todo", "To do"), ("doing", "Doing"), ("done", "Done")];
+pub const TASK_STATUSES: [(&str, &str); 4] = [("backlog", "Backlog"), ("todo", "To do"), ("doing", "Doing"), ("done", "Done")];
 pub const BLOCK_STATUSES: [(&str, &str); 3] = [("draft", "Draft"), ("review", "Review"), ("final", "Final")];
 pub const PRIORITIES: [(i64, &str); 4] = [(0, "None"), (1, "Low"), (2, "Medium"), (3, "High")];
 
@@ -260,6 +304,11 @@ pub struct Task {
     pub priority: i64,
     /// `YYYY-MM-DD`.
     pub due_date: Option<String>,
+    /// UTC time the task was created, and the time it became done (while it is done).
+    pub created_at: String,
+    pub done_at: Option<String>,
+    /// Tag names, in alphabetical order. Changed with [`Store::tag_task`], not by `save_task`.
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +340,8 @@ pub struct Document {
     pub sections: i64,
     /// A block of some section has a newer version than the one the section uses.
     pub stale: bool,
+    /// The last export: the project path it was written to and a hash of the text written.
+    pub exported: Option<(String, String)>,
 }
 
 /// One section of a design document: a block at the version it was taken at.
@@ -553,13 +604,68 @@ impl Store {
     /// All tasks: open ones first, then by priority and creation.
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.conn.prepare(
-            "SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date FROM task t JOIN entity e ON e.id = t.id
+            "SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date, e.created_at, t.done_at,
+                    (SELECT group_concat(name, char(31)) FROM (SELECT g.name FROM task_tag x JOIN tag g ON g.name = x.tag WHERE x.task_id = t.id ORDER BY lower(g.name)))
+             FROM task t JOIN entity e ON e.id = t.id
              ORDER BY t.status = 'done', t.priority DESC, e.created_at, t.id",
         )?;
         let rows = q.query_map([], |r| {
-            Ok(Task { id: r.get(0)?, title: r.get(1)?, status: r.get(2)?, notes_md: r.get(3)?, priority: r.get(4)?, due_date: r.get(5)? })
+            let tags: Option<String> = r.get(8)?;
+            Ok(Task {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                status: r.get(2)?,
+                notes_md: r.get(3)?,
+                priority: r.get(4)?,
+                due_date: r.get(5)?,
+                created_at: r.get(6)?,
+                done_at: r.get(7)?,
+                tags: tags.map(|t| t.split('\u{1f}').map(str::to_string).collect()).unwrap_or_default(),
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Today's date where the user is, `YYYY-MM-DD`, for telling overdue tasks.
+    pub fn today(&self) -> Result<String> {
+        Ok(self.conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
+    }
+
+    /// All tags in use, by name, with the number of tasks that carry each.
+    pub fn tags(&self) -> Result<Vec<Tag>> {
+        let mut q = self.conn.prepare("SELECT g.name, g.color, count(x.task_id) FROM tag g LEFT JOIN task_tag x ON x.tag = g.name GROUP BY g.name ORDER BY lower(g.name)")?;
+        let rows = q.query_map([], |r| Ok(Tag { name: r.get(0)?, color: r.get(1)?, tasks: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Puts the tag on the task. A new tag gets the next colour.
+    pub fn tag_task(&self, task: &str, name: &str) -> Result<()> {
+        let name = name.trim().trim_start_matches('#').trim();
+        if name.is_empty() || name.chars().count() > MAX_TAG_CHARS || name.chars().any(|c| c.is_control() || c == ',') {
+            return Err(StoreError::Invalid(format!("A tag is 1 to {MAX_TAG_CHARS} characters, without commas")));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute("INSERT OR IGNORE INTO tag (name, color) VALUES (?1, (SELECT count(*) FROM tag) % ?2)", params![name, TAG_COLORS])?;
+        self.conn.execute("INSERT OR IGNORE INTO task_tag (task_id, tag) VALUES (?1, (SELECT name FROM tag WHERE name = ?2))", params![task, name])?;
+        self.touch(task)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes the tag off the task. A tag no task carries is forgotten.
+    pub fn untag_task(&self, task: &str, name: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute("DELETE FROM task_tag WHERE task_id = ?1 AND tag = ?2", params![task, name])?;
+        self.conn.execute("DELETE FROM tag WHERE name = ?1 AND NOT EXISTS (SELECT 1 FROM task_tag WHERE tag = ?1)", params![name])?;
+        self.touch(task)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Gives the tag the next of the [`TAG_COLORS`] colours.
+    pub fn cycle_tag_color(&self, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE tag SET color = (color + 1) % ?2 WHERE name = ?1", params![name, TAG_COLORS])?;
+        Ok(())
     }
 
     pub fn add_task(&self, title: &str) -> Result<String> {
@@ -584,7 +690,8 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
-            "UPDATE task SET title = ?2, status = ?3, notes_md = ?4, priority = ?5, due_date = ?6 WHERE id = ?1",
+            &format!("UPDATE task SET title = ?2, status = ?3, notes_md = ?4, priority = ?5, due_date = ?6,
+                 done_at = CASE WHEN ?3 = 'done' THEN coalesce(done_at, {NOW}) END WHERE id = ?1"),
             params![task.id, title, task.status, task.notes_md, task.priority, due],
         )?;
         self.touch(&task.id)?;
@@ -652,12 +759,18 @@ impl Store {
     /// All documents by title.
     pub fn documents(&self) -> Result<Vec<Document>> {
         let mut q = self.conn.prepare(
-            "SELECT d.id, d.title, count(s.block_id), coalesce(max(s.block_version < b.version), 0)
+            "SELECT d.id, d.title, count(s.block_id), coalesce(max(s.block_version < b.version), 0), d.exported_path, d.exported_hash
              FROM document d LEFT JOIN document_section s ON s.document_id = d.id LEFT JOIN block b ON b.id = s.block_id
              GROUP BY d.id, d.title ORDER BY lower(d.title), d.id",
         )?;
-        let rows = q.query_map([], |r| Ok(Document { id: r.get(0)?, title: r.get(1)?, sections: r.get(2)?, stale: r.get(3)? }))?;
+        let rows = q.query_map([], |r| Ok(Document { id: r.get(0)?, title: r.get(1)?, sections: r.get(2)?, stale: r.get(3)?, exported: r.get::<_, Option<String>>(4)?.zip(r.get::<_, Option<String>>(5)?) }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Remembers what the document was last exported as.
+    pub fn set_exported(&self, id: &str, path: &str, hash: &str) -> Result<()> {
+        self.conn.execute(&format!("UPDATE document SET exported_path = ?2, exported_hash = ?3, exported_at = {NOW} WHERE id = ?1"), params![id, path, hash])?;
+        Ok(())
     }
 
     pub fn add_document(&self, title: &str) -> Result<String> {
@@ -834,7 +947,7 @@ mod tests {
         s.move_section(&doc, 0, -1).unwrap();
         let titles = |s: &Store| s.sections(&doc).unwrap().iter().map(|x| (x.title.clone(), x.version, x.stale())).collect::<Vec<_>>();
         assert_eq!(titles(&s), [("Enemies".to_string(), 1, false), ("Controls".to_string(), 1, false)]);
-        assert_eq!(s.documents().unwrap(), [Document { id: doc.clone(), title: "GDD".to_string(), sections: 2, stale: false }]);
+        assert_eq!(s.documents().unwrap(), [Document { id: doc.clone(), title: "GDD".to_string(), sections: 2, stale: false, exported: None }]);
 
         // A newer block version leaves the section on the old text, marked stale.
         let mut block = s.blocks().unwrap().into_iter().find(|x| x.id == a).unwrap();
@@ -922,6 +1035,37 @@ mod tests {
         assert_eq!(s.linked(&review).unwrap()[0], Linked { id: "d".to_string(), kind: Kind::Document, title: "GDD".to_string(), relation: "relates".to_string() });
         s.delete_document("d").unwrap();
         assert!(s.linked(&review).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tasks_carry_coloured_tags_and_remember_when_they_were_done() {
+        let s = Store::in_memory().unwrap();
+        let a = s.add_task("Record wind").unwrap();
+        let b = s.add_task("Sketch the gate").unwrap();
+        s.tag_task(&a, " #Audio ").unwrap();
+        s.tag_task(&a, "art").unwrap();
+        s.tag_task(&b, "audio").unwrap();
+        s.tag_task(&b, "audio").unwrap();
+        assert!(s.tag_task(&a, " ").is_err() && s.tag_task(&a, "a,b").is_err() && s.tag_task(&a, &"x".repeat(MAX_TAG_CHARS + 1)).is_err());
+        assert_eq!(s.tags().unwrap(), [Tag { name: "art".to_string(), color: 1, tasks: 1 }, Tag { name: "Audio".to_string(), color: 0, tasks: 2 }]);
+        let tasks = s.tasks().unwrap();
+        assert_eq!((tasks[0].tags.clone(), tasks[1].tags.clone()), (vec!["art".to_string(), "Audio".to_string()], vec!["Audio".to_string()]));
+        s.cycle_tag_color("art").unwrap();
+        s.untag_task(&a, "audio").unwrap();
+        s.untag_task(&b, "Audio").unwrap();
+        assert_eq!(s.tags().unwrap(), [Tag { name: "art".to_string(), color: 2, tasks: 1 }]);
+
+        let mut t = s.tasks().unwrap().into_iter().find(|t| t.id == a).unwrap();
+        assert!(t.done_at.is_none() && !t.created_at.is_empty());
+        t.status = "done".to_string();
+        s.save_task(&t).unwrap();
+        assert!(s.tasks().unwrap().into_iter().find(|t| t.id == a).unwrap().done_at.is_some());
+        t.status = "backlog".to_string();
+        s.save_task(&t).unwrap();
+        let t = s.tasks().unwrap().into_iter().find(|t| t.id == a).unwrap();
+        assert_eq!((t.status.as_str(), t.done_at, t.tags), ("backlog", None, vec!["art".to_string()]));
+        s.delete(&a).unwrap();
+        assert!(s.tags().unwrap().iter().all(|g| g.tasks == 0));
     }
 
     #[test]

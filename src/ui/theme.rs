@@ -47,6 +47,8 @@ pub struct Theme {
     pub folder: Color,
     pub folder_shade: Color,
     pub ridge: [Color; 2],
+    /// The fills of tag chips, by the tag's colour number. Paper-coloured text reads on each.
+    pub tags: [Color; 8],
     /// 11 pt: tags and hints.
     pub small: TextStyle,
     /// 16.5 pt: body and labels.
@@ -86,6 +88,7 @@ impl Theme {
             folder: hex("#E8C060"),
             folder_shade: hex("#B8913A"),
             ridge: [hex("#3E6E62"), hex("#2F5A52")],
+            tags: [hex("#B5461C"), hex("#2F6E62"), hex("#7A5AA8"), hex("#8A6A1E"), hex("#3D6FA8"), hex("#A83D5E"), hex("#5E7A2F"), hex("#5E6B66")],
             small: style(11.0, 11.0),
             body: style(16.5, 22.0),
             heading: style(22.0, 33.0),

@@ -42,7 +42,6 @@ pub fn icon(path: &str, grid: (f32, f32), px: f32, color: Color) -> El {
     layered(&[(path, color)], grid, px)
 }
 
-/// A magnifying glass, 9 x 9.
 
 #[cfg(test)]
 mod tests {
