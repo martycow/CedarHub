@@ -1702,3 +1702,34 @@ fn the_gallery_lists_media_by_folder_sorts_and_moves_a_file_without_replacing() 
     assert_eq!(f.rt.state.tab, Tab::Files);
     assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("refs/gate/b.png")));
 }
+
+#[test]
+fn mermaid_diagrams_draw_beside_the_text_and_never_change_it() {
+    let mut f = fixture();
+    let text = "# Flow\n\n```mermaid\nflowchart LR\n  A[Gate] --> B[Tower]\n```\n\n```mermaid\nnot a diagram\n```\n";
+    fs::write(f.root().join("notes/flow.md"), text).unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    f.click_path("notes");
+    f.click_path("notes/relay.md");
+    assert!(f.rt.find("diagram-pane").is_none() && f.rt.find("diagrams").is_none(), "no pane without a diagram");
+    f.click_path("notes/flow.md");
+    assert!(f.rt.find("diagram-pane").is_some() && f.rt.find("diagram:0").is_some());
+    assert!(f.rt.find("diagram-error:1").is_some(), "a block that is not a diagram says so");
+    assert!(!f.rt.state.doc.as_ref().unwrap().dirty() && f.disk("notes/flow.md") == text);
+
+    f.click("diagrams");
+    assert!(f.rt.find("diagram-pane").is_none() && !f.rt.state.settings.diagrams);
+    assert!(!Settings::load(&f.tmp.path().join("config/settings.toml")).diagrams);
+    f.click("diagrams");
+    assert!(f.rt.find("diagram-pane").is_some());
+
+    // A new .mmd file starts with a diagram and draws at once.
+    f.rt.update(|s, _| s.selected = None);
+    f.cmd('n');
+    f.cmd('a');
+    f.enter("map.mmd");
+    f.click("name-ok");
+    assert!(f.disk("map.mmd").starts_with("flowchart TD\n"));
+    assert!(f.doc_text().starts_with("flowchart TD\n") && f.rt.find("diagram:0").is_some());
+}

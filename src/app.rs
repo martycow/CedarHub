@@ -1129,6 +1129,13 @@ impl State {
                 if !dir.as_os_str().is_empty() {
                     self.expanded.insert(dir);
                 }
+                // A new diagram file starts with a small diagram to change.
+                if markdown::is_diagram(&new.to_string_lossy())
+                    && let Some(root) = &self.root
+                    && root.read_text(&new).is_ok_and(|text| text.is_empty())
+                {
+                    let _ = root.write_text(&new, "flowchart TD\n    start([Start]) --> next[Next step]\n    next --> done{Done?}\n    done -- yes --> finish([End])\n    done -- no --> next\n");
+                }
                 self.selected = Some(new.clone());
                 self.rebuild_rows();
                 if self.tab == Tab::Media {
@@ -1996,6 +2003,12 @@ impl State {
     }
 
     // ── AI chat: a panel beside the work, shown or hidden ───────────────────────────────────
+
+    /// Shows or hides the diagrams drawn beside a text.
+    pub fn toggle_diagrams(&mut self) {
+        self.settings.diagrams = !self.settings.diagrams;
+        self.persist_settings();
+    }
 
     pub fn toggle_chat(&mut self) {
         self.settings.chat_open = !self.settings.chat_open;

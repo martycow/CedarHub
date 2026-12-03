@@ -367,6 +367,33 @@ fn asset_panel(a: &Asset, t: &Theme) -> El {
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
+/// The diagrams of the open document, drawn from its text as it is in the editor: the whole
+/// file for a Mermaid file, each ```` ```mermaid ```` block for Markdown. `None` when there are none.
+fn diagram_pane(doc: &crate::app::Doc, t: &Theme) -> Option<El> {
+    let sources = if markdown::is_diagram(&doc.name) { vec![doc.edit.text.clone()] } else if markdown::is_markdown(&doc.name) { markdown::mermaid_blocks(&doc.edit.text) } else { Vec::new() };
+    if sources.is_empty() {
+        return None;
+    }
+    // The diagram takes the paper and ink of the page and the pixel font.
+    let mut style = rune_mermaid::DiagramStyle::neutral(false).min_scale(0.5);
+    (style.text, style.muted, style.line) = (t.ink, t.ink_muted, t.ink);
+    (style.surface, style.surface_border) = (t.paper_inset, t.ink_muted);
+    (style.node_fill, style.node_border, style.cluster_fill) = (t.paper, t.ink, t.paper_line);
+    (style.note_fill, style.note_border) = (t.paper_line, t.ink_muted);
+    (style.font, style.max_width) = (t.body, 660.0);
+    let mut list = col().w_full().gap(16.0).pr(11.0);
+    for (i, src) in sources.iter().enumerate() {
+        list = list.child(match rune_mermaid::try_render(src, &style) {
+            Ok(drawn) => col().key(format!("diagram:{i}")).role("img").label(format!("Diagram {}", i + 1)).w_full().child(drawn),
+            Err(e) => col().key(format!("diagram-error:{i}")).w_full().padding(11.0).border(2.0, t.accent)
+                .child(text(format!("Diagram {}: {e}", i + 1)).font(t.body).color(t.accent).w_full().wrap()),
+        });
+    }
+    Some(col().key("diagram-pane").w(0.0).grow(1.0).min_w(0.0).h_full().border_sides([0.0, 0.0, 0.0, 2.0], t.ink_muted)
+        .child(row().w_full().h(33.0).px(11.0).items_center().child(text(if sources.len() == 1 { "DIAGRAM".to_string() } else { format!("{} DIAGRAMS", sources.len()) }).font(t.small).color(t.ink_muted)))
+        .child(col().key("diagram-scroll").w_full().grow(1.0).min_h(0.0).padding(11.0).scroll_xy().child(list).scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal())))
+}
+
 fn editor_panel(s: &State, t: &Theme) -> El {
     if let Some(asset) = &s.asset {
         return asset_panel(asset, t);
@@ -394,6 +421,16 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         .child(spacer())
         .child(wrap_toggle(s, t, true))
         .child(history_buttons(s, t));
+    let has_diagrams = markdown::is_diagram(&doc.name) || (markdown::is_markdown(&doc.name) && !markdown::mermaid_blocks(&doc.edit.text).is_empty());
+    let header = if has_diagrams {
+        let on = s.settings.diagrams;
+        header.child(el().key("diagrams").role("checkbox").label("Show diagrams").help("Draw the Mermaid diagrams of this text beside it").focusable(true).checked(on)
+            .h(27.0).px(8.0).center().border(2.0, t.ink).fill(if on { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Diagram").font(t.body).color(if on { t.paper } else { t.ink }))
+            .on_press(|s: &mut State| s.toggle_diagrams()))
+    } else {
+        header
+    };
     let header = if s.can_format() { header.child(beautify_button(t)) } else { header }.child(save);
     let field = unwrapped(s, text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink))
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
@@ -408,7 +445,12 @@ fn editor_panel(s: &State, t: &Theme) -> El {
     // Room under the last line, so the floating toolbar never hides it.
     let viewport = scroll_text(s, t, col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
         .child(col().w_full().padding(22.0).pb(if tools && s.editing { 88.0 } else { 22.0 }).child(field)));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(edit_area(s, t, tools, viewport));
+    // Diagrams draw beside the text they come from.
+    let area = match diagram_pane(doc, t).filter(|_| s.settings.diagrams) {
+        Some(pane) => row().w_full().grow(1.0).min_h(0.0).child(col().w(0.0).grow(1.0).min_w(0.0).h_full().child(edit_area(s, t, tools, viewport))).child(pane),
+        None => edit_area(s, t, tools, viewport),
+    };
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(area);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 

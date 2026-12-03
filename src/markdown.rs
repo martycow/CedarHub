@@ -96,6 +96,40 @@ fn push(out: &mut Vec<Decoration>, range: Range<usize>, kind: Kind) {
     }
 }
 
+/// Whether `name` is a Mermaid diagram file, by its extension.
+pub fn is_diagram(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mmd") || lower.ends_with(".mermaid")
+}
+
+/// The sources of the ```` ```mermaid ```` fenced blocks of a Markdown text, in order.
+pub fn mermaid_blocks(text: &str) -> Vec<String> {
+    let (mut out, mut open): (Vec<String>, Option<((u8, usize), bool, String)>) = (Vec::new(), None);
+    for line in text.lines() {
+        let body = line.trim_start();
+        match &mut open {
+            Some((f, mermaid, src)) => {
+                if fence_of(body).is_some_and(|(c, n)| c == f.0 && n >= f.1) && body.trim_matches(f.0 as char).trim().is_empty() {
+                    if *mermaid {
+                        out.push(std::mem::take(src));
+                    }
+                    open = None;
+                } else if *mermaid {
+                    src.push_str(line);
+                    src.push('\n');
+                }
+            }
+            None => {
+                if let Some(f) = fence_of(body) {
+                    let info = body.trim_start_matches(f.0 as char).trim().to_ascii_lowercase();
+                    open = Some((f, info == "mermaid", String::new()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The fence character and length when `s` (indent removed) opens or closes a code fence.
 fn fence_of(s: &str) -> Option<(u8, usize)> {
     let c = *s.as_bytes().first()?;
@@ -673,6 +707,13 @@ pub fn beautify(text: &str, caret: usize) -> Option<Change> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mermaid_blocks_are_found_and_other_fences_passed_over() {
+        let text = "# Doc\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n```rust\nfn a() {}\n```\n\n~~~ Mermaid\npie\n~~~\n```mermaid\nopen";
+        assert_eq!(mermaid_blocks(text), ["flowchart TD\n  A --> B\n", "pie\n"]);
+        assert!(is_diagram("Map.MMD") && is_diagram("a.mermaid") && !is_diagram("a.md"));
+    }
 
     /// Applies `f` to `text`, where `{` and `}` mark the selection (or `|` the caret), and
     /// returns the result marked the same way.
