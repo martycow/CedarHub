@@ -296,7 +296,7 @@ fn player_controls(t: &Theme, p: &rune::Player) -> El {
 }
 
 /// The viewer of a file that is not text: a picture, a sound, a video or a 3D model.
-fn asset_panel(a: &Asset, t: &Theme) -> El {
+fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
     let paper_button = |key: String, name: &str, help: &str| {
         el().key(key).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
             .h(27.0).min_w(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
@@ -358,9 +358,20 @@ fn asset_panel(a: &Asset, t: &Theme) -> El {
                     .child(el().grow(1.0).min_w(0.0).child(text(format!("Size {:.2} x {:.2} x {:.2}. Drag to turn.", size[0], size[1], size[2])).key("model-size").font(t.body).color(t.ink_muted).truncate()))
                     .child(outside()))
         }
-        AssetKind::Foreign => col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center()
-            .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap())
-            .child(outside()),
+        AssetKind::Foreign => {
+            let mut note = col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center()
+                .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap());
+            if s.blender_busy.is_some() {
+                note = note.child(text("Blender is converting a copy for the viewer...").key("asset-blender-busy").font(t.body).color(t.ink).w_full().wrap());
+            } else if s.can_preview_with_blender() {
+                note = note
+                    .child(text("Blender on this Mac can convert it for the viewer. It runs without a window, runs no scripts from the file and does not change the file.").font(t.body).color(t.ink_muted).w_full().wrap())
+                    .child(paper_button("asset-blender".to_string(), "Preview with Blender", "Run Blender without a window to show this model here").on_press(|s: &mut State| s.preview_with_blender()));
+            } else if crate::blender::converts(&a.name) {
+                note = note.child(text("With Blender installed, CedarHub could show it here.").font(t.body).color(t.ink_muted).w_full().wrap());
+            }
+            note.child(outside())
+        }
     };
     header = header.child(spacer()).child(text(crate::stats::size(a.bytes as u64)).font(t.body).color(t.ink_muted));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(body);
@@ -396,7 +407,7 @@ fn diagram_pane(doc: &crate::app::Doc, t: &Theme) -> Option<El> {
 
 fn editor_panel(s: &State, t: &Theme) -> El {
     if let Some(asset) = &s.asset {
-        return asset_panel(asset, t);
+        return asset_panel(s, asset, t);
     }
     let Some(doc) = &s.doc else {
         let hint = if s.root.is_some() { "Select a file in the project tree." } else { "Choose a project folder to start." };

@@ -421,6 +421,11 @@ pub struct State {
     /// The credential store API keys live in: the Keychain in the app, memory in headless runs.
     pub keys: Credentials,
     ai_reply: Latest<Result<String, String>>,
+    /// The Blender command, when one is installed. Tests put a stand-in here.
+    pub blender: Option<PathBuf>,
+    /// The model Blender is converting for the viewer now.
+    pub blender_busy: Option<PathBuf>,
+    blender_reply: Latest<(PathBuf, Result<Vec<u8>, String>)>,
     key_reply: Latest<KeyState>,
     /// Settings fields: the model of the chosen provider, the LM Studio address, a new API key.
     pub model_edit: TextEdit,
@@ -513,6 +518,9 @@ impl State {
             ai_runner: ai::run,
             keys: Credentials::system(),
             ai_reply: Latest::default(),
+            blender: crate::blender::find(),
+            blender_busy: None,
+            blender_reply: Latest::default(),
             key_reply: Latest::default(),
             model_edit: TextEdit::new(""),
             lm_url_edit: TextEdit::new(""),
@@ -719,6 +727,8 @@ impl State {
     }
 
     fn show_asset(&mut self, asset: Asset) {
+        self.blender_busy = None;
+        self.blender_reply.cancel();
         self.asset = Some(asset);
         self.doc = None;
         self.inline.borrow_mut().clear();
@@ -799,6 +809,30 @@ impl State {
     }
 
     /// Opens the shown file in the application macOS has for it (Blender for a .blend).
+    /// Whether the open model can be converted for the viewer by the Blender found on this Mac.
+    pub fn can_preview_with_blender(&self) -> bool {
+        self.blender.is_some() && self.asset.as_ref().is_some_and(|a| matches!(a.kind, AssetKind::Foreign) && crate::blender::converts(&a.name))
+    }
+
+    /// Asks Blender (no window, no scripts from the file) for a GLB of the open model and shows
+    /// it when it arrives. Only ever started by its button.
+    pub fn preview_with_blender(&mut self) {
+        if !self.can_preview_with_blender() || self.blender_busy.is_some() {
+            return;
+        }
+        let (Some(root), Some(blender), Some(rel)) = (self.root.clone(), self.blender.clone(), self.asset.as_ref().map(|a| a.rel.clone())) else { return };
+        let src = match root.file_path(&rel) {
+            Ok(path) => path,
+            Err(e) => return self.error(e),
+        };
+        self.notice = None;
+        self.blender_busy = Some(rel.clone());
+        self.blender_reply.request((blender, src, rel), |(blender, src, rel)| {
+            let reply = crate::blender::convert(&blender, &src, MAX_MODEL_BYTES);
+            (rel, reply)
+        });
+    }
+
     pub fn open_outside(&mut self, tx: &mut Tx) {
         let (Some(root), Some(rel)) = (self.root.clone(), self.asset.as_ref().map(|a| a.rel.clone())) else { return };
         match root.file_path(&rel) {
@@ -1966,6 +2000,7 @@ impl State {
         // Thumbnails finish decoding in the background and then ask for a redraw.
         self.images = ImageCache::new(waker.clone());
         self.ai_reply.set_waker(waker.clone());
+        self.blender_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
     }
@@ -1987,6 +2022,23 @@ impl State {
                         job.stage = AiStage::Done;
                     }
                     Err(e) => job.stage = AiStage::Failed(e),
+                }
+            }
+            changed = true;
+        }
+        if let Some((rel, reply)) = self.blender_reply.take() {
+            // The reply is for the model that is still open; anything else is dropped.
+            if self.blender_busy.take().as_ref() == Some(&rel) && self.asset.as_ref().is_some_and(|a| a.rel == rel) {
+                match reply.and_then(|glb| model::parse("preview.glb", &glb, &|_| None)) {
+                    Ok(mesh) => {
+                        let view = ModelView { mesh, view: model::View::default(), pixels: Pixels::new() };
+                        view.draw();
+                        if let Some(asset) = self.asset.as_mut() {
+                            asset.kind = AssetKind::Model(Box::new(view));
+                        }
+                        self.notice = Some(Notice::Info("Shown through Blender. The file itself was only read.".to_string()));
+                    }
+                    Err(e) => self.error(format!("Cannot preview {}: {e}", rel.display())),
                 }
             }
             changed = true;

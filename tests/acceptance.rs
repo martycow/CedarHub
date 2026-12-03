@@ -1761,3 +1761,67 @@ fn statistics_show_a_unity_project_and_leave_its_generated_folders_out() {
     assert!(files.heaviest.iter().all(|(rel, _)| !rel.starts_with("Game/Library")));
     assert!(!game.join(".cedarhub").exists() && fs::read_dir(&game).unwrap().count() == 3, "nothing is written into the Unity project");
 }
+
+/// The smallest GLB: one triangle.
+fn triangle_glb() -> Vec<u8> {
+    let mut json = br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]}"#.to_vec();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let bin: Vec<u8> = [0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut out = b"glTF".to_vec();
+    out.extend(2u32.to_le_bytes());
+    out.extend((12 + 8 + json.len() as u32 + 8 + bin.len() as u32).to_le_bytes());
+    out.extend((json.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(&json);
+    out.extend((bin.len() as u32).to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(&bin);
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn a_blender_file_is_shown_only_after_the_button_and_is_never_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = fixture();
+    // A stand-in for Blender: it writes a ready GLB to the last path it is given.
+    let (glb, fake) = (f.tmp.path().join("tri.glb"), f.tmp.path().join("blender"));
+    fs::write(&glb, triangle_glb()).unwrap();
+    fs::write(&fake, format!("#!/bin/sh\nfor a; do out=$a; done\ncp '{}' \"$out\"\n", glb.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(f.root().join("notes/hero.blend"), "BLENDER").unwrap();
+    fs::write(f.root().join("notes/old.dae"), "<COLLADA/>").unwrap();
+    f.rt.update(|s, _| s.blender = Some(fake.clone()));
+    f.click_path("notes");
+
+    // Collada is not offered: Blender 5 does not read it.
+    f.click_path("notes/old.dae");
+    assert!(f.rt.find("asset-foreign").is_some() && f.rt.find("asset-blender").is_none());
+
+    f.click_path("notes/hero.blend");
+    assert!(f.rt.find("asset-blender").is_some());
+    assert!(f.rt.state.blender_busy.is_none(), "opening the file starts nothing");
+    f.click("asset-blender");
+    assert_eq!(f.rt.state.blender_busy.as_deref(), Some(Path::new("notes/hero.blend")));
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        f.rt.update(|s, _| { s.poll(); });
+        f.rt.frame(0.0);
+        if f.rt.state.blender_busy.is_none() {
+            break;
+        }
+    }
+    assert_eq!(f.error(), None);
+    assert!(f.rt.find("model-view").is_some(), "the converted model is in the viewer");
+    assert_eq!(f.disk("notes/hero.blend"), "BLENDER", "the source is only read");
+    let names: Vec<_> = fs::read_dir(f.root().join("notes")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(names.len(), 3, "nothing is written beside it: {names:?}");
+
+    // With no Blender, the button is not there.
+    f.rt.update(|s, _| s.blender = None);
+    f.click_path("notes/old.dae");
+    f.click_path("notes/hero.blend");
+    assert!(f.rt.find("asset-blender").is_none() && f.rt.find("asset-open-outside").is_some());
+}
