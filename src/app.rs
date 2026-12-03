@@ -255,6 +255,8 @@ pub enum Prompt {
     Ai,
     /// The block presets: pick one, add its blocks, or save the project's blocks as one.
     Presets,
+    /// The Unity editor's tools in [`State::unity_editor`]: connect, pick, confirm, read the answer.
+    UnityEditor,
     /// Waits for Delete or Cancel before deleting these gallery files.
     DeleteMany(Vec<PathBuf>),
     /// Waits for a rule in [`State::batch_rule`] to rename these gallery files by.
@@ -355,6 +357,38 @@ impl GenJob {
 
 /// The folder generated media is saved into, in the project root.
 pub const GENERATED_DIR: &str = "generated";
+
+/// Where the Unity editor dialog stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnityStage {
+    /// Nothing is started yet; waits for Connect.
+    Idle,
+    /// The relay is asked for the editor's tools.
+    Listing,
+    /// The tools are listed; one can be picked and its arguments written.
+    Ready,
+    /// Run was pressed: the tool and its arguments are shown, and nothing runs before "Run in Unity".
+    Confirm,
+    Running,
+    /// The answer is in `result`.
+    Done,
+    Failed(String),
+}
+
+/// The Unity editor dialog: the tools the editor offers and the one being run.
+pub struct UnityEditor {
+    pub stage: UnityStage,
+    pub tools: Vec<crate::mcp_client::Tool>,
+    pub picked: Option<usize>,
+    /// The arguments of the picked tool, as JSON text.
+    pub arguments: TextEdit,
+    pub error: Option<String>,
+    pub result: TextEdit,
+}
+
+/// How the editor's tools are listed and run; tests put functions of their own here.
+pub type UnityLister = fn(&str, &Path) -> Result<Vec<crate::mcp_client::Tool>, String>;
+pub type UnityCaller = fn(&str, &Path, &str, &serde_json::Value) -> Result<String, String>;
 
 /// Where the model list of the chosen provider stands in the settings dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -504,6 +538,12 @@ pub struct State {
     pub batch_error: Option<String>,
     /// Settings: the command of the Blender MCP server.
     pub blender_mcp_edit: TextEdit,
+    pub unity_mcp_edit: TextEdit,
+    pub unity_editor: Option<UnityEditor>,
+    pub unity_lister: UnityLister,
+    pub unity_caller: UnityCaller,
+    unity_tools_reply: Latest<Result<Vec<crate::mcp_client::Tool>, String>>,
+    unity_call_reply: Latest<Result<String, String>>,
     /// The model being imported into the running Blender now.
     pub to_blender_busy: Option<PathBuf>,
     to_blender_reply: Latest<Result<String, String>>,
@@ -627,6 +667,12 @@ impl State {
             batch_rule: TextEdit::new(""),
             batch_error: None,
             blender_mcp_edit: TextEdit::new(""),
+            unity_mcp_edit: TextEdit::new(""),
+            unity_editor: None,
+            unity_lister: crate::unity::editor_tools,
+            unity_caller: crate::unity::editor_call,
+            unity_tools_reply: Latest::default(),
+            unity_call_reply: Latest::default(),
             to_blender_busy: None,
             to_blender_reply: Latest::default(),
             to_blender_runner: crate::blender::import_into_scene,
@@ -1088,6 +1134,12 @@ impl State {
             // A request on its way is dropped: its reply never lands.
             self.ai_reply.cancel();
             self.ai_job = None;
+        }
+        if self.prompt == Some(Prompt::UnityEditor) {
+            // A call on its way is not stopped in Unity, but its answer is dropped here.
+            self.unity_tools_reply.cancel();
+            self.unity_call_reply.cancel();
+            self.unity_editor = None;
         }
         if self.prompt == Some(Prompt::Generate) {
             // The same for a generation; what came back and was not saved is dropped.
@@ -2472,6 +2524,8 @@ impl State {
         self.blender_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
+        self.unity_tools_reply.set_waker(waker.clone());
+        self.unity_call_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
     }
 
@@ -2488,6 +2542,31 @@ impl State {
             if self.settings_open && self.key_state == KeyState::Stored && self.model_lists[provider.index()].is_empty() && self.models_state == ModelsState::Idle {
                 self.load_models();
             }
+        }
+        if let Some(reply) = self.unity_tools_reply.take() {
+            if let Some(job) = self.unity_editor.as_mut().filter(|j| j.stage == UnityStage::Listing) {
+                match reply {
+                    Ok(tools) => {
+                        job.tools = tools;
+                        job.picked = None;
+                        job.stage = UnityStage::Ready;
+                    }
+                    Err(e) => job.stage = UnityStage::Failed(e),
+                }
+            }
+            changed = true;
+        }
+        if let Some(reply) = self.unity_call_reply.take() {
+            if let Some(job) = self.unity_editor.as_mut().filter(|j| j.stage == UnityStage::Running) {
+                match reply {
+                    Ok(text) => {
+                        job.result = TextEdit::new(if text.trim().is_empty() { "(the tool answered nothing)" } else { text.trim_end() });
+                        job.stage = UnityStage::Done;
+                    }
+                    Err(e) => job.stage = UnityStage::Failed(e),
+                }
+            }
+            changed = true;
         }
         if let Some((provider, reply)) = self.models_reply.take() {
             if provider == self.settings.ai_provider {
@@ -2659,6 +2738,7 @@ impl State {
         self.model_edit = TextEdit::new(&self.settings.ai_models[provider.index()]);
         self.lm_url_edit = TextEdit::new(&self.settings.lm_studio_url);
         self.blender_mcp_edit = TextEdit::new(&self.settings.blender_mcp);
+        self.unity_mcp_edit = TextEdit::new(&self.settings.unity_mcp);
         self.key_edit = TextEdit::new("").secure();
         self.key_state = KeyState::Unknown;
         self.models_reply.cancel();
@@ -2674,6 +2754,7 @@ impl State {
         self.settings.lm_studio_url = if url.is_empty() { ai::LM_STUDIO_URL.to_string() } else { url.to_string() };
         let command = self.blender_mcp_edit.text.trim();
         self.settings.blender_mcp = if command.is_empty() { crate::blender::MCP_COMMAND.to_string() } else { command.to_string() };
+        self.settings.unity_mcp = self.unity_mcp_edit.text.trim().to_string();
         if self.settings != before {
             self.persist_settings();
         }
@@ -2832,6 +2913,81 @@ impl State {
         self.to_blender_busy = Some(rel);
         let runner = self.to_blender_runner;
         self.to_blender_reply.request((self.settings.blender_mcp.clone(), src), move |(command, src)| runner(&command, &src));
+    }
+
+    // ── The Unity editor, through its MCP relay: every run is confirmed ─────────────────────
+
+    /// The Unity project folder of the open root, as a full path.
+    pub fn unity_project_path(&self) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let (dir, _) = crate::unity::locate(root)?;
+        Some(root.path().join(dir))
+    }
+
+    /// Opens the Unity editor dialog. Nothing is started before [`State::unity_connect`].
+    pub fn open_unity_editor(&mut self) {
+        if self.prompt.is_some() || self.game_dirs.is_empty() {
+            return;
+        }
+        self.unity_editor = Some(UnityEditor { stage: UnityStage::Idle, tools: Vec::new(), picked: None, arguments: TextEdit::new("{}"), error: None, result: TextEdit::new("") });
+        self.prompt = Some(Prompt::UnityEditor);
+    }
+
+    /// Starts the relay and asks the running editor for its tools. Nothing in Unity changes.
+    pub fn unity_connect(&mut self) {
+        let Some(project) = self.unity_project_path() else { return };
+        let Some(job) = self.unity_editor.as_mut().filter(|j| !matches!(j.stage, UnityStage::Listing | UnityStage::Running)) else { return };
+        job.stage = UnityStage::Listing;
+        job.error = None;
+        let lister = self.unity_lister;
+        self.unity_tools_reply.request((self.settings.unity_mcp.clone(), project), move |(command, project)| lister(&command, &project));
+    }
+
+    /// Picks a tool and fills the arguments field from its schema.
+    pub fn unity_pick(&mut self, at: usize) {
+        let Some(job) = self.unity_editor.as_mut().filter(|j| matches!(j.stage, UnityStage::Ready | UnityStage::Done | UnityStage::Failed(_))) else { return };
+        let Some(tool) = job.tools.get(at) else { return };
+        job.arguments = TextEdit::new(crate::unity::arguments_template(&tool.schema));
+        job.picked = Some(at);
+        job.error = None;
+        job.stage = UnityStage::Ready;
+    }
+
+    /// Run: checks the arguments and shows what would run. Nothing runs yet.
+    pub fn unity_ask_run(&mut self) {
+        let Some(job) = self.unity_editor.as_mut().filter(|j| j.stage == UnityStage::Ready && j.picked.is_some()) else { return };
+        match crate::unity::parse_arguments(&job.arguments.text) {
+            Ok(_) => {
+                job.error = None;
+                job.stage = UnityStage::Confirm;
+            }
+            Err(e) => job.error = Some(e),
+        }
+    }
+
+    /// Back from the confirmation, the answer or an error to the tool list.
+    pub fn unity_back(&mut self) {
+        if let Some(job) = self.unity_editor.as_mut().filter(|j| matches!(j.stage, UnityStage::Confirm | UnityStage::Done | UnityStage::Failed(_))) {
+            job.stage = if job.tools.is_empty() { UnityStage::Idle } else { UnityStage::Ready };
+        }
+    }
+
+    /// "Run in Unity": runs the confirmed tool in the editor.
+    pub fn unity_run(&mut self) {
+        let Some(project) = self.unity_project_path() else { return };
+        let Some(job) = self.unity_editor.as_mut().filter(|j| j.stage == UnityStage::Confirm) else { return };
+        let Some(tool) = job.picked.and_then(|at| job.tools.get(at)).map(|t| t.name.clone()) else { return };
+        let arguments = match crate::unity::parse_arguments(&job.arguments.text) {
+            Ok(arguments) => arguments,
+            Err(e) => {
+                job.error = Some(e);
+                job.stage = UnityStage::Ready;
+                return;
+            }
+        };
+        job.stage = UnityStage::Running;
+        let caller = self.unity_caller;
+        self.unity_call_reply.request((self.settings.unity_mcp.clone(), project, tool, arguments), move |(command, project, tool, arguments)| caller(&command, &project, &tool, &arguments));
     }
 
     // ── Media generation: a picture or a sound from a prompt ────────────────────────────────

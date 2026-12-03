@@ -91,6 +91,9 @@ fn fixture() -> Fixture {
         .headless_runtime(cedarhub::WINDOW_SIZE, Env::new(true, 2.0));
     // No test reaches a real provider: a model list comes from a stand-in or not at all.
     rt.state.models_runner = |_, _, _| Err("no network in tests".to_string());
+    // Nor the real Unity relay.
+    rt.state.unity_lister = |_, _| Err("no Unity in tests".to_string());
+    rt.state.unity_caller = |_, _, _, _| Err("no Unity in tests".to_string());
     rt.frame(0.0);
     Fixture { tmp, rt }
 }
@@ -2183,4 +2186,72 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     assert_eq!(imports.len(), 1);
     assert!(imports[0].0 == "uvx mcp-for-blender" && imports[0].1.ends_with("generated/a-rusty-lamp.glb"));
     assert_eq!(f.error(), None);
+}
+
+#[test]
+fn a_unity_editor_tool_runs_only_after_connect_and_a_confirmation() {
+    use cedarhub::app::UnityStage;
+    use cedarhub::mcp_client::Tool;
+    static LISTED: AtomicUsize = AtomicUsize::new(0);
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    fn list(command: &str, project: &Path) -> Result<Vec<Tool>, String> {
+        LISTED.fetch_add(1, Ordering::SeqCst);
+        assert!(command.is_empty() && project.ends_with("project/Game"), "{}", project.display());
+        Ok(vec![
+            Tool { name: "scene_info".to_string(), description: "Reads the open scene".to_string(), schema: serde_json::Value::Null, read_only: true },
+            Tool { name: "create_object".to_string(), description: "Adds a GameObject".to_string(), schema: serde_json::json!({ "properties": { "name": { "type": "string" }, "parent": { "type": "string" } }, "required": ["name"] }), read_only: false },
+        ])
+    }
+    fn call(_: &str, _: &Path, tool: &str, arguments: &serde_json::Value) -> Result<String, String> {
+        RAN.fetch_add(1, Ordering::SeqCst);
+        assert_eq!((tool, arguments), ("create_object", &serde_json::json!({ "name": "Lamp" })));
+        Ok("Created Lamp".to_string())
+    }
+    let mut f = fixture();
+    assert!(f.rt.find("unity-editor").is_none(), "no button without a Unity project");
+    let game = f.root().join("Game");
+    fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    let root = f.root().to_path_buf();
+    f.rt.update(move |s, _| s.set_root(&root));
+    f.rt.state.unity_lister = list;
+    f.rt.state.unity_caller = call;
+    f.rt.frame(0.0);
+
+    // Opening the dialog starts nothing.
+    f.click("unity-editor");
+    assert_eq!(f.rt.state.unity_editor.as_ref().unwrap().stage, UnityStage::Idle);
+    assert_eq!(LISTED.load(Ordering::SeqCst), 0);
+    f.click("unity-connect");
+    f.settle("the tools", |s| s.unity_editor.as_ref().is_some_and(|j| j.stage == UnityStage::Ready));
+    assert_eq!((LISTED.load(Ordering::SeqCst), RAN.load(Ordering::SeqCst)), (1, 0));
+    f.rt.frame(0.0);
+
+    // Picking a tool fills its required arguments; bad JSON goes nowhere.
+    f.click("unity-tool:create_object");
+    assert_eq!(f.rt.state.unity_editor.as_ref().unwrap().arguments.text, "{\n  \"name\": \"\"\n}");
+    f.rt.update(|s, _| s.unity_editor.as_mut().unwrap().arguments = rune::TextEdit::new("{name}"));
+    f.rt.frame(0.0);
+    f.click("unity-ask-run");
+    assert!(f.rt.find("unity-error").is_some());
+    assert_eq!(f.rt.state.unity_editor.as_ref().unwrap().stage, UnityStage::Ready);
+    f.rt.update(|s, _| s.unity_editor.as_mut().unwrap().arguments = rune::TextEdit::new("{\"name\": \"Lamp\"}"));
+    f.rt.frame(0.0);
+
+    // Run only shows what would run; Back leaves Unity alone.
+    f.click("unity-ask-run");
+    assert!(f.rt.find("unity-warning").is_some() && f.rt.find("unity-run").is_some());
+    assert_eq!(RAN.load(Ordering::SeqCst), 0);
+    f.click("unity-back");
+    assert_eq!(RAN.load(Ordering::SeqCst), 0);
+    f.click("unity-ask-run");
+    f.click("unity-run");
+    f.settle("the answer", |s| s.unity_editor.as_ref().is_some_and(|j| j.stage == UnityStage::Done));
+    assert_eq!(RAN.load(Ordering::SeqCst), 1);
+    assert_eq!(f.rt.state.unity_editor.as_ref().unwrap().result.text, "Created Lamp");
+    f.rt.frame(0.0);
+    assert!(f.rt.find("unity-result").is_some());
+    f.click("prompt-cancel");
+    assert!(f.rt.state.unity_editor.is_none() && f.rt.state.prompt.is_none());
+    assert!(!game.join("Assets").exists(), "CedarHub itself writes nothing into the Unity project");
 }

@@ -38,6 +38,17 @@ pub fn command(line: &str) -> Result<(PathBuf, Vec<String>), String> {
     Ok((found.ok_or(format!("The command {program} was not found."))?, words.collect()))
 }
 
+/// A tool as the server lists it. All of it is the server's own words: text to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    /// The JSON Schema of its arguments.
+    pub schema: Value,
+    /// The server says the tool changes nothing (`readOnlyHint`). A hint, not a promise.
+    pub read_only: bool,
+}
+
 pub struct Client {
     child: Child,
     stdin: ChildStdin,
@@ -109,6 +120,29 @@ impl Client {
         }
     }
 
+    /// The tools the server offers. A server that gets its tools from another program (the Unity
+    /// relay gets them from the editor) can list none at first, so an empty list is asked for
+    /// again until `wait` has passed.
+    pub fn tools(&mut self, wait: Duration) -> Result<Vec<Tool>, String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let result = self.request("tools/list", json!({}), Duration::from_secs(30))?;
+            let tools: Vec<Tool> = result["tools"].as_array().into_iter().flatten()
+                .filter_map(|t| Some(Tool {
+                    name: t["name"].as_str().filter(|n| !n.is_empty())?.to_string(),
+                    description: t["description"].as_str().unwrap_or_default().to_string(),
+                    schema: t.get("inputSchema").cloned().unwrap_or(Value::Null),
+                    read_only: t["annotations"]["readOnlyHint"] == true,
+                }))
+                .take(500)
+                .collect();
+            if !tools.is_empty() || Instant::now() >= deadline {
+                return Ok(tools);
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
     /// Calls one tool and returns the text it answered. A tool error is an `Err` with its text.
     pub fn call(&mut self, tool: &str, arguments: Value, timeout: Duration) -> Result<String, String> {
         let result = self.request("tools/call", json!({ "name": tool, "arguments": arguments }), timeout)?;
@@ -160,6 +194,21 @@ pub(crate) mod tests {
         assert_eq!(client.call("b", json!({}), wait).unwrap_err(), "no Blender");
         assert_eq!(client.call("c", json!({}), wait).unwrap_err(), "The MCP server refused tools/call: Unknown tool");
         assert!(client.call("d", json!({}), Duration::from_millis(200)).unwrap_err().contains("did not answer"));
+    }
+
+    #[test]
+    fn tools_are_listed_again_while_the_server_has_none_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = fake_server(tmp.path(), &[
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}"#,
+            "",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"scene_info","description":"Reads the scene","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"create_object"},{"description":"no name"}]}}"#,
+        ]);
+        let mut client = Client::start(&server, &[]).unwrap();
+        let tools = client.tools(Duration::from_secs(5)).unwrap();
+        assert_eq!(tools.iter().map(|t| (t.name.as_str(), t.read_only)).collect::<Vec<_>>(), [("scene_info", true), ("create_object", false)]);
+        assert_eq!(tools[0].description, "Reads the scene");
     }
 
     #[test]

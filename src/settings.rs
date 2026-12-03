@@ -93,6 +93,8 @@ pub struct Settings {
     pub diagrams: bool,
     /// The command that starts the Blender MCP server.
     pub blender_mcp: String,
+    /// The command that starts the Unity MCP relay; empty means the relay Unity installed.
+    pub unity_mcp: String,
 }
 
 /// The settings key of a provider's model.
@@ -115,6 +117,7 @@ impl Default for Settings {
             chat_open: false,
             diagrams: true,
             blender_mcp: crate::blender::MCP_COMMAND.to_string(),
+            unity_mcp: String::new(),
         }
     }
 }
@@ -182,6 +185,7 @@ impl Settings {
                 "ai_chat" => s.chat_open = value == "on",
                 "diagrams" => s.diagrams = value != "off",
                 "blender_mcp" if !value.trim().is_empty() => s.blender_mcp = value.trim().to_string(),
+                "unity_mcp" => s.unity_mcp = value.trim().to_string(),
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
                 key => {
@@ -204,7 +208,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -230,6 +234,9 @@ impl Settings {
         }
         if self.lm_studio_url != LM_STUDIO_URL {
             lines.push(format!("lm_studio_url = {}", quote(&self.lm_studio_url)));
+        }
+        if !self.unity_mcp.is_empty() {
+            lines.push(format!("unity_mcp = {}", quote(&self.unity_mcp)));
         }
         if self.blender_mcp != crate::blender::MCP_COMMAND {
             lines.push(format!("blender_mcp = {}", quote(&self.blender_mcp)));

@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::workspace::Root;
 
@@ -166,6 +167,101 @@ pub fn summary(p: &Project) -> String {
     out
 }
 
+// ── The Unity Editor, through its own MCP relay ─────────────────────────────────────────────
+
+/// Where Unity installs its relay on macOS, below the home folder.
+const RELAY: &str = ".unity/relay/relay_mac_arm64.app/Contents/MacOS/relay_mac_arm64";
+/// How long the relay may take to get the editor's tools after it starts.
+const TOOLS_WAIT: Duration = Duration::from_secs(8);
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// A tool answer longer than this is cut for showing.
+pub const MAX_ANSWER_CHARS: usize = 64 * 1024;
+
+/// The relay command when the settings hold none: the installed relay, in MCP mode.
+pub fn relay_command() -> Option<String> {
+    let relay = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?).join(RELAY);
+    relay.is_file().then(|| format!("{} --mcp", relay.display()))
+}
+
+/// The program and arguments that start the relay for the Unity project at `project`.
+/// `command` is the user's setting; empty means the installed relay.
+fn relay(command: &str, project: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    let line = match command.trim() {
+        "" => relay_command().ok_or("The Unity MCP relay was not found in ~/.unity/relay. Install the Unity AI Assistant package and start MCP in the editor, or set the relay command in Settings.")?,
+        line => line.to_string(),
+    };
+    let (program, mut args) = crate::mcp_client::command(&line)?;
+    if !args.iter().any(|a| a == "--project-path") {
+        // Its own argument, so a path with spaces stays one word.
+        args.extend(["--project-path".to_string(), project.display().to_string()]);
+    }
+    Ok((program, args))
+}
+
+const NO_EDITOR: &str = "The Unity editor offers no tools. Open this project in Unity, start its MCP server (the AI Assistant package) and approve CedarHub there, then try again.";
+
+/// Asks the running Unity editor which tools it offers. Blocks; nothing in Unity changes.
+pub fn editor_tools(command: &str, project: &Path) -> Result<Vec<crate::mcp_client::Tool>, String> {
+    let (program, args) = relay(command, project)?;
+    let mut client = crate::mcp_client::Client::start(&program, &args)?;
+    let tools = client.tools(TOOLS_WAIT)?;
+    if tools.is_empty() { Err(NO_EDITOR.to_string()) } else { Ok(tools) }
+}
+
+/// Runs one tool of the running Unity editor with `arguments` and returns what it answered.
+/// Blocks. The answer is text to show, never something to run.
+pub fn editor_call(command: &str, project: &Path, tool: &str, arguments: &serde_json::Value) -> Result<String, String> {
+    let (program, args) = relay(command, project)?;
+    let mut client = crate::mcp_client::Client::start(&program, &args)?;
+    // The relay knows the tool only once the editor has handed its list over.
+    if !client.tools(TOOLS_WAIT)?.iter().any(|t| t.name == tool) {
+        return Err(format!("The Unity editor does not offer the tool {tool} now. Connect again."));
+    }
+    let cut = |text: String| match text.char_indices().nth(MAX_ANSWER_CHARS) {
+        Some((at, _)) => format!("{}\n(cut: the answer is longer)", &text[..at]),
+        None => text,
+    };
+    client.call(tool, arguments.clone(), CALL_TIMEOUT).map(cut).map_err(cut)
+}
+
+/// The arguments a user typed for a tool: they must be one JSON object.
+pub fn parse_arguments(text: &str) -> Result<serde_json::Value, String> {
+    let text = if text.trim().is_empty() { "{}" } else { text };
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.is_object() => Ok(v),
+        Ok(_) => Err("The arguments must be one JSON object: { ... }".to_string()),
+        Err(e) => Err(format!("The arguments are not JSON: {e}")),
+    }
+}
+
+/// A starting text for a tool's arguments: its required properties with empty values of
+/// their types, and the other properties named below as a reminder.
+pub fn arguments_template(schema: &serde_json::Value) -> String {
+    use serde_json::{Map, Value, json};
+    let props = schema["properties"].as_object().cloned().unwrap_or_default();
+    let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut out = Map::new();
+    for name in &required {
+        let p = &props.get(*name).cloned().unwrap_or(Value::Null);
+        let kind = p["type"].as_str().or_else(|| p["type"][0].as_str()).unwrap_or("string");
+        let value = p.get("default").cloned().or_else(|| p["enum"].get(0).cloned()).unwrap_or(match kind {
+            "number" | "integer" => json!(0),
+            "boolean" => json!(false),
+            "array" => json!([]),
+            "object" => json!({}),
+            _ => json!(""),
+        });
+        out.insert(name.to_string(), value);
+    }
+    serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// The properties of a tool's arguments that are not required, for the hint under the field.
+pub fn optional_arguments(schema: &serde_json::Value) -> Vec<String> {
+    let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).filter(|k| !required.contains(&k.as_str())).take(24).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +304,39 @@ mod tests {
         let root = Root::open(tmp.path()).unwrap();
         assert_eq!(read(&root), None);
         assert!(generated(&root).is_empty());
+    }
+
+    #[test]
+    fn tool_arguments_start_from_the_schema_and_must_be_an_object() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" }, "count": { "type": "integer" }, "mode": { "enum": ["add", "replace"] }, "deep": { "type": "boolean" } },
+            "required": ["name", "count", "mode"],
+        });
+        let template: serde_json::Value = serde_json::from_str(&arguments_template(&schema)).unwrap();
+        assert_eq!(template, serde_json::json!({ "name": "", "count": 0, "mode": "add" }));
+        assert_eq!(optional_arguments(&schema), ["deep"]);
+        assert_eq!(arguments_template(&serde_json::Value::Null), "{}");
+        assert_eq!(parse_arguments("  ").unwrap(), serde_json::json!({}));
+        assert!(parse_arguments("[1]").unwrap_err().contains("one JSON object"));
+        assert!(parse_arguments("{name: 1}").unwrap_err().contains("not JSON"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_editor_is_reached_through_the_relay_command_with_the_project_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::mcp_client::tests::fake_server(tmp.path(), &[
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}"#,
+            "",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"scene_info","annotations":{"readOnlyHint":true}}]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Dock, 12 objects"}]}}"#,
+        ]);
+        let command = server.display().to_string();
+        let project = tmp.path().join("My Game");
+        let (_, args) = relay(&command, &project).unwrap();
+        assert_eq!(args, ["--project-path".to_string(), project.display().to_string()], "the path is one argument");
+        assert_eq!(editor_call(&command, &project, "scene_info", &serde_json::json!({})).unwrap(), "Dock, 12 objects");
+        assert!(editor_call(&command, &project, "delete_all", &serde_json::json!({})).unwrap_err().contains("does not offer"));
     }
 }

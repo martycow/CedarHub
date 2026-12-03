@@ -58,6 +58,12 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(text(project).font(t.body).color(t.text))
         .child(icon(icons::CHEVRON_DOWN, (5.0, 3.0), 2.0, t.text))
         .on_press_tx(|s: &mut State, tx| s.request(Intent::ChooseRoot, tx));
+    let unity = (!s.game_dirs.is_empty()).then(|| el().key("unity-editor").role("button").label("Unity editor").focusable(true)
+        .help("Run a tool of the running Unity editor through its MCP relay. Each run is confirmed first.")
+        .h(33.0).px(11.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected)
+        .focus_ring(2.0, 2.0, t.focus)
+        .child(text("Unity").font(t.body).color(t.text))
+        .on_press(|s: &mut State| s.open_unity_editor()));
     let settings = el().key("settings").role("button").label("Settings").focusable(true)
         .h(33.0).px(11.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected)
         .focus_ring(2.0, 2.0, t.focus)
@@ -74,6 +80,7 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(divider(t.line_dim, 22.0))
         .child(project)
         .child(spacer())
+        .children(unity)
         .child(el().key("chat-toggle").role("button").label("AI chat").focusable(true).checked(s.settings.chat_open)
             .help(if s.settings.chat_open { "Hide the AI chat" } else { "Show the AI chat beside the work" })
             .h(33.0).px(11.0).center().border(2.0, if s.settings.chat_open { t.muted } else { t.line_dim })
@@ -787,9 +794,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Presets {
         return presets_dialog(s, t);
     }
+    if *prompt == Prompt::UnityEditor {
+        return unity_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate | Prompt::Presets => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -1062,6 +1072,8 @@ fn sound_key_settings(s: &State, t: &Theme) -> El {
             .child(button(t, "sound-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_sound_key())))
         .child(col().w_full().gap(8.0).child(text("Blender MCP server command").font(t.body).color(t.text))
             .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
+        .child(col().w_full().gap(8.0).child(text("Unity MCP relay command").font(t.body).color(t.text))
+            .child(in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
         .child(text("Pictures are generated with the OpenAI key above (Images API), sounds with this key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in the macOS Keychain, and a prompt is sent only when you press Send.").font(t.body).color(t.muted).w_full().wrap())
 }
 
@@ -1239,7 +1251,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(card("settings-editor", "Editor", "Texts and Markdown", editor)))
         .child(col().grow(1.0).min_w(0.0).gap(22.0)
             .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
-            .child(card("settings-generation", "Generation", "Pictures, sounds and 3D models", sound_key_settings(s, t))));
+            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", sound_key_settings(s, t))));
     // The cards can grow past the window, so they scroll between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Settings").font(t.heading).color(t.title))
@@ -1250,6 +1262,103 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// The Unity editor dialog: connect, pick a tool, write its arguments, confirm, read the answer.
+fn unity_dialog(s: &State, t: &Theme) -> El {
+    use crate::app::UnityStage;
+    let Some(job) = &s.unity_editor else { return el() };
+    let close = || button(t, "prompt-cancel", "Close", false, false).on_press(|s: &mut State| s.prompt_cancel());
+    let picked = job.picked.and_then(|at| job.tools.get(at));
+    let mut inner = col().w_full().padding(22.0).gap(16.0)
+        .child(text("Unity editor").font(t.heading).color(t.title))
+        .child(text("CedarHub starts the Unity MCP relay, which talks to the Unity editor open on this project. The tools are the editor's own. A tool runs only after you confirm it, and what it does is done in Unity: undo it there.").font(t.body).color(t.muted).w_full().wrap());
+    let boxed = |key: &str, label: &str, edit: &rune::TextEdit, h: f32, editable: bool| {
+        let field = text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45));
+        let field = if editable { field.on_edit(|s: &mut State| { let job = s.unity_editor.as_mut().expect("the dialog is open"); job.error = None; &mut job.arguments }) } else { field.read_only(true) };
+        col().key(format!("{key}-scroll")).w_full().h(h).padding(11.0).fill(t.paper).border(2.0, t.ink)
+            .scroll(ScrollSpec { stick_bottom: false }).child(field).scroll_bar_styled(bars(t, true))
+    };
+    match &job.stage {
+        UnityStage::Idle | UnityStage::Listing => {
+            let waiting = job.stage == UnityStage::Listing;
+            inner = inner
+                .child(text(if waiting { "Asking the editor for its tools..." } else { "Nothing is started yet. Unity must be open on this project with its MCP server on; the first time, Unity asks you to approve CedarHub." })
+                    .key("unity-note").font(t.body).color(t.text).w_full().wrap())
+                .child(row().w_full().gap(16.0).child(close()).child(spacer())
+                    .child(button(t, "unity-connect", "Connect", true, false).disabled(waiting).opacity(if waiting { 0.45 } else { 1.0 }).autofocus().on_press(|s: &mut State| s.unity_connect())));
+        }
+        UnityStage::Failed(e) => {
+            inner = inner
+                .child(text(e.clone()).key("unity-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap())
+                .child(row().w_full().gap(16.0).child(close()).child(spacer())
+                    .children((!job.tools.is_empty()).then(|| button(t, "unity-back", "Back to the tools", false, false).on_press(|s: &mut State| s.unity_back())))
+                    .child(button(t, "unity-connect", "Connect again", true, false).on_press(|s: &mut State| s.unity_connect())));
+        }
+        UnityStage::Ready => {
+            let mut list = col().w_full().gap(2.0).role("listbox").label("Tools of the Unity editor").focus_group();
+            for (i, tool) in job.tools.iter().enumerate() {
+                let on = job.picked == Some(i);
+                list = list.child(row().key(format!("unity-tool:{}", tool.name)).role("option").label(tool.name.clone()).checked(on).focusable(true)
+                    .w_full().h(27.0).px(8.0).gap(8.0).items_center().fill(if on { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+                    .child(el().grow(1.0).min_w(0.0).child(text(tool.name.clone()).font(t.body).color(if on { t.text } else { t.muted }).truncate()))
+                    .children(tool.read_only.then(|| tag(t, "reads", t.title)))
+                    .on_press(move |s: &mut State| s.unity_pick(i)));
+            }
+            let mut detail = col().grow(1.0).min_w(0.0).gap(11.0);
+            match picked {
+                Some(tool) => {
+                    let about: String = tool.description.chars().take(600).collect();
+                    let optional = crate::unity::optional_arguments(&tool.schema);
+                    detail = detail
+                        .child(text(tool.name.clone()).key("unity-picked").font(t.body).color(t.title).truncate())
+                        .child(col().w_full().max_h(110.0).scroll(ScrollSpec { stick_bottom: false })
+                            .child(text(if about.is_empty() { "The editor gives no description.".to_string() } else { about }).font(t.body).color(t.text).w_full().wrap()).scroll_bar_styled(bars(t, false)))
+                        .child(text("Arguments (JSON)").font(t.body).color(t.muted))
+                        .child(boxed("unity-arguments", "Arguments as JSON", &job.arguments, 154.0, true))
+                        .children((!optional.is_empty()).then(|| text(format!("Also takes: {}", optional.join(", "))).font(t.body).color(t.muted).w_full().wrap()));
+                }
+                None => detail = detail.child(text("Pick a tool on the left.").font(t.body).color(t.muted)),
+            }
+            if let Some(e) = &job.error {
+                detail = detail.child(text(e.clone()).key("unity-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap());
+            }
+            inner = inner
+                .child(row().w_full().gap(22.0).items_start()
+                    .child(col().key("unity-tools").w(330.0).h(396.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
+                    .child(detail))
+                .child(row().w_full().gap(16.0).child(close())
+                    .child(button(t, "unity-connect", "Refresh tools", false, false).on_press(|s: &mut State| s.unity_connect()))
+                    .child(spacer())
+                    .child(button(t, "unity-ask-run", "Run...", true, false).disabled(picked.is_none()).opacity(if picked.is_some() { 1.0 } else { 0.45 })
+                        .help("Shows what would run. Nothing runs before the next press.").on_press(|s: &mut State| s.unity_ask_run())));
+        }
+        UnityStage::Confirm | UnityStage::Running => {
+            let waiting = job.stage == UnityStage::Running;
+            let name = picked.map(|tool| tool.name.clone()).unwrap_or_default();
+            let reads = picked.is_some_and(|tool| tool.read_only);
+            inner = inner
+                .child(text(if waiting { format!("Running {name} in Unity...") } else { format!("Run {name} in the Unity editor with these arguments?") }).key("unity-confirm").font(t.body).color(t.text).w_full().wrap())
+                .child(boxed("unity-arguments-shown", "The arguments that are sent", &job.arguments, 198.0, false))
+                .child(text(if reads { "The editor says this tool only reads. That is its own word." } else { "This tool can change the project open in Unity. CedarHub cannot undo it: use Undo in Unity or your version control." })
+                    .key("unity-warning").font(t.body).color(if reads { t.muted } else { t.accent }).w_full().wrap())
+                .child(row().w_full().gap(16.0)
+                    .child(if waiting { close() } else { button(t, "unity-back", "Back", false, false).autofocus().on_press(|s: &mut State| s.unity_back()) })
+                    .child(spacer())
+                    .child(button(t, "unity-run", "Run in Unity", true, false).disabled(waiting).opacity(if waiting { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.unity_run())));
+        }
+        UnityStage::Done => {
+            inner = inner
+                .child(text(format!("{} answered:", picked.map(|tool| tool.name.as_str()).unwrap_or("The tool"))).font(t.body).color(t.text))
+                .child(boxed("unity-result", "The answer (read-only)", &job.result, 330.0, false))
+                .child(row().w_full().gap(16.0).child(close()).child(spacer())
+                    .child(button(t, "unity-back", "Back to the tools", true, false).autofocus().on_press(|s: &mut State| s.unity_back())));
+        }
+    }
+    let dialog = col().key("prompt").role("dialog").label("Unity editor").w(1100.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
 /// The block presets dialog: the presets on the left, the blocks of the shown one on the right.
