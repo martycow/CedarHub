@@ -253,6 +253,8 @@ pub enum Prompt {
     ExportOver(PathBuf),
     /// The AI request in [`State::ai_job`]: confirm, wait, then review the reply.
     Ai,
+    /// The block presets: pick one, add its blocks, or save the project's blocks as one.
+    Presets,
     /// Waits for Delete or Cancel before deleting these gallery files.
     DeleteMany(Vec<PathBuf>),
     /// Waits for a rule in [`State::batch_rule`] to rename these gallery files by.
@@ -274,16 +276,6 @@ pub enum AiStage {
     /// The reply is in [`AiJob::result`]; waits for the user to keep or discard it.
     Done,
     Failed(String),
-}
-
-/// A context file of the project, as the settings dialog lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContextFile {
-    pub name: &'static str,
-    /// Its size; `None` when the project has no such file.
-    pub bytes: Option<u64>,
-    /// It goes with AI requests.
-    pub send: bool,
 }
 
 /// A gallery tile being dragged onto a folder: the file's path.
@@ -363,6 +355,14 @@ impl GenJob {
 
 /// The folder generated media is saved into, in the project root.
 pub const GENERATED_DIR: &str = "generated";
+
+/// Where the model list of the chosen provider stands in the settings dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelsState {
+    Idle,
+    Loading,
+    Failed(String),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -462,14 +462,18 @@ pub struct State {
     pub chat_error: Option<String>,
     chat_reply: Latest<Result<String, String>>,
     pub settings_open: bool,
-    /// The context files of the project, looked up when the settings dialog opens.
-    pub context_files: Vec<ContextFile>,
     /// The focus is in a Markdown text (or on its formatting toolbar): the toolbar shows.
     pub editing: bool,
     /// The AI request the [`Prompt::Ai`] dialog shows.
     pub ai_job: Option<AiJob>,
     /// Sends AI requests; tests replace it, so they never reach a provider.
     pub ai_runner: ai::Runner,
+    /// How the model list of a provider is fetched; tests put a function of their own here.
+    pub models_runner: ai::ModelsRunner,
+    /// The models each provider listed, kept until CedarHub closes.
+    pub model_lists: [Vec<String>; 4],
+    pub models_state: ModelsState,
+    models_reply: Latest<(Provider, Result<Vec<String>, String>)>,
     /// The credential store API keys live in: the Keychain in the app, memory in headless runs.
     pub keys: Credentials,
     ai_reply: Latest<Result<String, String>>,
@@ -489,6 +493,14 @@ pub struct State {
     pub media_picked: std::collections::BTreeSet<PathBuf>,
     /// Batch rename: the rule and the first number.
     pub batch_rule: TextEdit,
+    /// The block presets dialog: the built-in and the user's presets, and the one shown.
+    pub presets: Vec<crate::presets::Preset>,
+    pub preset_at: usize,
+    /// The name for saving the project's blocks as a preset.
+    pub preset_name: TextEdit,
+    pub preset_error: Option<String>,
+    /// Delete was pressed once on the shown user preset; a second press deletes it.
+    pub preset_delete_armed: bool,
     pub batch_error: Option<String>,
     /// Settings: the command of the Blender MCP server.
     pub blender_mcp_edit: TextEdit,
@@ -591,10 +603,18 @@ impl State {
             chat_error: None,
             chat_reply: Latest::default(),
             settings_open: false,
-            context_files: Vec::new(),
             editing: false,
             ai_job: None,
             ai_runner: ai::run,
+            models_runner: ai::models,
+            model_lists: Default::default(),
+            models_state: ModelsState::Idle,
+            models_reply: Latest::default(),
+            presets: Vec::new(),
+            preset_at: 0,
+            preset_name: TextEdit::new(""),
+            preset_error: None,
+            preset_delete_armed: false,
             keys: Credentials::system(),
             ai_reply: Latest::default(),
             gen_job: None,
@@ -1896,6 +1916,119 @@ impl State {
         }
     }
 
+    // ── Block presets ──────────────────────────────────────────────────────────────────────
+
+    /// Where the user's presets are kept: next to the settings file.
+    fn presets_dir(&self) -> Option<PathBuf> {
+        Some(self.settings_path.as_ref()?.parent()?.join(crate::presets::DIR))
+    }
+
+    fn load_presets(&mut self) {
+        let mut all = crate::presets::built_in();
+        if let Some(dir) = self.presets_dir() {
+            all.extend(crate::presets::load_user(&dir));
+        }
+        self.presets = all;
+        self.preset_at = self.preset_at.min(self.presets.len().saturating_sub(1));
+        self.preset_delete_armed = false;
+    }
+
+    /// Blocks: opens the presets dialog. Nothing is added before "Add blocks".
+    pub fn open_presets(&mut self) {
+        if self.prompt.is_some() || self.root.is_none() {
+            return;
+        }
+        self.load_presets();
+        self.preset_name = TextEdit::new("");
+        self.preset_error = None;
+        self.prompt = Some(Prompt::Presets);
+    }
+
+    pub fn pick_preset(&mut self, at: usize) {
+        if at < self.presets.len() {
+            self.preset_at = at;
+            self.preset_delete_armed = false;
+            self.preset_error = None;
+        }
+    }
+
+    /// Whether the project has a block with this title already (case does not matter).
+    pub fn has_block_titled(&self, title: &str) -> bool {
+        self.blocks.iter().any(|b| b.title.trim().eq_ignore_ascii_case(title.trim()))
+    }
+
+    /// Presets dialog: adds the blocks of the shown preset that the project does not have yet.
+    /// An existing block is never changed.
+    pub fn preset_apply(&mut self) {
+        let Some(preset) = self.presets.get(self.preset_at).cloned() else { return };
+        if preset.blocks.iter().all(|b| self.has_block_titled(&b.title)) {
+            return;
+        }
+        let (mut added, mut kept) = (0, 0);
+        for b in &preset.blocks {
+            if self.has_block_titled(&b.title) {
+                kept += 1;
+                continue;
+            }
+            if self.db(|store| store.add_block_with(&b.title, &b.category, &b.body)).is_none() {
+                self.preset_error = match &self.notice { Some(Notice::Error(e)) => Some(e.clone()), _ => None };
+                self.reload_records();
+                return;
+            }
+            added += 1;
+        }
+        self.prompt = None;
+        self.reload_records();
+        let already = if kept > 0 { format!(", {kept} were here already") } else { String::new() };
+        self.notice = Some(Notice::Info(format!("{}: added {added} blocks{already}", preset.name)));
+    }
+
+    /// Presets dialog: saves the project's blocks (titles, categories and the headings of their
+    /// texts) as a preset of the user's own. An existing preset is not replaced.
+    pub fn preset_save(&mut self) {
+        let Some(dir) = self.presets_dir() else {
+            self.preset_error = Some("There is no settings folder to keep presets in.".to_string());
+            return;
+        };
+        let preset = crate::presets::Preset {
+            name: self.preset_name.text.trim().to_string(),
+            about: format!("Saved from {}.", self.root.as_ref().and_then(|r| r.path().file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "a project".to_string())),
+            blocks: self.blocks.iter().take(crate::presets::MAX_BLOCKS).map(|b| crate::presets::PresetBlock {
+                title: b.title.clone(),
+                category: b.category.clone(),
+                body: crate::presets::headings_of(&b.body_md),
+            }).collect(),
+            user: true,
+        };
+        match crate::presets::save_user(&dir, &preset) {
+            Ok(()) => {
+                self.preset_name = TextEdit::new("");
+                self.preset_error = None;
+                self.load_presets();
+                self.preset_at = self.presets.iter().position(|p| p.user && p.name == preset.name).unwrap_or(0);
+            }
+            Err(e) => self.preset_error = Some(e),
+        }
+    }
+
+    /// Presets dialog: deletes the shown preset of the user's; the first press only arms it.
+    pub fn preset_delete(&mut self) {
+        let Some(preset) = self.presets.get(self.preset_at).filter(|p| p.user).cloned() else { return };
+        if !self.preset_delete_armed {
+            self.preset_delete_armed = true;
+            return;
+        }
+        let Some(dir) = self.presets_dir() else { return };
+        match crate::presets::delete_user(&dir, &preset.name) {
+            Ok(()) => {
+                self.preset_error = None;
+                self.load_presets();
+            }
+            Err(e) => self.preset_error = Some(e),
+        }
+        self.preset_delete_armed = false;
+    }
+
     /// Creates a task or block and returns its id; the first one creates the project database.
     pub fn create_record(&mut self, kind: Kind, title: &str) -> Option<String> {
         let id = self.db(|store| match kind {
@@ -2338,6 +2471,7 @@ impl State {
         self.sound_key_reply.set_waker(waker.clone());
         self.blender_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
+        self.models_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
     }
 
@@ -2348,6 +2482,23 @@ impl State {
         changed |= self.tab == Tab::Media;
         if let Some(state) = self.key_reply.take() {
             self.key_state = state;
+            changed = true;
+            // With a key in place the provider can say which models it has; ask once.
+            let provider = self.settings.ai_provider;
+            if self.settings_open && self.key_state == KeyState::Stored && self.model_lists[provider.index()].is_empty() && self.models_state == ModelsState::Idle {
+                self.load_models();
+            }
+        }
+        if let Some((provider, reply)) = self.models_reply.take() {
+            if provider == self.settings.ai_provider {
+                match reply {
+                    Ok(list) => {
+                        self.models_state = ModelsState::Idle;
+                        self.model_lists[provider.index()] = list;
+                    }
+                    Err(e) => self.models_state = ModelsState::Failed(e),
+                }
+            }
             changed = true;
         }
         if let Some(reply) = self.ai_reply.take() {
@@ -2453,11 +2604,6 @@ impl State {
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
 
-    /// The names of the context files that go with a request now.
-    pub fn context_names(&self) -> Vec<String> {
-        self.ai_context().1
-    }
-
     /// Chat: sends the typed message. Send is the confirmation here: the panel shows where the
     /// text goes and what goes along before it is pressed.
     pub fn chat_send(&mut self) {
@@ -2469,10 +2615,8 @@ impl State {
         let turns: Vec<(bool, String)> = self.chat.iter().map(|t| (t.user, t.text.clone())).collect();
         let text = ai::chat_text(&turns, attached.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &message);
         let provider = self.settings.ai_provider;
-        let (context, names, _) = self.ai_context();
-        let mut with: Vec<String> = attached.into_iter().map(|(name, _)| name).collect();
-        with.extend(names);
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Chat, text, context };
+        let with: Vec<String> = attached.into_iter().map(|(name, _)| name).collect();
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Chat, text };
         self.chat.push(ChatTurn { user: true, text: message, note: if with.is_empty() { String::new() } else { format!("with {}", with.join(", ")) } });
         self.chat_edit = TextEdit::new("");
         self.chat_error = None;
@@ -2501,87 +2645,6 @@ impl State {
         self.load_ai_fields();
         self.sound_key_edit = TextEdit::new("").secure();
         self.check_sound_key();
-        self.load_context_files();
-    }
-
-    // ── Context files: AGENTS.md and the like in the project root ───────────────────────────
-
-    /// Looks up the context files of the project for the settings dialog.
-    pub fn load_context_files(&mut self) {
-        self.context_files = match &self.root {
-            Some(root) => ai::CONTEXT_FILES.iter().map(|name| ContextFile {
-                name,
-                bytes: root.size(Path::new(name)),
-                send: self.settings.ai_context.iter().any(|n| n == name),
-            }).collect(),
-            None => Vec::new(),
-        };
-    }
-
-    /// Settings: whether the context file `name` goes with AI requests.
-    pub fn toggle_context(&mut self, name: &str) {
-        let Some(known) = ai::CONTEXT_FILES.iter().find(|n| **n == name) else { return };
-        match self.settings.ai_context.iter().position(|n| n == name) {
-            Some(at) => drop(self.settings.ai_context.remove(at)),
-            None => self.settings.ai_context.push(known.to_string()),
-        }
-        // Kept in the order of the list, whatever the order of the presses.
-        self.settings.ai_context.sort_by_key(|n| ai::CONTEXT_FILES.iter().position(|k| k == n));
-        self.persist_settings();
-        self.load_context_files();
-    }
-
-    /// Settings: creates the context file `name` with a short starting text. An existing file
-    /// is never replaced.
-    pub fn create_context(&mut self, name: &str) {
-        let (Some(root), Some(known)) = (self.root.clone(), ai::CONTEXT_FILES.iter().find(|n| **n == name)) else { return };
-        let project = root.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Project".to_string());
-        let text = match *known {
-            "README.md" => format!("# {project}\n\nWhat this project is, and how to build and run it.\n"),
-            "AGENTS.md" => format!("# AGENTS.md\n\nInstructions for AI agents working on {project}.\n\n## Project\n\n## Rules\n\n"),
-            other => format!("# {other}\n\nRead AGENTS.md first: it holds the rules for AI agents in this project.\n"),
-        };
-        match root.create_file(Path::new(""), known).and_then(|rel| root.write_text(&rel, &text)) {
-            Ok(()) => {
-                self.rebuild_rows();
-                self.notice = Some(Notice::Info(format!("Created {known}")));
-            }
-            Err(e) => self.error(e),
-        }
-        self.load_context_files();
-    }
-
-    /// Settings: opens the context file `name` in Files and closes the dialog.
-    pub fn open_context(&mut self, name: &str, tx: &mut Tx) {
-        if !ai::CONTEXT_FILES.contains(&name) {
-            return;
-        }
-        self.close_settings();
-        self.set_tab(Tab::Files);
-        self.selected = Some(PathBuf::from(name));
-        self.request(Intent::Open(PathBuf::from(name)), tx);
-    }
-
-    /// The context files that go with an AI request now: their joined text and their names.
-    /// A chosen file that is missing, too large or not text is left out and named in `skipped`.
-    fn ai_context(&self) -> (String, Vec<String>, Vec<String>) {
-        let (mut files, mut skipped) = (Vec::new(), Vec::new());
-        if let Some(root) = &self.root {
-            for name in &self.settings.ai_context {
-                let rel = Path::new(name);
-                match root.size(rel) {
-                    None => {}
-                    Some(bytes) if bytes > ai::MAX_CONTEXT_BYTES => skipped.push(name.clone()),
-                    Some(_) => match root.read_text(rel) {
-                        Ok(text) if !text.trim().is_empty() => files.push((name.clone(), text)),
-                        Ok(_) => {}
-                        Err(_) => skipped.push(name.clone()),
-                    },
-                }
-            }
-        }
-        let names = files.iter().map(|(name, _)| name.clone()).collect();
-        (ai::join_context(&files), names, skipped)
     }
 
     pub fn close_settings(&mut self) {
@@ -2598,6 +2661,8 @@ impl State {
         self.blender_mcp_edit = TextEdit::new(&self.settings.blender_mcp);
         self.key_edit = TextEdit::new("").secure();
         self.key_state = KeyState::Unknown;
+        self.models_reply.cancel();
+        self.models_state = ModelsState::Idle;
         self.key_request(KeyOp::Check);
     }
 
@@ -2621,6 +2686,25 @@ impl State {
             self.persist_settings();
         }
         self.load_ai_fields();
+    }
+
+    /// Settings: asks the chosen provider which models it offers. Only the key (or, for LM
+    /// Studio, nothing) goes with the request; no project text does.
+    pub fn load_models(&mut self) {
+        let provider = self.settings.ai_provider;
+        if !provider.lists_models() {
+            return;
+        }
+        self.commit_ai_fields();
+        self.models_state = ModelsState::Loading;
+        let (runner, url) = (self.models_runner, self.settings.lm_studio_url.clone());
+        self.models_reply.request((url, self.keys.clone()), move |(url, keys)| (provider, runner(provider, &url, &keys)));
+    }
+
+    /// Settings: takes a listed model as the model of the chosen provider.
+    pub fn pick_model(&mut self, model: &str) {
+        self.model_edit = TextEdit::new(model);
+        self.commit_ai_fields();
     }
 
     /// Runs a key store call off the UI thread: the store can block and show a system prompt.
@@ -2683,15 +2767,7 @@ impl State {
             return;
         }
         let provider = self.settings.ai_provider;
-        let (context, names, skipped) = self.ai_context();
-        let mut subject = subject;
-        if !names.is_empty() {
-            subject.push_str(&format!(", with the context files {}", names.join(", ")));
-        }
-        if !skipped.is_empty() {
-            subject.push_str(&format!(" ({} left out: over 64 KB or not text)", skipped.join(", ")));
-        }
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text, context };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
         self.prompt = Some(Prompt::Ai);
     }

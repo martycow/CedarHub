@@ -720,6 +720,17 @@ impl Store {
         Ok(id)
     }
 
+    /// Adds a prepared block: a title, a category and a starting body, stored as version 1.
+    pub fn add_block_with(&self, title: &str, category: &str, body: &str) -> Result<String> {
+        let title = check_title(title)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(Kind::Block)?;
+        self.conn.execute("INSERT INTO block (id, title, category, body_md) VALUES (?1, ?2, ?3, ?4)", params![id, title, category.trim(), body])?;
+        self.conn.execute(&format!("INSERT INTO block_version (block_id, version, title, body_md, created_at) VALUES (?1, 1, ?2, ?3, {NOW})"), params![id, title, body])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Writes every field of `block` except its version, which grows by one (with a snapshot
     /// in `block_version`) when the title or body changed. Returns the version now stored.
     pub fn save_block(&self, block: &Block) -> Result<i64> {

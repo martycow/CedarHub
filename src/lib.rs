@@ -16,6 +16,7 @@ pub mod mcp_client;
 pub mod settings;
 pub mod media;
 pub mod model;
+pub mod presets;
 pub mod stats;
 pub mod unity;
 pub mod store;
@@ -109,6 +110,11 @@ pub fn build() -> App<State> {
                     doc.edit.insert("# Crew\n\nWho is on the station, before and after Beautify.\n\n```\n|Name|Role|HP|\n|---|:-:|--:|\n|Ada|scout|7|\n|Boris the Elder|tank|120|\n```\n\n|Name|Role|HP|\n|---|:-:|--:|\n|Ada|*scout*|7|\n|Boris the Elder|tank|120|\n");
                     s.beautify();
                 }
+            }),
+            ("presets", |s| {
+                records_scene(s, app::Tab::Blocks);
+                s.open_presets();
+                s.pick_preset(2);
             }),
             ("history", |s| {
                 records_scene(s, app::Tab::Blocks);

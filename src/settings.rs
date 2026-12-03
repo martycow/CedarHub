@@ -87,8 +87,6 @@ pub struct Settings {
     pub ai_models: [String; 4],
     /// The address of the LM Studio local server.
     pub lm_studio_url: String,
-    /// Names of the context files in the project root that go with AI requests.
-    pub ai_context: Vec<String>,
     /// The AI chat panel is shown.
     pub chat_open: bool,
     /// Mermaid diagrams are drawn beside the text they come from.
@@ -114,7 +112,6 @@ impl Default for Settings {
             ai_provider: Provider::default(),
             ai_models: Default::default(),
             lm_studio_url: LM_STUDIO_URL.to_string(),
-            ai_context: Vec::new(),
             chat_open: false,
             diagrams: true,
             blender_mcp: crate::blender::MCP_COMMAND.to_string(),
@@ -187,7 +184,6 @@ impl Settings {
                 "blender_mcp" if !value.trim().is_empty() => s.blender_mcp = value.trim().to_string(),
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
-                "ai_context" => s.ai_context = crate::ai::CONTEXT_FILES.iter().filter(|name| value.split(',').any(|v| v.trim() == **name)).map(|name| name.to_string()).collect(),
                 key => {
                     if let Some(p) = Provider::ALL.into_iter().find(|p| model_key(*p) == key) {
                         s.ai_models[p.index()] = value.trim().to_string();
@@ -243,9 +239,6 @@ impl Settings {
         }
         if self.chat_open {
             lines.push("ai_chat = \"on\"".to_string());
-        }
-        if !self.ai_context.is_empty() {
-            lines.push(format!("ai_context = {}", quote(&self.ai_context.join(", "))));
         }
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;

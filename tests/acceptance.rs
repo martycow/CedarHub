@@ -89,6 +89,8 @@ fn fixture() -> Fixture {
     let mut rt = cedarhub::build()
         .init(move || State::new(Settings::default(), Some(settings), Some(project)))
         .headless_runtime(cedarhub::WINDOW_SIZE, Env::new(true, 2.0));
+    // No test reaches a real provider: a model list comes from a stand-in or not at all.
+    rt.state.models_runner = |_, _, _| Err("no network in tests".to_string());
     rt.frame(0.0);
     Fixture { tmp, rt }
 }
@@ -1374,53 +1376,102 @@ fn statistics_count_the_tracker_and_the_files_and_open_the_heaviest() {
 }
 
 #[test]
-fn context_files_are_created_never_replaced_and_sent_only_when_ticked() {
-    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
-        assert_eq!(ask.text, "# Night watch\n\nThe lamp burns oil.\n", "the message stays the block alone");
-        assert!(ask.context.starts_with("--- AGENTS.md ---\n# AGENTS.md") && !ask.context.contains("CLAUDE"));
-        assert!(ask.system().starts_with(Mode::Revise.system()) && ask.system().ends_with(&ask.context));
-        Ok("ok".to_string())
+fn settings_show_sections_and_a_stored_key_loads_the_model_list() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn listed(provider: Provider, _: &str, keys: &Credentials) -> Result<Vec<String>, String> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        assert!(keys.read(provider.service().unwrap()).unwrap().is_some(), "asked only with a key in place");
+        Ok(vec!["claude-a".to_string(), "claude-b".to_string()])
     }
     let mut f = fixture();
-    f.rt.state.ai_runner = fake;
+    f.rt.state.models_runner = listed;
     f.rt.state.keys = Credentials::memory();
-    fs::write(f.root().join("CLAUDE.md"), "mine\n").unwrap();
-
     f.click("settings");
-    assert!(f.rt.find("context-create:AGENTS.md").is_some() && f.rt.find("context-open:CLAUDE.md").is_some());
-    assert!(f.rt.find("context-create:CLAUDE.md").is_none(), "an existing file offers Open, not Create");
-    f.click("context-create:AGENTS.md");
-    assert!(f.disk("AGENTS.md").starts_with("# AGENTS.md\n"));
-    assert_eq!(f.disk("CLAUDE.md"), "mine\n");
-    f.rt.update(|s, _| s.create_context("CLAUDE.md"));
-    assert_eq!(f.disk("CLAUDE.md"), "mine\n", "Create never replaces a file");
-    f.rt.update(|s, _| s.notice = None);
+    for key in ["settings-appearance", "settings-editor", "settings-ai", "settings-generation"] {
+        assert!(f.rt.find(key).is_some(), "{key} is a section");
+    }
+    assert!(f.rt.find("context-files").is_none(), "context files are gone from Settings");
 
-    // Nothing is sent with requests until a file is ticked.
-    assert!(f.rt.state.settings.ai_context.is_empty());
-    f.click("context-send:AGENTS.md");
-    assert_eq!(f.rt.state.settings.ai_context, ["AGENTS.md"]);
-    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).ai_context, ["AGENTS.md"]);
+    // Without a key nothing is asked.
+    f.click("provider:claude");
+    f.settle("the key lookup", |s| s.key_state == KeyState::Missing);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    assert!(f.rt.find("ai-models").is_none());
+
+    // Saving a key loads the list; a press on a model takes it.
+    f.click("ai-key");
+    f.rt.key(KeyEvent { key: Key::Text("sk-test".into()), mods: Mods::default() });
+    f.rt.frame(0.0);
+    f.click("ai-key-save");
+    f.settle("the models", |s| !s.model_lists[Provider::Claude.index()].is_empty());
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    f.rt.frame(0.0);
+    f.click("ai-model-pick:claude-b");
+    assert_eq!(f.rt.state.settings.ai_models[Provider::Claude.index()], "claude-b");
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).ai_models[Provider::Claude.index()], "claude-b");
+
+    // The list is kept for the session; Refresh asks again. Claude Code has no list.
     f.click("settings-close");
-
-    f.click("tab:Blocks");
-    f.add("Night watch");
-    f.click("record-body");
-    f.enter("The lamp burns oil.");
-    f.cmd('s');
-    f.click("block-ai");
-    let job = f.rt.state.ai_job.as_ref().unwrap();
-    assert!(job.subject.ends_with("with the context files AGENTS.md"));
-    assert!(job.preview.text.contains("--- AGENTS.md ---") && job.preview.text.ends_with("The lamp burns oil.\n"), "the confirmation shows all that is sent");
-    f.click("ai-send");
-    f.settle("the reply", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done));
-
-    // Open leads to the file in Files.
-    f.click("prompt-cancel");
     f.click("settings");
-    f.click("context-open:AGENTS.md");
-    assert!(!f.rt.state.settings_open && f.rt.state.tab == Tab::Files);
-    assert!(f.doc_text().starts_with("# AGENTS.md\n"));
+    f.settle("the key lookup", |s| s.key_state == KeyState::Stored);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    f.click("ai-models-load");
+    f.settle("the refresh", |_| CALLS.load(Ordering::SeqCst) == 2);
+    f.click("provider:claude_code");
+    assert!(f.rt.find("ai-models-load").is_none());
+}
+
+#[test]
+fn a_block_preset_adds_only_missing_blocks_and_the_user_saves_their_own() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    f.add("Combat");
+    f.click("record-body");
+    f.enter("# Flow\n\nSwords first.\n");
+    f.cmd('s');
+    let mine = f.rt.state.blocks[0].clone();
+
+    f.click("block-presets");
+    assert!(f.rt.find("preset:Core (any game)").is_some() && f.rt.find("preset:Platformer").is_some());
+    f.click("preset:RPG");
+    let rpg = cedarhub::presets::built_in().into_iter().find(|p| p.name == "RPG").unwrap();
+    assert!(!f.root().join(".cedarhub").join("x").exists());
+    assert_eq!(f.rt.state.blocks.len(), 1, "nothing is added by looking");
+    f.click("preset-add");
+    assert_eq!(f.error(), None);
+    assert!(f.rt.state.prompt.is_none());
+    assert_eq!(f.rt.state.blocks.len(), rpg.blocks.len(), "Combat was here already");
+    let combat = f.rt.state.blocks.iter().find(|b| b.title == "Combat").unwrap();
+    assert_eq!(combat, &mine, "an existing block is not touched");
+    let stats = f.rt.state.blocks.iter().find(|b| b.title == "Character stats").unwrap();
+    assert_eq!((stats.category.as_str(), stats.version, stats.status.as_str()), ("Systems", 1, "draft"));
+    assert!(stats.body_md.starts_with("## Attributes\n\n"));
+
+    // The same preset again has nothing left to add.
+    f.click("block-presets");
+    f.click("preset:RPG");
+    f.click("preset-add");
+    assert!(f.rt.state.prompt.is_some());
+    assert_eq!(f.rt.state.blocks.len(), rpg.blocks.len());
+
+    // The project's blocks become a preset of the user's: headings only, kept in the config folder.
+    f.click("preset-save");
+    assert!(f.rt.find("preset-error").is_some(), "a preset needs a name");
+    f.rt.update(|s, _| s.preset_name = rune::TextEdit::new("Station"));
+    f.rt.frame(0.0);
+    f.click("preset-save");
+    assert!(f.rt.find("preset-error").is_none());
+    let file = f.tmp.path().join("config/presets/Station.txt");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("=== block: Combat\ncategory: \n# Flow\n") && !text.contains("Swords"), "{text}");
+    assert!(f.rt.find("preset:Station").is_some());
+    assert!(!f.root().join("presets").exists(), "nothing of it is written into the project");
+
+    // Deleting it takes two presses.
+    f.click("preset-delete");
+    assert!(file.is_file());
+    f.click("preset-delete");
+    assert!(!file.exists() && f.rt.find("preset:Station").is_none());
 }
 
 #[test]

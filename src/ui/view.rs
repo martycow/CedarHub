@@ -784,9 +784,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if let Prompt::BatchRename(files) = prompt {
         return batch_dialog(s, t, files.len());
     }
+    if *prompt == Prompt::Presets {
+        return presets_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate | Prompt::Presets => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -938,9 +941,39 @@ fn ai_settings(s: &State, t: &Theme) -> El {
         (model, _) => model,
     };
     let mut out = col().w_full().gap(16.0)
-        .child(row().w_full().gap(11.0).items_center().child(name("AI provider")).child(spacer()).child(providers))
+        .child(providers)
         .child(row().w_full().gap(11.0).items_center().child(name("Model")).child(spacer())
             .child(in_box(t, boxed_input(t, &s.model_edit, "ai-model", "Model", model_hint).on_edit(|s: &mut State| &mut s.model_edit)).w(374.0)));
+    if provider.lists_models() {
+        use crate::app::ModelsState;
+        let list = &s.model_lists[provider.index()];
+        let (state, color) = match &s.models_state {
+            ModelsState::Loading => ("asking the provider".to_string(), t.muted),
+            ModelsState::Failed(e) => (e.clone(), t.accent),
+            ModelsState::Idle if list.is_empty() => ("not loaded yet".to_string(), t.muted),
+            ModelsState::Idle => (format!("{} listed; press one to use it", list.len()), t.muted),
+        };
+        out = out.child(row().w_full().gap(11.0).items_center()
+            .child(name("Models"))
+            .child(el().grow(1.0).min_w(0.0).child(text(state).key("ai-models-state").font(t.body).color(color).truncate()))
+            .child(button(t, "ai-models-load", if list.is_empty() { "Load models" } else { "Refresh" }, false, false)
+                .help("Ask the provider which models it offers. Only the key goes with the request, no project text.")
+                .on_press(|s: &mut State| s.load_models())));
+        if !list.is_empty() {
+            let current = s.model_edit.text.trim();
+            let mut rows = col().w_full().gap(2.0).role("listbox").label("Models").focus_group();
+            for id in list {
+                let (on, pick) = (id == current, id.clone());
+                rows = rows.child(row().key(format!("ai-model-pick:{id}")).role("option").label(id.clone()).checked(on).focusable(true)
+                    .w_full().h(27.0).px(8.0).gap(8.0).items_center().fill(if on { t.selected } else { t.bar }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+                    .child(el().size(11.0, 11.0).border(2.0, if on { t.accent_hi } else { t.line_dim }).fill(if on { t.accent_hi } else { t.bar }))
+                    .child(text(id.clone()).font(t.body).color(if on { t.text } else { t.muted }).truncate())
+                    .on_press(move |s: &mut State| s.pick_model(&pick)));
+            }
+            out = out.child(col().key("ai-models").w_full().max_h(176.0).padding(4.0).border(2.0, t.line_dim)
+                .scroll(ScrollSpec { stick_bottom: false }).child(rows).scroll_bar_styled(bars(t, false)));
+        }
+    }
     if provider == Provider::LmStudio {
         out = out.child(row().w_full().gap(11.0).items_center().child(name("Server address")).child(spacer())
             .child(in_box(t, boxed_input(t, &s.lm_url_edit, "ai-url", "LM Studio server address", crate::ai::LM_STUDIO_URL).on_edit(|s: &mut State| &mut s.lm_url_edit)).w(374.0)));
@@ -1027,8 +1060,8 @@ fn sound_key_settings(s: &State, t: &Theme) -> El {
             .child(in_box(t, field).grow(1.0))
             .child(button(t, "sound-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_sound_key()))
             .child(button(t, "sound-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_sound_key())))
-        .child(row().w_full().gap(11.0).items_center().child(text("Blender MCP server command").font(t.body).color(t.text)).child(spacer())
-            .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w(374.0)))
+        .child(col().w_full().gap(8.0).child(text("Blender MCP server command").font(t.body).color(t.text))
+            .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
         .child(text("Pictures are generated with the OpenAI key above (Images API), sounds with this key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in the macOS Keychain, and a prompt is sent only when you press Send.").font(t.body).color(t.muted).w_full().wrap())
 }
 
@@ -1138,7 +1171,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                         .on_press(move |s: &mut State| s.ai_pick(g))))),
                 _ => None,
             })
-            .child(line("Sends", format!("{}: {} characters. Nothing has been sent yet.", job.subject, job.ask.text.chars().count() + job.ask.context.chars().count())))
+            .child(line("Sends", format!("{}: {} characters. Nothing has been sent yet.", job.subject, job.ask.text.chars().count())))
             .child(boxed("ai-preview", "The text that will be sent (read-only)", &job.preview))
             .child(row().w_full().pt(11.0).child(cancel("Cancel").autofocus()).child(spacer()).child(send("Send"))),
         AiStage::Waiting => inner
@@ -1169,41 +1202,6 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
-/// Settings: the context files of the project, each with Open or Create and a box that sends
-/// it with AI requests.
-fn context_settings(s: &State, t: &Theme) -> El {
-    let mut out = col().key("context-files").role("group").label("Context files").w_full().gap(8.0)
-        .child(text("Context files").font(t.body).color(t.text))
-        .child(text("Files in the project folder that tell AI tools about the project. A ticked file goes with every AI request, as background; the confirmation shows it.")
-            .font(t.body).color(t.muted).w_full().wrap());
-    if s.root.is_none() {
-        return out.child(text("Choose a project folder first.").font(t.body).color(t.muted));
-    }
-    for f in &s.context_files {
-        let name = f.name;
-        let state = match f.bytes {
-            Some(bytes) if bytes > crate::ai::MAX_CONTEXT_BYTES => format!("{}, too large to send", crate::stats::size(bytes)),
-            Some(bytes) => crate::stats::size(bytes),
-            None => "not in the project".to_string(),
-        };
-        let tick = el().key(format!("context-send:{name}")).role("checkbox").label(format!("Send {name} with AI requests")).focusable(true).checked(f.send)
-            .size(26.0, 26.0).center().border(2.0, if f.send { t.text } else { t.muted }).fill(t.bar).focus_ring(2.0, 2.0, t.focus)
-            .child(if f.send { icon(icons::CHECK, (8.0, 8.0), 2.0, t.accent_hi) } else { el() })
-            .on_press(move |s: &mut State| s.toggle_context(name));
-        let action = if f.bytes.is_some() {
-            button(t, &format!("context-open:{name}"), "Open", false, false).help("Open the file in Files").on_press_tx(move |s: &mut State, tx| s.open_context(name, tx))
-        } else {
-            button(t, &format!("context-create:{name}"), "Create", false, false).help("Create the file with a short starting text").on_press(move |s: &mut State| s.create_context(name))
-        };
-        out = out.child(row().w_full().gap(11.0).items_center()
-            .child(tick)
-            .child(el().w(132.0).child(text(name).font(t.body).color(t.text)))
-            .child(el().grow(1.0).min_w(0.0).child(text(state).key(format!("context-state:{name}")).font(t.body).color(t.muted).truncate()))
-            .child(action));
-    }
-    out
-}
-
 fn settings_dialog(s: &State, t: &Theme) -> El {
     let mut modes = row().key("smoothing").role("radiogroup").label("Font smoothing").focus_group().gap(4.0);
     for mode in Smoothing::ALL {
@@ -1216,35 +1214,101 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text(mode.label()).font(t.body).color(if on { t.text } else { t.muted }))
             .on_press_tx(move |s: &mut State, tx| s.set_smoothing(mode, tx)));
     }
-    let body = col().w_full().gap(16.0).pr(16.0)
-        .child(row().w_full().gap(11.0).items_center()
+    // Each section is a titled card; the two columns keep the whole dialog in sight.
+    let card = |key: &str, title: &str, about: &str, content: El| col().key(key.to_string()).role("group").label(title.to_string()).w_full().border(2.0, t.line)
+        .child(row().w_full().h(38.0).px(16.0).gap(11.0).items_center().fill(t.selected)
+            .child(text(title.to_uppercase()).font(t.body).color(t.title))
+            .child(el().grow(1.0).min_w(0.0).child(text(about.to_string()).font(t.body).color(t.muted).truncate())))
+        .child(col().w_full().padding(16.0).gap(16.0).child(content));
+    let appearance = col().w_full().gap(16.0)
+        .child(col().w_full().gap(8.0)
             .child(text("Font smoothing").font(t.body).color(t.text))
-            .child(spacer())
             .child(modes))
+        .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
+            .font(t.body).color(t.muted).w_full().wrap());
+    let editor = col().w_full().gap(16.0)
         .child(row().w_full().gap(11.0).items_center()
             .child(text("Text wrap in editors").font(t.body).color(t.text))
             .child(spacer())
             .child(wrap_toggle(s, t, false)))
         .child(stepper(t, "h1", "Heading 1 size", s.settings.h1_steps, H1_STEPS, 1))
-        .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2))
-        .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
-            .font(t.body).color(t.muted))
-        .child(el().w_full().h(2.0).fill(t.line_dim))
-        .child(ai_settings(s, t))
-        .child(el().w_full().h(2.0).fill(t.line_dim))
-        .child(context_settings(s, t))
-        .child(el().w_full().h(2.0).fill(t.line_dim))
-        .child(sound_key_settings(s, t));
-    // The list can grow past the window, so it scrolls between the title and Close.
+        .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2));
+    let body = row().w_full().gap(22.0).pr(16.0).items_start()
+        .child(col().w(520.0).gap(22.0)
+            .child(card("settings-appearance", "Appearance", "How the window looks", appearance))
+            .child(card("settings-editor", "Editor", "Texts and Markdown", editor)))
+        .child(col().grow(1.0).min_w(0.0).gap(22.0)
+            .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
+            .child(card("settings-generation", "Generation", "Pictures, sounds and 3D models", sound_key_settings(s, t))));
+    // The cards can grow past the window, so they scroll between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Settings").font(t.heading).color(t.title))
-        .child(col().key("settings-scroll").w_full().max_h(660.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
+        .child(col().key("settings-scroll").w_full().max_h(704.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(spacer())
             .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
-    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(880.0)
+    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(1320.0)
         .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// The block presets dialog: the presets on the left, the blocks of the shown one on the right.
+fn presets_dialog(s: &State, t: &Theme) -> El {
+    let mut list = col().w(264.0).gap(4.0).role("listbox").label("Presets").focus_group();
+    for (i, p) in s.presets.iter().enumerate() {
+        let on = i == s.preset_at;
+        list = list.child(row().key(format!("preset:{}", p.name)).role("option").label(format!("{}, {} blocks", p.name, p.blocks.len())).checked(on).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(if on { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().grow(1.0).min_w(0.0).child(text(p.name.clone()).font(t.body).color(if on { t.text } else { t.muted }).truncate()))
+            .children(p.user.then(|| tag(t, "mine", t.title)))
+            .child(text(p.blocks.len().to_string()).font(t.body).color(t.muted))
+            .on_press(move |s: &mut State| s.pick_preset(i)));
+    }
+    let shown = s.presets.get(s.preset_at);
+    let new = shown.map_or(0, |p| p.blocks.iter().filter(|b| !s.has_block_titled(&b.title)).count());
+    let mut blocks = col().w_full().gap(0.0);
+    for b in shown.into_iter().flat_map(|p| &p.blocks) {
+        let here = s.has_block_titled(&b.title);
+        blocks = blocks.child(row().w_full().h(27.0).gap(11.0).items_center()
+            .child(el().w(132.0).child(text(b.category.clone()).font(t.body).color(t.ink_muted).truncate()))
+            .child(el().grow(1.0).min_w(0.0).child(text(b.title.clone()).font(t.body).color(if here { t.ink_muted } else { t.ink }).truncate()))
+            .children(here.then(|| text("here already").font(t.body).color(t.ink_muted))));
+    }
+    let preview = col().grow(1.0).min_w(0.0).gap(11.0)
+        .child(text(shown.map(|p| p.about.clone()).unwrap_or_default()).key("preset-about").font(t.body).color(t.text).w_full().wrap())
+        .child(col().key("preset-blocks").w_full().h(330.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+            .scroll(ScrollSpec { stick_bottom: false }).child(blocks).scroll_bar_styled(bars(t, true)));
+    let field = boxed_input(t, &s.preset_name, "preset-name", "Preset name", "its name")
+        .on_edit(|s: &mut State| { s.preset_error = None; &mut s.preset_name })
+        .on_submit(|s: &mut State, _| s.preset_save());
+    let can_save = !s.blocks.is_empty();
+    let mut inner = col().w_full().padding(22.0).gap(16.0)
+        .child(text("Block presets").font(t.heading).color(t.title))
+        .child(text("A preset is a set of prepared, empty blocks for the parts of a game. Adding one creates only the blocks this project does not have yet, each with headings to fill in.").font(t.body).color(t.muted).w_full().wrap())
+        .child(row().w_full().gap(22.0).items_start()
+            .child(col().key("preset-list").w(280.0).h(374.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
+            .child(preview))
+        .child(row().w_full().gap(11.0).items_center()
+            .child(text("Save this project's blocks as a preset").font(t.body).color(if can_save { t.text } else { t.muted }))
+            .child(in_box(t, field).grow(1.0))
+            .child(button(t, "preset-save", "Save preset", false, false).disabled(!can_save).opacity(if can_save { 1.0 } else { 0.45 })
+                .help("Keeps the titles, categories and headings of the blocks, not their texts").on_press(|s: &mut State| s.preset_save())));
+    if let Some(e) = &s.preset_error {
+        inner = inner.child(text(e.clone()).key("preset-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap());
+    }
+    let mut buttons = row().w_full().gap(16.0)
+        .child(button(t, "prompt-cancel", "Close", false, false).on_press(|s: &mut State| s.prompt_cancel()));
+    if shown.is_some_and(|p| p.user) {
+        buttons = buttons.child(button(t, "preset-delete", if s.preset_delete_armed { "Really delete?" } else { "Delete preset" }, false, false)
+            .help("Deletes this preset of yours. Blocks already added stay.").on_press(|s: &mut State| s.preset_delete()));
+    }
+    let label = if new == 0 { "Nothing to add".to_string() } else { format!("Add {new} blocks") };
+    inner = inner.child(buttons.child(spacer())
+        .child(button(t, "preset-add", &label, true, false).disabled(new == 0).opacity(if new == 0 { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.preset_apply())));
+    let dialog = col().key("prompt").role("dialog").label("Block presets").w(990.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
 // ── Tasks and design blocks ─────────────────────────────────────────────────────────────────
@@ -1421,6 +1485,11 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
     let mut top = col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
         .child(text(heading).font(t.body).color(t.title))
         .child(add);
+    if kind == Kind::Block {
+        top = top.child(row().w_full().pt(8.0).child(button(t, "block-presets", "Presets", false, false)
+            .help("Add a set of prepared, empty blocks for a genre, or save this project's blocks as a preset")
+            .on_press(|s: &mut State| s.open_presets())));
+    }
     if kind == Kind::Task && !s.tags.is_empty() {
         // Narrow the board and the list to one tag; a second press shows everything again.
         let mut chips = row().key("tag-filter").role("group").label("Show one tag").w_full().pt(8.0).gap(4.0).flex_wrap();
@@ -2355,7 +2424,6 @@ fn chat_panel(s: &State, t: &Theme) -> El {
             Some((name, body)) => format!("Attach {name} ({} chars)", body.chars().count()),
             None => "Nothing open to attach".to_string(),
         }).key("chat-attach-label").font(t.body).color(if on { t.text } else { t.muted }).truncate()));
-    let names = s.context_names();
     let field = text_input(&s.chat_edit, t.body).key("chat-input").label("Message").color(t.ink).placeholder("Message (Cmd+Return sends)".to_string(), t.ink_muted)
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| &mut s.chat_edit)
@@ -2370,9 +2438,6 @@ fn chat_panel(s: &State, t: &Theme) -> El {
         .child(col().key("chat-input-scroll").w_full().h(99.0).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
             .scroll(ScrollSpec { stick_bottom: false }).child(field).scroll_bar_styled(bars(t, true)))
         .child(attach);
-    if !names.is_empty() {
-        foot = foot.child(text(format!("Context files go along: {}", names.join(", "))).key("chat-context").font(t.body).color(t.muted).w_full().wrap());
-    }
     let send = if s.chat_waiting {
         button(t, "chat-cancel", "Cancel", false, false).help("Stop waiting; the reply is dropped").on_press(|s: &mut State| s.chat_cancel())
     } else {
