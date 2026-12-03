@@ -79,6 +79,8 @@ pub struct Settings {
     pub h2_steps: u16,
     /// Project tree panel width in points, within [`TREE_WIDTH`].
     pub tree_width: u16,
+    /// Long lines wrap at the editor width; off, they run on and the editor scrolls sideways.
+    pub text_wrap: bool,
     /// The AI provider requests go to. API keys are not settings: they live in the Keychain.
     pub ai_provider: Provider,
     /// The model asked for, by [`Provider::index`]; empty means the provider's default.
@@ -100,6 +102,7 @@ impl Default for Settings {
             h1_steps: H1_STEPS.default,
             h2_steps: H2_STEPS.default,
             tree_width: TREE_WIDTH.default,
+            text_wrap: true,
             ai_provider: Provider::default(),
             ai_models: Default::default(),
             lm_studio_url: LM_STUDIO_URL.to_string(),
@@ -164,6 +167,7 @@ impl Settings {
                 "last_root" => s.last_root = Some(PathBuf::from(value)),
                 "h1_size" => s.h1_steps = parse_steps(&value, H1_STEPS),
                 "h2_size" => s.h2_steps = parse_steps(&value, H2_STEPS),
+                "text_wrap" => s.text_wrap = value != "off",
                 "tree_width" => s.tree_width = value.parse::<f32>().ok().filter(|w| w.is_finite()).map_or(TREE_WIDTH.default, |w| TREE_WIDTH.clamp(w.round() as i32)),
                 "ai_provider" => s.ai_provider = Provider::parse(&value).unwrap_or_default(),
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
@@ -187,7 +191,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "ai_provider" | "lm_studio_url")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -198,6 +202,9 @@ impl Settings {
         lines.push(format!("h1_size = {}", quote(&(self.h1_steps as f32 * SIZE_STEP).to_string())));
         lines.push(format!("h2_size = {}", quote(&(self.h2_steps as f32 * SIZE_STEP).to_string())));
         lines.push(format!("tree_width = {}", quote(&self.tree_width.to_string())));
+        if !self.text_wrap {
+            lines.push("text_wrap = \"off\"".to_string());
+        }
         // AI lines are written only when they differ from the defaults.
         if self.ai_provider != Provider::default() {
             lines.push(format!("ai_provider = {}", quote(self.ai_provider.id())));
@@ -228,7 +235,7 @@ mod tests {
         let path = tmp.path().join("nested/settings.toml");
         assert_eq!(Settings::load(&path), Settings::default());
 
-        let s = Settings { font_smoothing: Smoothing::Hinted, last_root: Some(PathBuf::from("/tmp/a \"b\"\\c")), h1_steps: 8, h2_steps: 3, tree_width: 400, ..Settings::default() };
+        let s = Settings { font_smoothing: Smoothing::Hinted, last_root: Some(PathBuf::from("/tmp/a \"b\"\\c")), h1_steps: 8, h2_steps: 3, tree_width: 400, text_wrap: false, ..Settings::default() };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
 

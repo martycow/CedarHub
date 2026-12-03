@@ -1263,3 +1263,34 @@ fn mcp_proposals_change_nothing_until_applied_in_the_inbox() {
     assert!(f.rt.state.proposals.is_empty() && f.rt.find("inbox-count").is_none());
     assert!(f.db().proposals().unwrap().is_empty());
 }
+
+#[test]
+fn text_wrap_can_be_switched_off_and_long_lines_scroll_sideways() {
+    let mut f = fixture();
+    f.open_relay();
+    f.click("editor");
+    f.cmd('a');
+    f.enter(&format!("{}\nshort\n", "A long line that runs on and on. ".repeat(40)));
+    let view = f.rt.presented(&path_key("editor-scroll", Path::new("notes/relay.md"))).unwrap().0;
+    let wrapped = f.rt.presented("editor").unwrap().0;
+    assert!(wrapped[2] <= view[2], "wrapped text fits the editor: {wrapped:?} in {view:?}");
+
+    f.click("wrap");
+    assert!(!f.rt.state.settings.text_wrap);
+    assert!(fs::read_to_string(f.settings()).unwrap().contains("text_wrap = \"off\""));
+    let wide = f.rt.presented("editor").unwrap().0;
+    assert!(wide[2] > view[2] * 2.0 && wide[3] < wrapped[3], "lines run on: {wide:?}");
+    // A sideways wheel moves the text under the viewport.
+    f.rt.wheel_xy(view[0] + view[2] / 2.0, view[1] + 40.0, -300.0, 0.0);
+    f.rt.frame(0.5);
+    f.rt.frame(0.5);
+    let moved = f.rt.presented("editor").unwrap().0;
+    assert!((moved[0] - wide[0]).abs() > 100.0, "the editor scrolled sideways: {wide:?} to {moved:?}");
+    assert!(!f.doc_text().contains("on.\n "), "wrapping never changes the text");
+
+    // Back on: the line is not written when it is the default.
+    f.click("wrap");
+    assert!(f.rt.state.settings.text_wrap);
+    assert!(!fs::read_to_string(f.settings()).unwrap().contains("text_wrap"));
+    assert!(f.rt.presented("editor").unwrap().0[2] <= view[2]);
+}

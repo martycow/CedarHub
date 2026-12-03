@@ -296,10 +296,11 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         .child(divider(t.ink, 22.0))
         .child(status)
         .child(spacer())
+        .child(wrap_toggle(s, t, true))
         .child(history_buttons(s, t))
         .child(text("Cmd+S").font(t.body).color(t.ink_muted))
         .child(save);
-    let field = text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink)
+    let field = unwrapped(s, text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink))
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| match s.doc.as_mut() {
             Some(doc) => &mut doc.edit,
@@ -310,14 +311,40 @@ fn editor_panel(s: &State, t: &Theme) -> El {
     let field = if live_preview(&doc.name, &doc.edit) { decorated(field, &doc.edit, &doc.rel, t, s) } else { field };
     let tools = s.can_format();
     // Room under the last line, so the floating toolbar never hides it.
-    let viewport = col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+    let viewport = scroll_text(s, col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0))
         .child(col().w_full().padding(22.0).pb(if tools { 88.0 } else { 22.0 }).child(field));
     let mut inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(viewport);
     if tools {
         inner = inner.child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
     }
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+/// The Wrap switch of a text editor: on, long lines wrap at the editor width; off, they run on
+/// and the editor scrolls sideways. It is one setting for every editor.
+fn wrap_toggle(s: &State, t: &Theme, on_paper: bool) -> El {
+    let on = s.settings.text_wrap;
+    let (fg, line, fill) = match (on_paper, on) {
+        (true, true) => (t.paper, t.ink, t.ink),
+        (true, false) => (t.ink, t.ink, t.paper),
+        (false, true) => (t.text, t.muted, t.selected),
+        (false, false) => (t.muted, t.line_dim, t.bar),
+    };
+    el().key("wrap").role("switch").label("Text wrap").help("Wrap long lines. Off: lines run on and the editor scrolls sideways.").checked(on).focusable(true)
+        .h(if on_paper { 38.0 } else { 33.0 }).px(11.0).center().border(2.0, line).fill(fill).focus_ring(2.0, 2.0, t.focus)
+        .child(text(if on { "Wrap: on" } else { "Wrap: off" }).font(t.body).color(fg))
+        .on_press(|s: &mut State| s.toggle_wrap())
+}
+
+/// An editor field as the Wrap setting says: wrapped at its width, or with lines running on.
+fn unwrapped(s: &State, field: El) -> El {
+    if s.settings.text_wrap { field } else { field.nowrap() }
+}
+
+/// The scroll viewport of an editor: down only while lines wrap, both ways when they run on.
+fn scroll_text(s: &State, viewport: El) -> El {
+    let viewport = viewport.scroll(ScrollSpec { stick_bottom: false });
+    if s.settings.text_wrap { viewport } else { viewport.scroll_xy() }
 }
 
 /// Undo and Redo for the open document, in the editor header. A press keeps the editor focused.
@@ -776,6 +803,10 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text("Font smoothing").font(t.body).color(t.text))
             .child(spacer())
             .child(modes))
+        .child(row().w_full().gap(11.0).items_center()
+            .child(text("Text wrap in editors").font(t.body).color(t.text))
+            .child(spacer())
+            .child(wrap_toggle(s, t, false)))
         .child(stepper(t, "h1", "Heading 1 size", s.settings.h1_steps, H1_STEPS, 1))
         .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2))
         .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
@@ -1042,7 +1073,7 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .child(paper_button("record-delete", "Delete").on_press(move |s: &mut State| s.ask_delete_record(kind)));
     let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).child(links);
 
-    let body = text_input(&d.body, t.body).key("record-body").label(if kind == Kind::Task { "Notes" } else { "Body" }).color(t.ink)
+    let body = unwrapped(s, text_input(&d.body, t.body).key("record-body").label(if kind == Kind::Task { "Notes" } else { "Body" }).color(t.ink))
         .placeholder(match kind {
             Kind::Task => "Notes (Markdown)",
             Kind::Lens => "Your notes on this lens: what it asks, in your own words (Markdown)",
@@ -1054,8 +1085,7 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"));
     // Pictures are looked up from the project folder.
     let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
-    let viewport = col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+    let viewport = scroll_text(s, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0))
         .child(col().w_full().padding(22.0).pb(88.0).child(body));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(viewport)
         .child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));

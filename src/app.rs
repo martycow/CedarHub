@@ -708,6 +708,12 @@ impl State {
         self.persist_settings();
     }
 
+    /// Turns wrapping of long lines in the text editors on or off.
+    pub fn toggle_wrap(&mut self) {
+        self.settings.text_wrap = !self.settings.text_wrap;
+        self.persist_settings();
+    }
+
     /// Changes the size of Markdown headings of `level` (1 or 2) by `delta` steps, within limits.
     pub fn step_heading(&mut self, level: u8, delta: i32) {
         let (steps, limits) = match level {
