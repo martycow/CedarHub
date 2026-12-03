@@ -5,8 +5,9 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
+- **Stage 2 has started:** files and folders can be created, renamed and deleted from the project tree, and images open in a viewer and show inside Markdown documents.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
-- Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and image placeholders are drawn over it. Other text files stay plain.
+- Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
 
 ## Build, run, test
 
@@ -16,19 +17,21 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 32 passed |
+| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 40 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`) | works |
 
-Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
+Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
 ## How Stage 1 behaves
 
 - **Root boundary:** every read and write goes through `workspace::Root`, which refuses `..`, absolute paths and symlinks that resolve outside the chosen root. Save never creates files.
+- **Tree commands:** New file, New folder, Rename and Delete act on the selected row (new entries go into the selected folder, or next to the selected file). Names are checked (`Root::check_name`), nothing existing is ever replaced, and a symlink is renamed or deleted itself, never its target. Delete always asks first and moves the entry to the macOS Trash (`trash` crate, `NSFileManager`); tests delete for good inside their temp folder. Renaming keeps the open document and its unsaved edits.
+- **Images:** PNG, JPEG, GIF, WebP and BMP files up to 32 MB open in a viewer (fitted to the panel; pictures up to 256 px are scaled without blur). A Markdown line that is only an image shows the picture when its target is an image file inside the project root, relative to the document; web addresses are never fetched, and anything else shows the placeholder.
 - **Unsaved changes:** switching file, changing folder, closing or quitting with unsaved edits asks Save / Discard / Cancel.
 - **External changes:** Save asks Overwrite / Reload / Cancel when the file changed on disk since it was opened.
 - **Errors:** read, write and settings errors show in the status bar.
-- **Live preview:** `src/markdown.rs` only reports byte ranges to style; it never rewrites the text, so Save writes exactly what was typed. Off for files over 256 KB. Images show a placeholder, not the picture. Differences from the design: markers are dimmed inline (not in a left gutter); with no bold face, `**strong**` is the accent colour and `*emphasis*` is underlined.
+- **Live preview:** `src/markdown.rs` only reports byte ranges to style; it never rewrites the text, so Save writes exactly what was typed. Off for files over 256 KB. Differences from the design: markers are dimmed inline (not in a left gutter); with no bold face, `**strong**` is the accent colour and `*emphasis*` is underlined.
 - **Formatting toolbar:** Markdown files show a floating bar at the bottom of the editor (H1, H2, bold, italic, code, bullet, quote, link). Each button toggles the Markdown markers around the selection or on its lines as one edit and keeps the editor focused; `markdown::format` computes the change.
 - **Undo / Redo:** per open document, from the keyboard (with the focus anywhere in the window) or the Undo / Redo buttons in the editor header. A toolbar command is one step. The history starts empty when a file is opened or reloaded and survives Save; undoing back to the saved text makes the document clean.
 - **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.

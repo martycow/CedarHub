@@ -8,6 +8,7 @@ publish = false
 # (see Rune crates/rune/README.md "Depending on Rune").
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2", features = ["native-file-dialog"] }
+trash = "5"
 
 [dev-dependencies]
 tempfile = "3"

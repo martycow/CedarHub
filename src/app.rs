@@ -1,13 +1,15 @@
 //! Application state and actions. Views only read this state and call these actions.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use rune::{FileDialogOptions, FontSmoothing, TextEdit, Tx};
+use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, TextEdit, Tx};
 
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
-use crate::workspace::Root;
+use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +44,33 @@ impl Doc {
     }
 }
 
+/// The open image.
+pub struct Asset {
+    pub rel: PathBuf,
+    pub name: String,
+    pub image: Image,
+    /// Width and height in pixels.
+    pub size: [u32; 2],
+    /// File size in bytes.
+    pub bytes: usize,
+}
+
+/// Whether `name` is an image the viewer and the live preview can show, by its extension.
+pub fn is_image(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|ext| lower.ends_with(ext))
+}
+
+/// What a name typed into the name dialog is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameOp {
+    /// A new file in this folder.
+    NewFile(PathBuf),
+    /// A new folder in this folder.
+    NewDir(PathBuf),
+    Rename(PathBuf),
+}
+
 /// Something the user asked for that would drop unsaved changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Intent {
@@ -57,6 +86,10 @@ pub enum Prompt {
     Unsaved(Intent),
     /// The file changed on disk since it was loaded; Save waits for Overwrite, Reload or Cancel.
     Conflict,
+    /// Waits for a name in [`State::name_edit`], then Create / Rename or Cancel.
+    Name(NameOp),
+    /// Waits for Delete or Cancel before deleting this entry.
+    Delete(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +106,18 @@ pub struct State {
     expanded: BTreeSet<PathBuf>,
     pub rows: Vec<Row>,
     pub doc: Option<Doc>,
+    /// The open image; `doc` is `None` while one is shown.
+    pub asset: Option<Asset>,
+    /// The tree row the New / Rename / Delete commands act on.
+    pub selected: Option<PathBuf>,
+    /// The field of the name dialog, and what is wrong with its content.
+    pub name_edit: TextEdit,
+    pub name_error: Option<String>,
+    /// How Delete removes entries: the app uses the Trash, tests delete for good.
+    pub delete: Delete,
+    images: ImageCache,
+    /// Images of the open Markdown document by project path; `None` when one cannot be shown.
+    inline: RefCell<HashMap<PathBuf, Option<Image>>>,
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
@@ -99,6 +144,14 @@ impl State {
             expanded: BTreeSet::new(),
             rows: Vec::new(),
             doc: None,
+            asset: None,
+            selected: None,
+            name_edit: TextEdit::new(""),
+            name_error: None,
+            delete: Delete::Permanent,
+            // Decoding is waited for where an image is opened, so nothing needs waking.
+            images: ImageCache::new(Arc::new(|| {})),
+            inline: RefCell::new(HashMap::new()),
             notice: None,
             prompt: None,
             settings_open: false,
@@ -134,6 +187,9 @@ impl State {
                 self.root = Some(root);
                 self.expanded.clear();
                 self.doc = None;
+                self.asset = None;
+                self.selected = None;
+                self.inline.borrow_mut().clear();
                 self.notice = None;
                 self.rebuild_rows();
                 self.persist_settings();
@@ -186,7 +242,7 @@ impl State {
 
     /// Runs `intent`, first asking what to do with unsaved changes when there are any.
     pub fn request(&mut self, intent: Intent, tx: &mut Tx) {
-        if matches!(&intent, Intent::Open(rel) if self.doc.as_ref().is_some_and(|d| &d.rel == rel)) {
+        if matches!(&intent, Intent::Open(rel) if self.open_rel() == Some(rel.as_path())) {
             return;
         }
         if self.dirty() {
@@ -221,7 +277,54 @@ impl State {
         self.load(rel);
     }
 
+    /// The path of the open document or image.
+    pub fn open_rel(&self) -> Option<&Path> {
+        self.doc.as_ref().map(|d| d.rel.as_path()).or(self.asset.as_ref().map(|a| a.rel.as_path()))
+    }
+
+    fn decode(&self, rel: &Path) -> Result<(Image, [u32; 2], usize), String> {
+        let root = self.root.as_ref().ok_or("No project folder is open")?;
+        let bytes = root.read_bytes(rel, MAX_IMAGE_BYTES).map_err(|e| e.to_string())?;
+        let len = bytes.len();
+        let image = self.images.load(bytes);
+        let size = image.wait().map_err(|e| format!("Cannot show {}: {e}", rel.display()))?;
+        Ok((image, size, len))
+    }
+
+    fn load_image(&mut self, rel: &Path) {
+        match self.decode(rel) {
+            Ok((image, size, bytes)) => {
+                let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.asset = Some(Asset { rel: rel.to_path_buf(), name, image, size, bytes });
+                self.doc = None;
+                self.inline.borrow_mut().clear();
+                self.notice = None;
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// The image a Markdown document at `doc` shows for the link target `src`: a file inside
+    /// the project, relative to the document's folder. Decoded once per open document.
+    pub fn inline_image(&self, doc: &Path, src: &str) -> Option<Image> {
+        let src = src.trim().trim_start_matches('<').trim_end_matches('>');
+        // No web addresses: nothing is fetched from the network.
+        if src.is_empty() || src.contains("://") || src.starts_with('/') || !is_image(src) {
+            return None;
+        }
+        let rel = workspace::normalize(&doc.parent().unwrap_or(Path::new("")).join(src.replace("%20", " ")))?;
+        if let Some(known) = self.inline.borrow().get(&rel) {
+            return known.clone();
+        }
+        let image = self.decode(&rel).ok().map(|(image, _, _)| image);
+        self.inline.borrow_mut().insert(rel, image.clone());
+        image
+    }
+
     fn load(&mut self, rel: &Path) {
+        if is_image(&rel.to_string_lossy()) {
+            return self.load_image(rel);
+        }
         let Some(root) = &self.root else { return };
         match root.read_text(rel) {
             Ok(disk) => {
@@ -231,6 +334,8 @@ impl State {
                 (edit.anchor, edit.focus) = (0, 0);
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.doc = Some(Doc { rel: rel.to_path_buf(), name, baseline: edit.text.clone(), edit, disk, crlf });
+                self.asset = None;
+                self.inline.borrow_mut().clear();
                 self.notice = None;
             }
             Err(e) => self.error(e),
@@ -379,5 +484,139 @@ impl State {
         if let Some(doc) = self.doc.as_mut() {
             doc.edit.redo();
         }
+    }
+
+    // ── Project tree commands ──────────────────────────────────────────────────────────────
+
+    /// The folder new entries go to: the selected folder, or the folder of the selected file.
+    fn target_dir(&self) -> PathBuf {
+        match &self.selected {
+            Some(rel) if self.rows.iter().any(|r| &r.rel == rel && r.is_dir) => rel.clone(),
+            Some(rel) => rel.parent().map(Path::to_path_buf).unwrap_or_default(),
+            None => PathBuf::new(),
+        }
+    }
+
+    fn ask_name(&mut self, op: NameOp, text: &str) {
+        if self.root.is_none() || self.prompt.is_some() {
+            return;
+        }
+        self.name_edit = TextEdit::new(text);
+        // Select the name without its extension, ready to be typed over.
+        let stem = text.rfind('.').filter(|i| *i > 0).unwrap_or(text.len());
+        self.name_edit.set_selection(0, stem);
+        self.name_error = None;
+        self.prompt = Some(Prompt::Name(op));
+    }
+
+    pub fn ask_new_file(&mut self) {
+        self.ask_name(NameOp::NewFile(self.target_dir()), "untitled.md");
+    }
+
+    pub fn ask_new_dir(&mut self) {
+        self.ask_name(NameOp::NewDir(self.target_dir()), "New folder");
+    }
+
+    pub fn ask_rename(&mut self) {
+        if let Some(rel) = self.selected.clone() {
+            let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.ask_name(NameOp::Rename(rel), &name);
+        }
+    }
+
+    pub fn ask_delete(&mut self) {
+        if let (Some(rel), None) = (self.selected.clone(), &self.prompt) {
+            self.prompt = Some(Prompt::Delete(rel));
+        }
+    }
+
+    /// Name dialog: create or rename with the typed name. A refused name keeps the dialog open
+    /// and says why.
+    pub fn name_submit(&mut self, tx: &mut Tx) {
+        let (Some(Prompt::Name(op)), Some(root)) = (self.prompt.clone(), self.root.clone()) else { return };
+        let name = self.name_edit.text.trim().to_string();
+        let done = match &op {
+            NameOp::NewFile(dir) => root.create_file(dir, &name),
+            NameOp::NewDir(dir) => root.create_dir(dir, &name),
+            NameOp::Rename(rel) if rel.file_name().is_some_and(|old| old.to_string_lossy() == name) => Ok(rel.clone()),
+            NameOp::Rename(rel) => root.rename(rel, &name),
+        };
+        let new = match done {
+            Ok(new) => new,
+            Err(e) => {
+                self.name_error = Some(e.to_string());
+                return;
+            }
+        };
+        self.prompt = None;
+        self.notice = None;
+        match op {
+            NameOp::NewFile(dir) | NameOp::NewDir(dir) => {
+                if !dir.as_os_str().is_empty() {
+                    self.expanded.insert(dir);
+                }
+                self.selected = Some(new.clone());
+                self.rebuild_rows();
+                if self.rows.iter().any(|r| r.rel == new && !r.is_dir) {
+                    self.request(Intent::Open(new), tx);
+                }
+            }
+            NameOp::Rename(old) => {
+                self.moved(&old, &new);
+                self.rebuild_rows();
+            }
+        }
+    }
+
+    /// Follows a rename of `old` to `new` in everything that names a path under it. Unsaved
+    /// edits of a renamed document stay in the editor.
+    fn moved(&mut self, old: &Path, new: &Path) {
+        let swap = |p: &Path| p.strip_prefix(old).ok().map(|rest| if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) });
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(doc) = self.doc.as_mut()
+            && let Some(rel) = swap(&doc.rel)
+        {
+            doc.name = name(&rel);
+            doc.rel = rel;
+        }
+        if let Some(asset) = self.asset.as_mut()
+            && let Some(rel) = swap(&asset.rel)
+        {
+            asset.name = name(&rel);
+            asset.rel = rel;
+        }
+        if let Some(rel) = self.selected.as_deref().and_then(swap) {
+            self.selected = Some(rel);
+        }
+        self.expanded = self.expanded.iter().map(|p| swap(p).unwrap_or_else(|| p.clone())).collect();
+        self.inline.borrow_mut().clear();
+    }
+
+    /// Whether deleting `rel` would drop unsaved edits of the open document.
+    pub fn delete_drops_edits(&self, rel: &Path) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.dirty() && d.rel.starts_with(rel))
+    }
+
+    /// Delete prompt: delete the entry, closing the document or image when it was inside.
+    pub fn delete_confirm(&mut self) {
+        let (Some(Prompt::Delete(rel)), Some(root)) = (self.prompt.take(), self.root.clone()) else { return };
+        match root.delete(&rel, self.delete) {
+            Ok(()) => {
+                if self.doc.as_ref().is_some_and(|d| d.rel.starts_with(&rel)) {
+                    self.doc = None;
+                }
+                if self.asset.as_ref().is_some_and(|a| a.rel.starts_with(&rel)) {
+                    self.asset = None;
+                }
+                self.selected = None;
+                self.expanded.retain(|p| !p.starts_with(&rel));
+                self.inline.borrow_mut().clear();
+                let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let how = if self.delete == Delete::Trash { "Moved to Trash" } else { "Deleted" };
+                self.notice = Some(Notice::Info(format!("{how}: {name}")));
+            }
+            Err(e) => self.error(e),
+        }
+        self.rebuild_rows();
     }
 }

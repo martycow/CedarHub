@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use rune::{Color, Cursor, Cx, Drag, El, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{Color, Cursor, Cx, Drag, El, ImageFilter, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
-use crate::app::{Intent, Notice, Prompt, Row, State};
+use crate::app::{Asset, Doc, Intent, NameOp, Notice, Prompt, Row, State};
 use crate::markdown::{self, Format, Kind};
 use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WIDTH};
 
@@ -107,7 +107,9 @@ fn page_header(t: &Theme) -> El {
 }
 
 fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
-    let selected = s.doc.as_ref().is_some_and(|d| d.rel == r.rel);
+    // The open file has the bright frame; the row the tree commands act on a dim one.
+    let open_here = s.open_rel() == Some(r.rel.as_path());
+    let selected = open_here || s.selected.as_deref() == Some(r.rel.as_path());
     let chevron = match (r.is_dir, r.open) {
         (true, true) => icon(icons::CHEVRON_DOWN, (5.0, 3.0), 2.0, t.muted),
         (true, false) => icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 2.0, t.muted),
@@ -120,9 +122,10 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
     };
     let (rel, is_dir, open) = (r.rel.clone(), r.is_dir, r.open);
     let key_rel = r.rel.clone();
+    let glyph = if !r.is_dir && crate::app::is_image(&r.name) { icon(icons::ASSETS, (11.0, 8.0), 2.0, t.text) } else { glyph };
     let mut item = row().key(path_key("tree", &r.rel)).role("treeitem").label(r.name.clone()).focusable(true)
         .w_full().h(33.0).pl(6.0 + r.depth as f32 * 22.0).pr(11.0).gap(8.0).items_center()
-        .border(2.0, if selected { t.focus } else { t.focus.alpha(0.0) })
+        .border(2.0, if open_here { t.focus } else if selected { t.line_dim } else { t.focus.alpha(0.0) })
         .fill(if selected { t.selected } else { t.panel })
         .hover_fill(t.selected)
         .focus_ring(2.0, -2.0, t.focus)
@@ -131,16 +134,24 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         .child(glyph)
         .child(text(r.name.clone()).font(t.body).color(t.text).truncate())
         .on_press_tx(move |s: &mut State, tx| {
+            s.selected = Some(rel.clone());
             if is_dir { s.toggle_dir(&rel) } else { s.request(Intent::Open(rel.clone()), tx) }
-        });
-    if is_dir {
-        item = item.expanded(open).on_key(move |s: &mut State, ev: &KeyEvent, _: &mut Tx| match ev.key {
-            Key::Right if !open => { s.set_dir_open(&key_rel, true); true }
-            Key::Left if open => { s.set_dir_open(&key_rel, false); true }
+        })
+        .on_key(move |s: &mut State, ev: &KeyEvent, _: &mut Tx| match ev.key {
+            Key::Right if is_dir && !open => { s.set_dir_open(&key_rel, true); true }
+            Key::Left if is_dir && open => { s.set_dir_open(&key_rel, false); true }
+            // Cmd+Backspace asks to delete the focused row, as in Finder.
+            Key::Backspace if ev.mods.cmd => {
+                s.selected = Some(key_rel.clone());
+                s.ask_delete();
+                true
+            }
             _ => false,
         });
+    if is_dir {
+        item = item.expanded(open);
     }
-    if selected && s.dirty() {
+    if open_here && s.dirty() {
         item = item.child(el().size(8.0, 8.0).fill(t.accent_hi).label("unsaved"));
     }
     item
@@ -158,9 +169,29 @@ fn tree_panel(s: &State, t: &Theme) -> El {
         col().key("tree").role("tree").label("Project tree").focus_group().w_full().gap(4.0).padding(4.0)
             .children(s.rows.iter().map(|r| tree_row(s, t, r)))
     };
+    let tool = |key: &str, name: &str, on: bool, content: El| {
+        row().key(key.to_string()).role("button").label(name.to_string()).help(name.to_string()).focusable(true)
+            .disabled(!on).opacity(if on { 1.0 } else { 0.45 })
+            .h(33.0).min_w(33.0).px(6.0).gap(2.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected)
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(content)
+    };
+    let (has_root, picked) = (s.root.is_some(), s.selected.is_some());
+    let tools = row().key("tree-tools").role("toolbar").label("Project tree commands").focus_group().gap(4.0).pt(8.0)
+        .child(tool("tree-new-file", "New file (Cmd+N)", has_root, row().gap(2.0).items_start()
+            .child(icon(icons::FILE, (11.0, 10.0), 2.0, t.text)).child(icon(icons::PLUS, (5.0, 5.0), 2.0, t.title)))
+            .on_press(|s: &mut State| s.ask_new_file()))
+        .child(tool("tree-new-dir", "New folder", has_root, row().gap(2.0).items_start()
+            .child(icon(icons::FOLDER_OUTLINE, (11.0, 8.0), 2.0, t.text)).child(icon(icons::PLUS, (5.0, 5.0), 2.0, t.title)))
+            .on_press(|s: &mut State| s.ask_new_dir()))
+        .child(tool("tree-rename", "Rename", picked, icon(icons::PENCIL, (7.0, 7.0), 2.0, t.text))
+            .on_press(|s: &mut State| s.ask_rename()))
+        .child(tool("tree-delete", "Delete (Cmd+Backspace)", picked, icon(icons::TRASH, (7.0, 8.0), 2.0, t.text))
+            .on_press(|s: &mut State| s.ask_delete()));
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
-            .child(text("PROJECT TREE").font(t.body).color(t.title)))
+            .child(text("PROJECT TREE").font(t.body).color(t.title))
+            .child(tools))
         .child(col().key("tree-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(body));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
@@ -194,7 +225,29 @@ fn tree_handle(t: &Theme) -> El {
         })
 }
 
+/// The image viewer: the picture fitted into the panel, with its size in the header.
+fn asset_panel(a: &Asset, t: &Theme) -> El {
+    let kb = (a.bytes as f32 / 1024.0).ceil();
+    let header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(icon(icons::ASSETS, (11.0, 8.0), 2.0, t.ink))
+        .child(text(a.name.clone()).font(t.heading).color(t.ink).truncate())
+        .child(divider(t.ink, 22.0))
+        .child(text(format!("{} x {} px", a.size[0], a.size[1])).key("asset-size").font(t.body).color(t.ink_muted))
+        .child(spacer())
+        .child(text(format!("{kb} KB")).font(t.body).color(t.ink_muted));
+    // Small pictures are pixel art: scale them up without blur.
+    let filter = if a.size[0].max(a.size[1]) <= 256 { ImageFilter::Nearest } else { ImageFilter::Linear };
+    let picture = el().key("asset-image").role("img").label(a.name.clone()).w_full().grow(1.0).min_h(0.0)
+        .pixels_fit(a.image.pixels(), SurfaceFit::Fit).image_filter(filter);
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header)
+        .child(col().w_full().grow(1.0).min_h(0.0).padding(22.0).child(picture));
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
 fn editor_panel(s: &State, t: &Theme) -> El {
+    if let Some(asset) = &s.asset {
+        return asset_panel(asset, t);
+    }
     let Some(doc) = &s.doc else {
         let hint = if s.root.is_some() { "Select a file in the project tree." } else { "Choose a project folder to start." };
         let inner = col().w_full().grow(1.0).center().child(text(hint).font(t.body).color(t.ink_muted));
@@ -227,7 +280,7 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         })
         // Return in a field without `on_submit` goes to the default button; an editor types a newline.
         .on_submit(|s: &mut State, _| if let Some(doc) = s.doc.as_mut() { doc.edit.insert("\n") });
-    let field = if live_preview(&doc.name, &doc.edit) { decorated(field, &doc.edit, t, &s.settings) } else { field };
+    let field = if live_preview(&doc.name, &doc.edit) { decorated(field, doc, t, s) } else { field };
     let tools = s.can_format();
     // Room under the last line, so the floating toolbar never hides it.
     let viewport = col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
@@ -288,7 +341,8 @@ pub fn live_preview(name: &str, edit: &TextEdit) -> bool {
 
 /// Styles the Markdown source in `field` in place: the text stays the raw source, and
 /// headings, markers, emphasis, code, quotes and images are drawn over it.
-fn decorated(mut field: El, edit: &TextEdit, t: &Theme, settings: &crate::settings::Settings) -> El {
+fn decorated(mut field: El, doc: &Doc, t: &Theme, s: &State) -> El {
+    let (edit, settings) = (&doc.edit, &s.settings);
     let src = &edit.text;
     let mut spans = Vec::new();
     let mut fills = Vec::new();
@@ -321,10 +375,26 @@ fn decorated(mut field: El, edit: &TextEdit, t: &Theme, settings: &crate::settin
             Kind::CodeLine => fills.push(LineFill::new(a, b).bg(t.paper_inset).radius(0.0)),
             Kind::Quote => fills.push(LineFill::new(a, b).left_bar(2.0, t.accent)),
             Kind::Image { alt } => {
-                let label = format!("[image: {}]", &src[alt]);
-                let placeholder = el().w_full().h(110.0).mt(11.0).center().fill(t.paper_inset).border(2.0, t.ink_muted).border_dash(6.0, 6.0)
-                    .child(text(label).font(t.body).color(t.ink_muted).truncate());
-                field = field.line_widget(b, 132.0, placeholder);
+                // `![alt](target)`: the target follows the alt text and `](`.
+                let target = src[alt.end + 2..b].trim_end().trim_end_matches(')');
+                let target = target.split_once(" \"").map_or(target, |(path, _title)| path);
+                if let Some(image) = s.inline_image(&doc.rel, target)
+                    && let Some([w, h]) = image.size().filter(|[w, h]| *w > 0 && *h > 0)
+                {
+                    // At most 594 x 330 pt, keeping the shape; small pixel art is not blurred.
+                    let k = (594.0 / w as f32).min(330.0 / h as f32).min(if w.max(h) <= 256 { 4.0 } else { 1.0 });
+                    let (dw, dh) = ((w as f32 * k).round(), (h as f32 * k).round());
+                    let filter = if w.max(h) <= 256 { ImageFilter::Nearest } else { ImageFilter::Linear };
+                    // The line widget is as wide as the text column; the picture keeps its own size in it.
+                    let picture = el().role("img").label(src[alt].to_string()).size(dw, dh)
+                        .pixels(image.pixels()).image_filter(filter);
+                    field = field.line_widget(b, dh + 22.0, row().w_full().h(dh + 22.0).pt(11.0).items_start().child(picture));
+                } else {
+                    let label = format!("[image: {}]", &src[alt]);
+                    let placeholder = el().w_full().h(110.0).mt(11.0).center().fill(t.paper_inset).border(2.0, t.ink_muted).border_dash(6.0, 6.0)
+                        .child(text(label).font(t.body).color(t.ink_muted).truncate());
+                    field = field.line_widget(b, 132.0, placeholder);
+                }
             }
         }
     }
@@ -361,6 +431,12 @@ fn status_bar(s: &State, t: &Theme) -> El {
             bar = bar.child(sep()).child(text("Live preview").key("live-preview").font(t.body).color(t.muted));
         }
     }
+    if let Some(asset) = &s.asset {
+        let (tag, _) = file_kind(&asset.name);
+        bar = bar
+            .child(el().px(4.0).py(3.0).border(2.0, t.muted).child(text(tag).font(t.small).color(t.muted)))
+            .child(text("Image").font(t.body).color(t.muted));
+    }
     match &s.notice {
         Some(Notice::Error(msg)) => {
             bar = bar.child(row().key("notice-error").role("alert").gap(8.0).items_center().shrink()
@@ -382,9 +458,58 @@ fn status_bar(s: &State, t: &Theme) -> El {
     bar
 }
 
+/// The dialog that asks for the name of a new or renamed entry.
+fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
+    let place = |dir: &std::path::Path| if dir.as_os_str().is_empty() { "the project folder".to_string() } else { dir.display().to_string() };
+    let (title, body, action) = match op {
+        NameOp::NewFile(dir) => ("New file", format!("Create a file in {}.", place(dir)), "Create"),
+        NameOp::NewDir(dir) => ("New folder", format!("Create a folder in {}.", place(dir)), "Create"),
+        NameOp::Rename(rel) => ("Rename", format!("New name for {}.", rel.display()), "Rename"),
+    };
+    let field = text_input(&s.name_edit, t.body).key("name-input").label("Name").color(t.ink).autofocus()
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(|s: &mut State| &mut s.name_edit)
+        .on_submit(|s: &mut State, tx| s.name_submit(tx));
+    let mut inner = col().w_full().padding(22.0).gap(22.0)
+        .child(text(title).font(t.heading).color(t.title))
+        .child(text(body).font(t.body).color(t.text))
+        .child(el().w_full().px(11.0).py(8.0).fill(t.paper).border(2.0, t.muted).child(field));
+    if let Some(why) = &s.name_error {
+        inner = inner.child(text(why.clone()).key("name-error").role("alert").font(t.body).color(t.accent_hi));
+    }
+    let inner = inner.child(row().w_full().gap(16.0)
+        .child(button(t, "prompt-cancel", "Cancel", false, false).on_press(|s: &mut State| s.prompt_cancel()))
+        .child(spacer())
+        .child(button(t, "name-ok", action, true, false).on_press_tx(|s: &mut State, tx| s.name_submit(tx))));
+    let dialog = col().key("prompt").role("dialog").label(title).w(560.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
+    if let Prompt::Name(op) = prompt {
+        return name_dialog(s, t, op);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
+        Prompt::Name(_) => unreachable!("handled above"),
+        Prompt::Delete(rel) => {
+            let is_dir = s.rows.iter().any(|r| &r.rel == rel && r.is_dir);
+            let how = if s.delete == crate::workspace::Delete::Trash { "It moves to the Trash." } else { "This cannot be undone." };
+            let mut body = format!("Delete {}{}? {how}", rel.display(), if is_dir { " and everything in it" } else { "" });
+            if s.delete_drops_edits(rel) {
+                body.push_str(" Unsaved changes in the open document will be lost.");
+            }
+            (
+                "Delete",
+                body,
+                row().gap(16.0)
+                    .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                    .child(spacer())
+                    .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_confirm())),
+            )
+        }
         Prompt::Unsaved(_) => (
             "Unsaved changes",
             format!("{name} has unsaved changes."),
@@ -495,6 +620,9 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('s') {
         s.save();
+        true
+    } else if ev.is_command('n') && !s.settings_open {
+        s.ask_new_file();
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

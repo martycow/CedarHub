@@ -23,17 +23,20 @@ fn init() -> State {
     let settings = path.as_deref().map(settings::Settings::load).unwrap_or_default();
     // `cedarhub [FOLDER]` opens that folder instead of the last one.
     let root = rune::extra_args().first().map(std::path::PathBuf::from);
-    State::new(settings, path, root)
+    let mut state = State::new(settings, path, root);
+    // Delete moves entries to the Trash, where they can be put back.
+    state.delete = workspace::Delete::Trash;
+    state
 }
 
-/// Headless snapshot scenes (`--snap out.png --scene dirty`): the first file of the open root,
+/// Headless snapshot scenes (`--snap out.png --scene dirty`): the first text file of the open root,
 /// optionally edited, with the unsaved-changes prompt or with the settings dialog.
 fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
     s.settings_open = settings;
     while let Some(dir) = s.rows.iter().find(|r| r.is_dir && !r.open).map(|r| r.rel.clone()) {
         s.set_dir_open(&dir, true);
     }
-    let Some(file) = s.rows.iter().find(|r| !r.is_dir).map(|r| r.rel.clone()) else { return };
+    let Some(file) = s.rows.iter().find(|r| !r.is_dir && !app::is_image(&r.name)).map(|r| r.rel.clone()) else { return };
     s.open(&file);
     if let (true, Some(doc)) = (edit, s.doc.as_mut()) {
         doc.edit.insert("Also the gate. ");
@@ -54,6 +57,17 @@ pub fn build() -> App<State> {
             ("dirty", |s| scene(s, true, false, false)),
             ("prompt", |s| scene(s, true, true, false)),
             ("settings", |s| scene(s, false, false, true)),
+            ("rename", |s| {
+                scene(s, false, false, false);
+                s.selected = s.doc.as_ref().map(|d| d.rel.clone());
+                s.ask_rename();
+            }),
+            ("image", |s| {
+                scene(s, false, false, false);
+                if let Some(image) = s.rows.iter().find(|r| !r.is_dir && app::is_image(&r.name)).map(|r| r.rel.clone()) {
+                    s.open(&image);
+                }
+            }),
         ],
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };

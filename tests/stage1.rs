@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cedarhub::app::{Intent, Notice, Prompt, State};
+use cedarhub::app::{Intent, NameOp, Notice, Prompt, State};
 use cedarhub::settings::{Settings, Smoothing};
 use cedarhub::ui::view::path_key;
 use rune::{Env, FontSmoothing, Ime, Key, KeyEvent, Mods, Runtime};
@@ -36,6 +36,11 @@ impl Fixture {
     }
     fn type_text(&mut self, text: &str) {
         self.click("editor");
+        self.rt.ime(Ime::Commit(text.to_string()));
+        self.rt.frame(0.0);
+    }
+    /// Replaces the selected text of the focused field.
+    fn enter(&mut self, text: &str) {
         self.rt.ime(Ime::Commit(text.to_string()));
         self.rt.frame(0.0);
     }
@@ -436,4 +441,148 @@ fn undo_and_redo_cover_typing_and_formatting() {
     f.rt.frame(0.0);
     f.cmd('z');
     assert_eq!(f.doc_text(), "other");
+}
+
+/// A 2 x 1 px PNG: one red and one blue pixel.
+const TINY_PNG: [u8; 70] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0x00, 0x04,
+    0xff, 0x01, 0x07, 0x00, 0x01, 0xff, 0xe2, 0x23, 0x9e, 0x59, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[test]
+fn files_and_folders_are_created_in_the_selected_folder() {
+    let mut f = fixture();
+    f.click("tree-new-file");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Name(NameOp::NewFile("".into()))));
+    // The dialog starts as "untitled.md" with the name before the extension selected.
+    f.enter("plan");
+    f.click("name-ok");
+    assert_eq!(f.disk("plan.md"), "");
+    assert_eq!(f.rt.state.doc.as_ref().unwrap().rel, Path::new("plan.md"), "the new file opens");
+
+    // With a folder selected, new entries go into it; Return in the field confirms.
+    f.click_path("notes");
+    f.click("tree-new-dir");
+    f.enter("drafts");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert!(f.root().join("notes/drafts").is_dir());
+    assert!(f.rt.find(&path_key("tree", Path::new("notes/drafts"))).is_some());
+
+    // A taken or unusable name keeps the dialog open, says why and creates nothing.
+    f.click_path("notes/relay.md");
+    f.cmd('n');
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Name(NameOp::NewFile("notes".into()))));
+    for bad in ["relay.md", "../escape.md", ".hidden"] {
+        f.rt.update(move |s, _| s.name_edit = rune::TextEdit::new(bad));
+        f.rt.frame(0.0);
+        f.click("name-ok");
+        assert!(f.rt.find("name-error").is_some(), "{bad}");
+        assert!(matches!(f.rt.state.prompt, Some(Prompt::Name(_))), "{bad}");
+    }
+    assert_eq!(f.disk("notes/relay.md"), "# Relay\n", "an existing file is never replaced");
+    assert!(!f.tmp.path().join("escape.md").exists() && !f.root().join("notes/.hidden").exists());
+    f.click("prompt-cancel");
+    assert_eq!(f.rt.state.prompt, None);
+}
+
+#[test]
+fn rename_keeps_the_open_document_and_its_unsaved_edits() {
+    let mut f = fixture();
+    f.open_relay();
+    f.type_text("X");
+    let edited = f.doc_text();
+    f.click("tree-rename");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Name(NameOp::Rename("notes/relay.md".into()))));
+    f.rt.update(|s, _| s.name_edit = rune::TextEdit::new("tower.md"));
+    f.rt.frame(0.0);
+    f.click("name-ok");
+    assert!(!f.root().join("notes/relay.md").exists());
+    assert_eq!(f.disk("notes/tower.md"), "# Relay\n", "rename moves the file as it is on disk");
+    assert_eq!(f.doc_text(), edited);
+    f.cmd('s');
+    assert_eq!(f.disk("notes/tower.md"), edited, "Save goes to the renamed file");
+
+    // Renaming a folder carries the open document inside it along.
+    f.type_text("Y");
+    f.click_path("notes");
+    f.click("tree-rename");
+    f.rt.update(|s, _| s.name_edit = rune::TextEdit::new("field"));
+    f.rt.frame(0.0);
+    f.click("name-ok");
+    assert_eq!(f.rt.state.doc.as_ref().unwrap().rel, Path::new("field/tower.md"));
+    f.cmd('s');
+    assert_eq!(f.disk("field/tower.md"), f.doc_text());
+
+    // Renaming onto an existing entry is refused.
+    f.click_path("other.txt");
+    f.click("tree-rename");
+    f.rt.update(|s, _| s.name_edit = rune::TextEdit::new("win.txt"));
+    f.rt.frame(0.0);
+    f.click("name-ok");
+    assert!(f.rt.find("name-error").is_some());
+    assert_eq!((f.disk("other.txt"), f.disk("win.txt")), ("other".to_string(), "a\r\nb\r\n".to_string()));
+}
+
+#[test]
+fn delete_asks_first_and_closes_what_was_inside() {
+    let mut f = fixture();
+    f.open_relay();
+    f.type_text("X");
+    assert!(f.rt.find("tree-delete").is_some());
+    f.click_path("notes");
+    f.click("tree-delete");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Delete("notes".into())));
+    assert!(f.root().join("notes/relay.md").exists(), "nothing is deleted before the answer");
+    f.click("prompt-cancel");
+    assert!(f.root().join("notes/relay.md").exists() && f.rt.state.dirty());
+
+    f.click("tree-delete");
+    f.click("prompt-delete");
+    assert!(!f.root().join("notes").exists());
+    assert!(f.rt.state.doc.is_none(), "the document inside the deleted folder closes");
+    assert!(f.rt.find(&path_key("tree", Path::new("notes"))).is_none());
+    assert!(f.root().is_dir() && f.tmp.path().join("secret.txt").exists());
+
+    // Cmd+Backspace on a focused row asks too.
+    f.rt.update(|_, tx| tx.focus(path_key("tree", Path::new("other.txt")), true));
+    f.rt.frame(0.0);
+    f.rt.key(KeyEvent { key: Key::Backspace, mods: Mods { cmd: true, ..Mods::default() } });
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Delete("other.txt".into())));
+    f.click("prompt-delete");
+    assert!(!f.root().join("other.txt").exists());
+}
+
+#[test]
+fn images_open_in_the_viewer_and_show_in_the_live_preview() {
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("art")).unwrap();
+    fs::write(f.root().join("art/tower.png"), TINY_PNG).unwrap();
+    fs::write(f.root().join("broken.png"), b"not a png").unwrap();
+    fs::write(f.tmp.path().join("outside.png"), TINY_PNG).unwrap();
+    fs::write(f.root().join("notes/relay.md"), "![tower](../art/tower.png)\n\n![out](../../outside.png)\n\n![web](https://example.com/a.png)\n").unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+
+    f.click_path("art");
+    f.click_path("art/tower.png");
+    let asset = f.rt.state.asset.as_ref().expect("the image opens in the viewer");
+    assert_eq!(asset.size, [2, 1]);
+    assert!(f.rt.state.doc.is_none() && f.rt.find("asset-image").is_some() && f.rt.find("save").is_none());
+
+    f.click_path("broken.png");
+    assert!(f.error().unwrap().contains("Cannot show"));
+    assert!(f.rt.state.asset.is_some(), "a failed open keeps what was shown");
+
+    f.open_relay();
+    assert!(f.rt.state.asset.is_none());
+    let s = &f.rt.state;
+    let doc = Path::new("notes/relay.md");
+    assert_eq!(s.inline_image(doc, "../art/tower.png").and_then(|i| i.size()), Some([2, 1]));
+    assert!(s.inline_image(doc, "../../outside.png").is_none(), "nothing is read outside the root");
+    assert!(s.inline_image(doc, "https://example.com/a.png").is_none(), "nothing is fetched from the web");
+    assert!(s.inline_image(doc, "../other.txt").is_none());
+    assert!(!f.rt.state.dirty());
 }

@@ -8,6 +8,17 @@ use std::path::{Component, Path, PathBuf};
 
 /// Largest text file the editor opens.
 pub const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Largest image file the viewer and the live preview decode.
+pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// How [`Root::delete`] removes an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delete {
+    /// Moves it to the system Trash, where it can be put back.
+    Trash,
+    /// Removes it for good. Used by tests, which must not touch the real Trash.
+    Permanent,
+}
 
 #[derive(Debug)]
 pub enum FsError {
@@ -16,6 +27,9 @@ pub enum FsError {
     NotADirectory(PathBuf),
     NotText(PathBuf),
     TooLarge(PathBuf, u64),
+    /// Not usable as a file or folder name; the string says why.
+    BadName(String),
+    Exists(PathBuf),
     Io { op: &'static str, path: PathBuf, source: io::Error },
 }
 
@@ -25,7 +39,9 @@ impl fmt::Display for FsError {
             FsError::Outside(p) => write!(f, "{} is outside the project root", p.display()),
             FsError::NotADirectory(p) => write!(f, "{} is not a folder", p.display()),
             FsError::NotText(p) => write!(f, "{} is not UTF-8 text", p.display()),
-            FsError::TooLarge(p, n) => write!(f, "{} is too large to edit ({} KB)", p.display(), n / 1024),
+            FsError::TooLarge(p, n) => write!(f, "{} is too large to open ({} KB)", p.display(), n / 1024),
+            FsError::BadName(why) => write!(f, "{why}"),
+            FsError::Exists(p) => write!(f, "{} already exists", p.display()),
             FsError::Io { op, path, source } => write!(f, "Cannot {op} {}: {source}", path.display()),
         }
     }
@@ -81,6 +97,98 @@ impl Root {
         Ok(full)
     }
 
+    /// The path of the entry `rel` itself, with its folder resolved inside the root. Unlike
+    /// [`Root::resolve`] it does not follow a symlink at `rel`, so renaming or deleting a link
+    /// acts on the link. The root itself has no entry path.
+    fn entry(&self, rel: &Path) -> Result<PathBuf, FsError> {
+        let (Some(name), Some(parent)) = (rel.file_name(), rel.parent()) else {
+            return Err(FsError::Outside(rel.to_path_buf()));
+        };
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(FsError::Outside(rel.to_path_buf()));
+        }
+        Ok(self.resolve(parent)?.join(name))
+    }
+
+    /// Checks a name typed by the user for a new or renamed entry.
+    pub fn check_name(name: &str) -> Result<(), FsError> {
+        let bad = |why: &str| Err(FsError::BadName(why.to_string()));
+        if name.is_empty() {
+            bad("Enter a name")
+        } else if name.starts_with('.') {
+            bad("A name cannot start with a dot (such entries are hidden)")
+        } else if name.contains(['/', '\\', ':', '\0']) || name.chars().any(char::is_control) {
+            bad("A name cannot contain / \\ : or control characters")
+        } else if name.len() > 255 {
+            bad("The name is too long")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The path for a new entry `name` in the folder `dir`, which must not exist yet.
+    fn vacant(&self, dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), FsError> {
+        Root::check_name(name)?;
+        let rel = dir.join(name);
+        let full = self.resolve(dir)?.join(name);
+        if fs::symlink_metadata(&full).is_ok() {
+            return Err(FsError::Exists(rel));
+        }
+        Ok((rel, full))
+    }
+
+    /// Creates the empty file `name` in the folder `dir`; never replaces an existing entry.
+    pub fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, FsError> {
+        let (rel, full) = self.vacant(dir, name)?;
+        fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(io_err("create", &rel))?;
+        Ok(rel)
+    }
+
+    /// Creates the folder `name` in the folder `dir`.
+    pub fn create_dir(&self, dir: &Path, name: &str) -> Result<PathBuf, FsError> {
+        let (rel, full) = self.vacant(dir, name)?;
+        fs::create_dir(&full).map_err(io_err("create", &rel))?;
+        Ok(rel)
+    }
+
+    /// Renames the entry `rel` to `name` in the same folder; never replaces an existing entry.
+    pub fn rename(&self, rel: &Path, name: &str) -> Result<PathBuf, FsError> {
+        Root::check_name(name)?;
+        let from = self.entry(rel)?;
+        fs::symlink_metadata(&from).map_err(io_err("rename", rel))?;
+        let new_rel = rel.with_file_name(name);
+        let to = from.with_file_name(name);
+        // On a case-insensitive volume a change of case only finds the entry itself.
+        let same = rel.file_name().is_some_and(|old| old.to_string_lossy().to_lowercase() == name.to_lowercase());
+        if !same && fs::symlink_metadata(&to).is_ok() {
+            return Err(FsError::Exists(new_rel));
+        }
+        fs::rename(&from, &to).map_err(io_err("rename", rel))?;
+        Ok(new_rel)
+    }
+
+    /// Deletes the entry `rel` (a folder with everything in it). A symlink is removed itself,
+    /// never what it points to. The root cannot be deleted.
+    pub fn delete(&self, rel: &Path, how: Delete) -> Result<(), FsError> {
+        let full = self.entry(rel)?;
+        let meta = fs::symlink_metadata(&full).map_err(io_err("delete", rel))?;
+        match how {
+            Delete::Trash => to_trash(&full).map_err(io_err("move to Trash", rel)),
+            Delete::Permanent if meta.is_dir() => fs::remove_dir_all(&full).map_err(io_err("delete", rel)),
+            Delete::Permanent => fs::remove_file(&full).map_err(io_err("delete", rel)),
+        }
+    }
+
+    /// The bytes of the file `rel`, up to `max` bytes long.
+    pub fn read_bytes(&self, rel: &Path, max: u64) -> Result<Vec<u8>, FsError> {
+        let full = self.resolve(rel)?;
+        let len = fs::metadata(&full).map_err(io_err("read", rel))?.len();
+        if len > max {
+            return Err(FsError::TooLarge(rel.to_path_buf(), len));
+        }
+        fs::read(&full).map_err(io_err("read", rel))
+    }
+
     /// Entries of the folder `rel`: folders first, then files, by name. Dot-entries are hidden.
     pub fn list(&self, rel: &Path) -> Result<Vec<Entry>, FsError> {
         let dir = self.resolve(rel)?;
@@ -118,6 +226,36 @@ impl Root {
         file.write_all(text.as_bytes()).map_err(io_err("save", rel))?;
         file.sync_all().map_err(io_err("save", rel))
     }
+}
+
+fn to_trash(path: &Path) -> io::Result<()> {
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    // Ask the file manager API, not Finder: no automation permission prompt.
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx.delete(path).map_err(io::Error::other)
+}
+
+/// `rel` with `.` and `..` folded away, or `None` when it climbs above the root.
+pub fn normalize(rel: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -184,5 +322,68 @@ mod tests {
         assert!(!root.path().join("new.txt").exists());
         fs::write(root.path().join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
         assert!(matches!(root.read_text(Path::new("bin.dat")), Err(FsError::NotText(_))));
+    }
+
+    #[test]
+    fn creates_renames_and_deletes_inside_root() {
+        let (_tmp, root) = fixture();
+        let file = root.create_file(Path::new("notes"), "new.md").unwrap();
+        assert_eq!(file, Path::new("notes/new.md"));
+        assert_eq!(root.read_text(&file).unwrap(), "");
+        assert!(matches!(root.create_file(Path::new("notes"), "new.md"), Err(FsError::Exists(_))));
+        assert!(matches!(root.create_dir(Path::new(""), "notes"), Err(FsError::Exists(_))));
+        let dir = root.create_dir(Path::new(""), "art").unwrap();
+        assert!(root.path().join(&dir).is_dir());
+
+        assert!(matches!(root.rename(&file, "relay.md"), Err(FsError::Exists(_))));
+        assert_eq!(root.read_text(Path::new("notes/relay.md")).unwrap(), "# Relay\n", "rename never replaces");
+        let renamed = root.rename(&file, "plan.md").unwrap();
+        assert_eq!(renamed, Path::new("notes/plan.md"));
+        assert!(!root.path().join(&file).exists() && root.path().join(&renamed).exists());
+
+        root.delete(&renamed, Delete::Permanent).unwrap();
+        root.delete(Path::new("notes"), Delete::Permanent).unwrap();
+        assert!(!root.path().join("notes").exists());
+        assert!(root.delete(Path::new(""), Delete::Permanent).is_err(), "the root is never deleted");
+        assert!(root.path().is_dir());
+    }
+
+    #[test]
+    fn refuses_bad_names_and_paths_out_of_the_root() {
+        let (tmp, root) = fixture();
+        for name in ["", ".env", "a/b", "..", "a\\b", "a:b", "a\nb"] {
+            assert!(matches!(root.create_file(Path::new(""), name), Err(FsError::BadName(_))), "{name:?}");
+            assert!(matches!(root.create_dir(Path::new(""), name), Err(FsError::BadName(_))), "{name:?}");
+            assert!(matches!(root.rename(Path::new("b.txt"), name), Err(FsError::BadName(_))), "{name:?}");
+        }
+        assert!(matches!(root.create_file(Path::new(".."), "x.txt"), Err(FsError::Outside(_))));
+        assert!(matches!(root.rename(Path::new("../secret.txt"), "x.txt"), Err(FsError::Outside(_))));
+        assert!(matches!(root.delete(Path::new("../secret.txt"), Delete::Permanent), Err(FsError::Outside(_))));
+        assert!(matches!(root.delete(Path::new("notes/../.."), Delete::Permanent), Err(FsError::Outside(_))));
+        assert_eq!(fs::read_to_string(tmp.path().join("secret.txt")).unwrap(), "secret");
+        assert!(!tmp.path().join("x.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_or_renaming_a_symlink_leaves_its_target() {
+        let (tmp, root) = fixture();
+        let secret = tmp.path().join("secret.txt");
+        std::os::unix::fs::symlink(&secret, root.path().join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.path().join("up")).unwrap();
+        assert!(matches!(root.create_file(Path::new("up"), "x.txt"), Err(FsError::Outside(_))));
+        assert!(matches!(root.delete(Path::new("up/secret.txt"), Delete::Permanent), Err(FsError::Outside(_))));
+        let moved = root.rename(Path::new("link.txt"), "moved.txt").unwrap();
+        root.delete(&moved, Delete::Permanent).unwrap();
+        root.delete(Path::new("up"), Delete::Permanent).unwrap();
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
+        assert!(tmp.path().join("project").is_dir());
+    }
+
+    #[test]
+    fn normalizes_relative_paths() {
+        assert_eq!(normalize(Path::new("notes/../art/./a.png")), Some(PathBuf::from("art/a.png")));
+        assert_eq!(normalize(Path::new("notes/../../a.png")), None);
+        assert_eq!(normalize(Path::new("/etc/passwd")), None);
     }
 }

@@ -25,11 +25,11 @@ Not verified by tests: the native folder dialog and the look of each font smooth
 
 Also implemented: Bear-like live preview for Markdown files (source stays raw; decorations only). Settings dialog (font smoothing, H1/H2 sizes), resizable project tree, floating Markdown formatting toolbar.
 
-Left for later: real inline images, Markdown markers in a left gutter, custom title bar, creating/renaming/deleting files, the pixel-art header image.
+Left for later: Markdown markers in a left gutter, custom title bar, the pixel-art header image.
 
 ## Later stages
 
-- **Stage 2:** asset viewing; tasks with stable references to entities; design blocks (manual create/edit, stable references, links to tasks/assets).
+- **Stage 2 (in progress):** done: creating/renaming/deleting files and folders, image viewing, inline images in Markdown. Remaining: other asset kinds; tasks with stable references to entities; design blocks (manual create/edit, stable references, links to tasks/assets).
 - **Stage 3:** one AI provider; MCP server read-only first, future writes only through an explicit gate; design-document builder with source-only assembly/formatting; lens reviews with user-entered lens references.
 - **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
