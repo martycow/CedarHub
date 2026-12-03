@@ -9,6 +9,7 @@ use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
 use crate::app::{AiStage, Asset, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::document;
 use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
 use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WIDTH};
@@ -86,7 +87,7 @@ fn tabs(s: &State, t: &Theme) -> El {
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
         ("Inbox", icons::FILE, (11.0, 10.0), Some(Tab::Inbox)),
-        ("Assets", icons::ASSETS, (11.0, 8.0), None),
+        ("Stats", icons::ASSETS, (11.0, 8.0), Some(Tab::Stats)),
     ];
     let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
         .border_sides([0.0, 0.0, 2.0, 0.0], t.line);
@@ -122,6 +123,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Blocks => ("Design blocks", icon(icons::BLOCKS, (11.0, 7.0), 3.0, t.title)),
         Tab::Documents => ("Design documents", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
+        Tab::Stats => ("Statistics", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -1235,6 +1237,9 @@ fn document_list(s: &State, t: &Theme) -> El {
         if d.stale {
             item = item.child(tag(t, "stale", t.accent_hi));
         }
+        if let Some(label) = s.export_state(&d.id).tag() {
+            item = item.child(tag(t, label, t.muted));
+        }
         list = list.child(item);
     }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
@@ -1298,9 +1303,19 @@ fn document_panel(s: &State, t: &Theme) -> El {
             .on_press(|s: &mut State| s.ask_ai(Mode::Format)))
         .child(dim(has_text, paper_button("document-ai-ideas".to_string(), "AI ideas", "Ask the AI provider for suggestions about this document. You confirm before anything is sent."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)));
-    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+    let mut meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
         .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections).scroll_bar_styled(bars(t, true)))
         .child(tools);
+    let file = d.exported.as_ref().map(|(path, _)| path.as_str()).unwrap_or_default();
+    let export = match s.export_state(&d.id) {
+        document::Export::Never | document::Export::Current => None,
+        document::Export::Behind => Some(format!("The exported file {file} is older than this document. Export again to bring it up to date.")),
+        document::Export::Edited => Some(format!("The exported file {file} was changed after the export. Exporting again replaces those changes (after a confirmation).")),
+        document::Export::Missing => Some(format!("The exported file {file} is gone. Export again to write it.")),
+    };
+    if let Some(note) = export {
+        meta = meta.child(text(note).key("document-export-state").font(t.body).color(t.accent).w_full().wrap());
+    }
 
     // The assembled text is read-only: it has no edit handler, and changes are made in the blocks.
     let preview = text_input(&s.assembled, t.body).key("document-preview").label("Assembled document (read-only)").color(t.ink)
@@ -1311,6 +1326,176 @@ fn document_panel(s: &State, t: &Theme) -> El {
         .child(meta)
         .child(col().key("document-scroll-preview").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(preview).scroll_bar_styled(bars(t, true)));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
+}
+
+/// One line of a statistics card: a name and its number.
+fn stat(t: &Theme, key: &str, name: &str, value: String, color: Color) -> El {
+    row().w_full().gap(11.0).items_center()
+        .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.body).color(t.muted).truncate()))
+        .child(text(value).key(format!("stat:{key}")).font(t.body).color(color))
+}
+
+/// A row of segments as wide as their counts; nothing when all are zero.
+fn share_bar(t: &Theme, parts: &[(usize, Color)]) -> El {
+    let mut bar = row().w_full().h(11.0).a11y_hidden();
+    if parts.iter().all(|(n, _)| *n == 0) {
+        return bar.fill(t.line_dim);
+    }
+    for (n, color) in parts.iter().filter(|(n, _)| *n > 0) {
+        bar = bar.child(el().grow(*n as f32).w(0.0).h_full().fill(*color));
+    }
+    bar
+}
+
+fn stat_card(t: &Theme, key: &str, title: &str, body: El) -> El {
+    col().key(format!("stats-{key}")).role("group").label(title.to_string()).grow(1.0).w(0.0).min_w(0.0).padding(16.0).gap(11.0)
+        .border(2.0, t.line).fill(t.panel)
+        .child(text(title.to_uppercase()).font(t.body).color(t.title))
+        .child(body)
+}
+
+/// Statistics: the tracker, the design texts and the project's files in numbers. It only reads.
+fn stats_panel(s: &State, t: &Theme) -> El {
+    if s.root.is_none() {
+        let inner = col().w_full().grow(1.0).center().child(text("Choose a project folder first.").font(t.body).color(t.muted));
+        return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.panel, inner));
+    }
+    let quiet = |n: usize| if n == 0 { t.muted } else { t.text };
+    let alarm = |n: usize| if n == 0 { t.muted } else { t.accent_hi };
+    let body = || col().w_full().gap(6.0);
+
+    // Tracker.
+    let k = crate::stats::tracker(&s.tasks, &s.tags, &s.today);
+    let status_colors = [t.muted, t.tags[4], t.accent_hi, t.tags[2]];
+    let parts: Vec<(usize, Color)> = k.by_status.iter().enumerate().map(|(i, (_, n))| (*n, status_colors[i % status_colors.len()])).collect();
+    let mut tracker = body()
+        .child(row().w_full().gap(11.0).items_end()
+            .child(text(k.open.to_string()).key("stat:open").font(t.display).color(t.text))
+            .child(text(format!("open of {}", k.total)).font(t.body).color(t.muted)))
+        .child(share_bar(t, &parts));
+    for (i, (name, n)) in k.by_status.iter().enumerate() {
+        tracker = tracker.child(row().w_full().gap(8.0).items_center()
+            .child(el().size(11.0, 11.0).fill(status_colors[i % status_colors.len()]))
+            .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.body).color(t.muted)))
+            .child(text(n.to_string()).key(format!("stat:status-{}", store::TASK_STATUSES[i].0)).font(t.body).color(quiet(*n))));
+    }
+    let tracker = tracker
+        .child(el().w_full().h(2.0).fill(t.line_dim))
+        .child(stat(t, "overdue", "Overdue", k.overdue.to_string(), alarm(k.overdue)))
+        .child(stat(t, "due-soon", "Due in 7 days", k.due_soon.to_string(), quiet(k.due_soon)))
+        .child(stat(t, "high", "High priority, open", k.high_priority.to_string(), quiet(k.high_priority)))
+        .child(stat(t, "no-date", "Open, no due date", k.no_due_date.to_string(), quiet(k.no_due_date)));
+
+    let mut pace = body()
+        .child(stat(t, "done-7", "Done in 7 days", k.done_7_days.to_string(), quiet(k.done_7_days)))
+        .child(stat(t, "done-30", "Done in 30 days", k.done_30_days.to_string(), quiet(k.done_30_days)))
+        .child(stat(t, "created-7", "Created in 7 days", k.created_7_days.to_string(), quiet(k.created_7_days)));
+    if let Some((title, day)) = &k.oldest_open {
+        pace = pace.child(el().w_full().h(2.0).fill(t.line_dim))
+            .child(text("Oldest open task").font(t.body).color(t.muted))
+            .child(text(format!("{title} (since {day})")).key("stat:oldest").font(t.body).color(t.text).w_full().wrap());
+    }
+
+    let mut tags = body();
+    if k.by_tag.is_empty() {
+        tags = tags.child(text("No tags yet.").font(t.body).color(t.muted));
+    }
+    for (name, color, open, all) in &k.by_tag {
+        tags = tags.child(row().w_full().gap(11.0).items_center()
+            .child(tag_chip(t, name, *color))
+            .child(spacer())
+            .child(text(format!("{open} open / {all}")).key(format!("stat:tag-{name}")).font(t.body).color(quiet(*all))));
+    }
+    let tags = tags.child(stat(t, "untagged", "Without a tag", k.untagged.to_string(), quiet(k.untagged)));
+
+    // Design texts.
+    let b = crate::stats::blocks(&s.blocks);
+    let mut blocks = body()
+        .child(stat(t, "blocks", "Blocks", b.total.to_string(), quiet(b.total)))
+        .child(share_bar(t, &[(b.draft, t.muted), (b.review, t.accent_hi), (b.done, t.tags[2])]))
+        .child(stat(t, "blocks-draft", "Draft", b.draft.to_string(), quiet(b.draft)))
+        .child(stat(t, "blocks-review", "In review", b.review.to_string(), quiet(b.review)))
+        .child(stat(t, "blocks-final", "Final", b.done.to_string(), quiet(b.done)))
+        .child(el().w_full().h(2.0).fill(t.line_dim))
+        .child(stat(t, "words", "Words", b.words.to_string(), quiet(b.words)))
+        .child(stat(t, "versions", "Versions stored", b.versions.to_string(), quiet(b.versions as usize)))
+        .child(stat(t, "blocks-empty", "Empty blocks", b.empty.to_string(), alarm(b.empty)));
+    if let Some((title, n)) = &b.most_revised {
+        blocks = blocks.child(text(format!("Most revised: {title} (v{n})")).font(t.body).color(t.muted).w_full().wrap());
+    }
+
+    let stale = s.documents.iter().filter(|d| d.stale).count();
+    let count = |state: document::Export| s.documents.iter().filter(|d| s.export_state(&d.id) == state).count();
+    let (behind, edited, missing, never) = (count(document::Export::Behind), count(document::Export::Edited), count(document::Export::Missing), count(document::Export::Never));
+    let documents = body()
+        .child(stat(t, "documents", "Documents", s.documents.len().to_string(), quiet(s.documents.len())))
+        .child(stat(t, "stale", "With stale sections", stale.to_string(), alarm(stale)))
+        .child(el().w_full().h(2.0).fill(t.line_dim))
+        .child(stat(t, "export-current", "Exports current", count(document::Export::Current).to_string(), quiet(count(document::Export::Current))))
+        .child(stat(t, "export-behind", "Exports behind", behind.to_string(), alarm(behind)))
+        .child(stat(t, "export-edited", "Export file edited", edited.to_string(), alarm(edited)))
+        .child(stat(t, "export-missing", "Export file gone", missing.to_string(), alarm(missing)))
+        .child(stat(t, "export-never", "Never exported", never.to_string(), quiet(never)))
+        .child(el().w_full().h(2.0).fill(t.line_dim))
+        .child(stat(t, "proposals", "Proposals waiting", s.proposals.len().to_string(), alarm(s.proposals.len())));
+
+    // Files.
+    let f = s.files.clone().unwrap_or_default();
+    let mut files = body()
+        .child(row().w_full().gap(11.0).items_end()
+            .child(text(crate::stats::size(f.bytes)).key("stat:bytes").font(t.display).color(t.text))
+            .child(text(format!("in {} files, {} folders", f.files, f.folders)).key("stat:files").font(t.body).color(t.muted)));
+    let kind_parts: Vec<(usize, Color)> = f.kinds.iter().enumerate().map(|(i, (_, _, bytes))| ((*bytes / 1024).max(1) as usize, t.tags[i % t.tags.len()])).collect();
+    files = files.child(share_bar(t, &kind_parts));
+    for (i, (name, n, bytes)) in f.kinds.iter().enumerate() {
+        files = files.child(row().w_full().gap(8.0).items_center()
+            .child(el().size(11.0, 11.0).fill(t.tags[i % t.tags.len()]))
+            .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.body).color(t.muted).truncate()))
+            .child(text(format!("{n} / {}", crate::stats::size(*bytes))).key(format!("stat:kind-{name}")).font(t.body).color(t.text)));
+    }
+    files = files.child(stat(t, "empty-files", "Empty files", f.empty.to_string(), alarm(f.empty as usize)));
+    if f.partial {
+        files = files.child(text(format!("The project has more than {} entries; the numbers cover the first ones.", crate::stats::MAX_ENTRIES)).font(t.body).color(t.accent_hi).w_full().wrap());
+    }
+
+    let mut heavy = body();
+    if f.heaviest.is_empty() {
+        heavy = heavy.child(text("No files yet.").font(t.body).color(t.muted));
+    }
+    for (i, (rel, bytes)) in f.heaviest.iter().enumerate() {
+        let (open, name) = (rel.clone(), rel.to_string_lossy().into_owned());
+        heavy = heavy.child(row().key(format!("heavy:{i}")).role("button").label(format!("Open {name}")).focusable(true)
+            .w_full().h(33.0).px(6.0).gap(11.0).items_center().hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().grow(1.0).min_w(0.0).child(text(name).font(t.body).color(t.text).truncate()))
+            .child(text(crate::stats::size(*bytes)).font(t.body).color(if i == 0 { t.accent_hi } else { t.muted }))
+            .on_press_tx(move |s: &mut State, tx| {
+                s.set_tab(Tab::Files);
+                s.selected = Some(open.clone());
+                s.request(Intent::Open(open.clone()), tx);
+            }));
+    }
+    if let Some((folder, bytes)) = &f.largest_folder {
+        heavy = heavy.child(el().w_full().h(2.0).fill(t.line_dim))
+            .child(stat(t, "largest-folder", &format!("Largest folder: {}", folder.to_string_lossy()), crate::stats::size(*bytes), t.text));
+    }
+
+    let head = row().w_full().gap(11.0).items_center()
+        .child(text(if s.today.is_empty() { "Numbers as of the last refresh.".to_string() } else { format!("As of {}. Hidden entries (names starting with a dot) and links are not counted.", s.today) }).font(t.body).color(t.muted))
+        .child(spacer())
+        .child(button(t, "stats-refresh", "Refresh", false, false).help("Read the records and count the files again").on_press(|s: &mut State| s.refresh_stats()));
+    let grid = col().w_full().gap(16.0).pr(22.0).pb(4.0)
+        .child(head)
+        .child(row().w_full().gap(16.0).items_start()
+            .child(stat_card(t, "tracker", "Tracker", tracker))
+            .child(col().grow(1.0).w(0.0).min_w(0.0).gap(16.0)
+                .child(stat_card(t, "pace", "Pace", pace).grow(0.0).w_full())
+                .child(stat_card(t, "tags", "Tags", tags).grow(0.0).w_full()))
+            .child(stat_card(t, "blocks", "Design blocks", blocks))
+            .child(stat_card(t, "documents", "Documents and Inbox", documents)))
+        .child(row().w_full().gap(16.0).items_start()
+            .child(stat_card(t, "files", "Files and assets", files))
+            .child(stat_card(t, "heavy", "Heaviest files", heavy)));
+    col().key("stats").grow(1.0).h_full().min_w(0.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(grid).scroll_bar_styled(bars(t, false))
 }
 
 /// The proposals MCP clients left, oldest first.
@@ -1484,11 +1669,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (side, main) = match s.tab.kind() {
         None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
+        None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };
-    let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0).child(side).child(tree_handle(&t)).child(main);
+    let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0);
+    // Statistics has no list beside it.
+    let body = if s.tab == Tab::Stats { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
     let mut root = col().w_full().h_full().fill(t.bg)
         .child(top_bar(s, &t, inset))
         .child(tabs(s, &t))
@@ -1527,7 +1715,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if s.tab != Tab::Inbox { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

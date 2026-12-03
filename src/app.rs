@@ -58,18 +58,20 @@ pub enum Tab {
     Documents,
     /// What AI clients proposed through the MCP server, waiting for Apply or Reject.
     Inbox,
+    /// Numbers about the tracker, the design texts and the project's files. Read-only.
+    Stats,
 }
 
 impl Tab {
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats)
     }
 
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents | Tab::Inbox => None,
+            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -256,6 +258,10 @@ pub struct State {
     pub versions: Vec<BlockVersion>,
     /// The version shown in the History prompt, an index into `versions`.
     pub version_pick: usize,
+    /// How the exported file of each exported document relates to the document now, by id.
+    pub exports: HashMap<String, document::Export>,
+    /// The file counts of the Statistics screen; scanned when the screen opens or on Refresh.
+    pub files: Option<crate::stats::Files>,
     /// The waiting proposals of MCP clients, oldest first, and the id of the one shown.
     pub proposals: Vec<Proposal>,
     pub proposal: Option<String>,
@@ -323,6 +329,8 @@ impl State {
             task_draft: None,
             block_draft: None,
             new_title: TextEdit::new(""),
+            exports: HashMap::new(),
+            files: None,
             proposals: Vec::new(),
             proposal: None,
             proposed: TextEdit::new(""),
@@ -994,6 +1002,23 @@ impl State {
                 self.document = None;
             }
         }
+        // An exported file is compared with what its document assembles to now.
+        let mut exports = HashMap::new();
+        if let (Some(store), Some(root)) = (&self.store, &self.root) {
+            for d in &documents {
+                let Some((path, hash)) = &d.exported else { continue };
+                let now = match store.sections(&d.id) {
+                    Ok(list) => document::assemble(&d.title, &list),
+                    Err(e) => {
+                        failed = Some(e.to_string());
+                        continue;
+                    }
+                };
+                let on_disk = root.read_text(Path::new(path)).ok();
+                exports.insert(d.id.clone(), document::export_state(Some(hash), on_disk.as_deref(), &now));
+            }
+        }
+        self.exports = exports;
         (self.documents, self.sections) = (documents, sections);
         let assembled = self.open_document().map(|d| document::assemble(&d.title, &self.sections)).unwrap_or_default();
         if self.assembled.text != assembled {
@@ -1042,9 +1067,29 @@ impl State {
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.new_title = TextEdit::new("");
-        if tab == Tab::Inbox {
+        if matches!(tab, Tab::Inbox | Tab::Stats | Tab::Documents) {
             self.reload_records();
         }
+        if tab == Tab::Stats {
+            self.scan_files();
+        }
+    }
+
+    /// Counts the project's files again for the Statistics screen.
+    pub fn scan_files(&mut self) {
+        self.files = self.root.as_ref().map(crate::stats::scan);
+    }
+
+    /// Statistics: read the records and count the files again.
+    pub fn refresh_stats(&mut self) {
+        self.notice = None;
+        self.reload_records();
+        self.scan_files();
+    }
+
+    /// How the exported file of a document relates to it now.
+    pub fn export_state(&self, document: &str) -> document::Export {
+        self.exports.get(document).copied().unwrap_or(document::Export::Never)
     }
 
     // ── Inbox: proposals of MCP clients ────────────────────────────────────────────────────
@@ -1386,6 +1431,13 @@ impl State {
     fn write_export(&mut self, root: &Root, rel: &Path) {
         match root.write_text(rel, &self.assembled.text) {
             Ok(()) => {
+                // What was written is remembered, so a later change of the document or of the
+                // file shows as an out-of-date export.
+                if let Some(id) = self.document.clone() {
+                    let (path, hash) = (rel.to_string_lossy().into_owned(), document::fingerprint(&self.assembled.text));
+                    self.db(|store| store.set_exported(&id, &path, &hash));
+                    self.reload_records();
+                }
                 self.rebuild_rows();
                 self.notice = Some(Notice::Info(format!("Exported to {}", rel.display())));
             }

@@ -7,6 +7,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
 - **Stage 3 is implemented:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark. Four AI providers can format a document, suggest ideas and ask review questions, each request confirmed first. An MCP server lets an AI client read the project and, when allowed, leave proposals that wait in the Inbox for Apply or Reject.
 - **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
+- **Stage 4 is in progress:** Tasks is a tracker (a board by status, coloured tags), Statistics shows the tracker, the design texts and the project's files in numbers, and an exported document shows when its file is out of date.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
 
@@ -18,11 +19,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1440x900) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 78 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 85 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `board`, `stats`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -50,7 +51,9 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 - **Storage (user decision, 2026-12-03):** one SQLite file, `.cedarhub/cedarhub.db`, inside the project folder (`rusqlite`, bundled SQLite). It is created by the first task or block, never by just opening a folder, and refused when `.cedarhub` is a link out of the project. The schema (`src/store.rs`) is portable SQL: `entity` (stable UUID, kind), `task`, `block`, `block_version`, `file_ref`, `link`; `PRAGMA user_version` is the schema version.
 - **Removed (user decision, 2026-12-03):** lenses and lens reviews. Their tabs, AI questions and MCP records are gone. The `lens` and `review` tables of an older project database are left as they are and are not read.
-- **Tasks:** title, status (to do / doing / done), priority (none to high), due date (`YYYY-MM-DD`), Markdown notes. The box in the list marks a task done.
+- **Tasks:** title, status (backlog / to do / doing / done), priority (none to high), due date (`YYYY-MM-DD`), tags, Markdown notes. The box in the list marks a task done; the day it was done is kept (`done_at`).
+- **Tracker:** with no task open, Tasks shows a board with one column per status. A card shows the priority, the due date (marked when overdue) and the tags, opens the task on a press and moves a column left or right with its arrow buttons. "Board" in an open task returns to it.
+- **Tags:** free names up to 24 characters, not case-sensitive, each with one of eight colours (press the tag in an open task to change its colour). The chips above the board filter it by one tag. A tag no task uses is forgotten. Stored in `tag` and `task_tag` (schema version 5).
 - **Design blocks:** title, category, status (draft / review / final), Markdown body. Every save that changes the title or body stores a new version in `block_version`. The History button lists the versions (newest first, UTC time) with their text; Restore puts the picked version into the editor as an undoable edit, and saving it stores a new version, so no version is ever rewritten.
 - **Editing:** the notes / body use the same live preview, formatting toolbar and Undo / Redo as Markdown files. Title, text and due date / category are saved by Save (`Cmd+S`); leaving a record with unsaved text asks Save / Discard / Cancel. Status and priority are written when picked. Deleting a record asks first and cannot be undone.
 - **Attaching files:** "+ File" on a task or block opens the file dialog. A file inside the project is linked where it is; a file from anywhere else is first copied into `attachments/` in the project root (`Root::import`: the folder is created when missing, nothing is replaced, a taken name becomes `name 2.ext`, the source is not touched) and the copy is linked. The link opens the file in Files.
@@ -63,6 +66,14 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Stale:** when a block gets a newer version, the section keeps the old text and is marked STALE until "Update to vN" (or "Update all") takes the new version. Deleting a block removes its sections.
 - **Editing:** "+ Block", move up / down, remove, Rename and Delete are written at once; there is nothing to Save.
 - **Export:** writes `documents/<title>.md` in the project (characters a file name cannot hold become `-`). An existing file is replaced only after a confirmation.
+- **Out-of-date exports:** an export stores the file's path and a fingerprint of the written text with the document. From then on the document shows "export old" when it assembles to another text (a section updated, moved, added or removed, or the title changed), "file edited" when the file was changed outside Export, and "file gone" when it is missing. The check runs when Documents or Statistics opens; it only reads.
+
+## Statistics (Stage 4)
+
+- **Read-only screen** (the Stats tab), counted when it opens and on Refresh.
+- **Tracker:** open tasks, tasks per status, overdue, due in 7 days, high priority, open without a due date; done in 7 and 30 days, created in 7 days, the oldest open task; open / all tasks per tag.
+- **Design texts:** blocks per status, words, stored versions, empty blocks, the most revised block; documents, documents with stale sections, exports by state; proposals waiting in the Inbox.
+- **Files and assets** (`src/stats.rs`): files, folders and total size; count and size per kind (images, audio, 3D models, video, text and data, code, Unity, other); the eight heaviest files (a press opens one in Files), the largest top-level folder, empty files. Dot-entries and links are skipped; the scan stops at 50,000 entries and says so.
 
 ## AI providers (Stage 3)
 
@@ -85,8 +96,8 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents and Inbox screens).
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Inbox and Statistics screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
 ## CedarHub ≠ Cedar Station

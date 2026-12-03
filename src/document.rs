@@ -54,6 +54,56 @@ pub fn assemble(title: &str, sections: &[Section]) -> String {
     out
 }
 
+/// A short stable fingerprint of a text (FNV-1a, 64 bit), to tell whether an exported file
+/// still holds what was written. Not a security hash.
+pub fn fingerprint(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// How the last exported file of a document relates to the document now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Export {
+    /// Never exported.
+    Never,
+    /// The file holds what the document assembles to now.
+    Current,
+    /// The document has changed since the export (a block, the order or the title).
+    Behind,
+    /// The file was changed after the export, outside CedarHub's Export.
+    Edited,
+    /// The file is gone.
+    Missing,
+}
+
+impl Export {
+    /// A short tag for lists; `None` when there is nothing to say.
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            Export::Never | Export::Current => None,
+            Export::Behind => Some("export old"),
+            Export::Edited => Some("file edited"),
+            Export::Missing => Some("file gone"),
+        }
+    }
+}
+
+/// Compares the exported file with the document: `exported` is the fingerprint stored at the
+/// export, `on_disk` the file's text now (`None` when it cannot be read), `now` what the
+/// document assembles to.
+pub fn export_state(exported: Option<&str>, on_disk: Option<&str>, now: &str) -> Export {
+    match (exported, on_disk) {
+        (None, _) => Export::Never,
+        (Some(_), None) => Export::Missing,
+        (Some(hash), Some(disk)) if fingerprint(disk) != hash => Export::Edited,
+        (Some(hash), Some(_)) if fingerprint(now) != hash => Export::Behind,
+        _ => Export::Current,
+    }
+}
+
 /// A file name for the exported document: the title with the characters a file name cannot
 /// hold replaced, and `.md`.
 pub fn file_name(title: &str) -> String {
@@ -66,6 +116,19 @@ pub fn file_name(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_is_current_behind_edited_or_missing() {
+        let hash = fingerprint("# Game\n");
+        assert_eq!(hash, fingerprint("# Game\n"));
+        assert_ne!(hash, fingerprint("# Game\n\n"));
+        assert_eq!(export_state(None, Some("x"), "x"), Export::Never);
+        assert_eq!(export_state(Some(&hash), Some("# Game\n"), "# Game\n"), Export::Current);
+        assert_eq!(export_state(Some(&hash), Some("# Game\n"), "# Game 2\n"), Export::Behind);
+        assert_eq!(export_state(Some(&hash), Some("# Mine\n"), "# Game\n"), Export::Edited);
+        assert_eq!(export_state(Some(&hash), None, "# Game\n"), Export::Missing);
+        assert_eq!((Export::Behind.tag(), Export::Current.tag()), (Some("export old"), None));
+    }
 
     fn section(id: &str, version: i64, title: &str, body: &str) -> Section {
         Section { block_id: id.to_string(), version, latest: version, title: title.to_string(), body_md: body.to_string() }

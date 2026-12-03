@@ -11,6 +11,7 @@ pub mod document;
 pub mod markdown;
 pub mod mcp;
 pub mod settings;
+pub mod stats;
 pub mod store;
 pub mod ui;
 pub mod workspace;
@@ -160,6 +161,10 @@ pub fn build() -> App<State> {
                     let _ = store.add_proposal("sample client", store::Action::NewTask, None, "Playtest the longer night", "Check that eight hours of oil reach dawn.", "");
                 }
                 s.set_tab(app::Tab::Inbox);
+            }),
+            ("stats", |s| {
+                records_scene(s, app::Tab::Tasks);
+                s.set_tab(app::Tab::Stats);
             }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("board", |s| {

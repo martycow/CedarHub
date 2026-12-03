@@ -1286,3 +1286,88 @@ fn the_board_moves_tasks_between_columns_and_tags_colour_and_filter_them() {
     f.click("untag:audio");
     assert!(f.db().tags().unwrap().is_empty() && f.rt.find("tag-filter").is_none());
 }
+
+#[test]
+fn an_exported_document_shows_when_its_file_falls_behind_is_edited_or_is_gone() {
+    use cedarhub::document::Export;
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let controls = f.add("Controls");
+    f.click("record-body");
+    f.enter("WASD");
+    f.cmd('s');
+    f.click("tab:Documents");
+    f.click("document-new");
+    f.enter("GDD");
+    f.click("document-add");
+    f.click("section-add");
+    f.click(&format!("pick:{controls}"));
+    let id = f.rt.state.documents[0].id.clone();
+    let state = |f: &Fixture| f.rt.state.export_state(&id);
+    assert_eq!(state(&f), Export::Never);
+    assert!(f.rt.find("document-export-state").is_none());
+
+    f.click("document-export");
+    assert_eq!(state(&f), Export::Current);
+    assert_eq!(f.db().documents().unwrap()[0].exported.as_ref().map(|(path, _)| path.as_str()), Some("documents/GDD.md"));
+
+    // The document moves on: a block gets a new version and the section takes it.
+    f.click("tab:Blocks");
+    f.click(&format!("record:{controls}"));
+    f.click("record-body");
+    f.cmd('a');
+    f.enter("Arrows");
+    f.cmd('s');
+    f.click("tab:Documents");
+    assert_eq!(state(&f), Export::Current, "a stale section still assembles to the exported text");
+    f.click("section-update:0");
+    assert_eq!(state(&f), Export::Behind);
+    assert!(f.rt.find("document-export-state").is_some());
+    f.click("document-export");
+    f.click("prompt-replace");
+    assert_eq!(state(&f), Export::Current);
+    assert!(f.rt.find("document-export-state").is_none());
+
+    // The file changed outside the export, then went away.
+    fs::write(f.root().join("documents/GDD.md"), "# Mine\n").unwrap();
+    f.click("tab:Stats");
+    assert_eq!(state(&f), Export::Edited);
+    fs::remove_file(f.root().join("documents/GDD.md")).unwrap();
+    f.click("stats-refresh");
+    assert_eq!(state(&f), Export::Missing);
+    f.click("tab:Documents");
+    assert!(f.rt.find("document-export-state").is_some());
+}
+
+#[test]
+fn statistics_count_the_tracker_and_the_files_and_open_the_heaviest() {
+    let mut f = fixture();
+    fs::write(f.root().join("notes/big.png"), vec![0u8; 5000]).unwrap();
+    f.click("tab:Tasks");
+    let wind = f.add("Record wind");
+    f.add("Sketch the gate");
+    f.rt.update(|s, _| s.move_task(&wind, 1));
+    f.rt.frame(0.0);
+
+    f.click("tab:Stats");
+    assert_eq!(f.rt.state.tab, Tab::Stats);
+    for key in ["stats-tracker", "stats-pace", "stats-tags", "stats-blocks", "stats-documents", "stats-files", "stats-heavy", "stat:open", "stat:overdue"] {
+        assert!(f.rt.find(key).is_some(), "{key} is shown");
+    }
+    let files = f.rt.state.files.clone().expect("the files are counted");
+    assert_eq!((files.files, files.folders), (5, 1), "the database folder is hidden and not counted");
+    assert_eq!(files.heaviest[0], (PathBuf::from("notes/big.png"), 5000));
+    assert_eq!(files.largest_folder.as_ref().map(|(p, _)| p.clone()), Some(PathBuf::from("notes")));
+    let k = cedarhub::stats::tracker(&f.rt.state.tasks, &f.rt.state.tags, &f.rt.state.today);
+    assert_eq!((k.total, k.open, k.overdue), (2, 2, 0));
+
+    // A file added later is counted after Refresh, and nothing is written by looking.
+    fs::write(f.root().join("late.txt"), "x").unwrap();
+    assert_eq!(f.rt.state.files.as_ref().unwrap().files, 5);
+    f.click("stats-refresh");
+    assert_eq!(f.rt.state.files.as_ref().unwrap().files, 6);
+
+    f.click("heavy:0");
+    assert_eq!(f.rt.state.tab, Tab::Files);
+    assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("notes/big.png")));
+}
