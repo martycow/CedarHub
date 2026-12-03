@@ -203,6 +203,10 @@ pub struct ContextFile {
     pub send: bool,
 }
 
+/// A task card being dragged over the board: the task's id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardDrag(pub String);
+
 /// One turn of the AI chat panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatTurn {
@@ -291,6 +295,11 @@ pub struct State {
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
+    /// Board: the task being dragged and the status column under it.
+    pub dragging: Option<String>,
+    pub drop_status: Option<&'static str>,
+    /// Where the pointer is during the drag, in window points.
+    pub drag_at: Option<[f32; 2]>,
     /// The AI chat: its turns (kept in memory only), the message being typed, whether the open
     /// item goes along, and the request on its way.
     pub chat: Vec<ChatTurn>,
@@ -373,6 +382,9 @@ impl State {
             version_pick: 0,
             notice: None,
             prompt: None,
+            dragging: None,
+            drop_status: None,
+            drag_at: None,
             chat: Vec::new(),
             chat_edit: TextEdit::new(""),
             chat_attach: false,
@@ -1289,6 +1301,16 @@ impl State {
         let Some(task) = self.tasks.iter().find(|t| t.id == id) else { return };
         let at = crate::store::TASK_STATUSES.iter().position(|(s, _)| *s == task.status).unwrap_or(0) as i32;
         if let Some((status, _)) = usize::try_from(at + delta).ok().and_then(|i| crate::store::TASK_STATUSES.get(i)) {
+            self.set_status(Kind::Task, id, status);
+        }
+    }
+
+    /// Board: the dragged card was dropped on the column of `status`.
+    pub fn drop_task(&mut self, id: &str, status: &'static str) {
+        self.drop_status = None;
+        self.dragging = None;
+        self.drag_at = None;
+        if self.tasks.iter().any(|t| t.id == id && t.status != status) {
             self.set_status(Kind::Task, id, status);
         }
     }

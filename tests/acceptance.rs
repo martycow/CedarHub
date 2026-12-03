@@ -1523,3 +1523,47 @@ fn the_ai_chat_hides_sends_only_on_send_and_changes_nothing() {
     assert!(f.rt.find("chat").is_none());
     assert!(!Settings::load(&f.tmp.path().join("config/settings.toml")).chat_open);
 }
+
+#[test]
+fn a_card_is_dragged_to_another_column_and_a_plain_press_still_opens_it() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    let wind = f.add("Record wind");
+    f.click("task-board");
+    let status = |f: &Fixture| f.rt.state.tasks.iter().find(|t| t.id == wind).unwrap().status.clone();
+    assert_eq!(status(&f), "todo");
+    let centre = |f: &Fixture, key: &str| {
+        let ([x, y, w, h], _) = f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown"));
+        (x + w / 2.0, y + h / 2.0)
+    };
+
+    let (from, to) = (centre(&f, &format!("card-box:{wind}")), centre(&f, "column:done"));
+    f.rt.pointer_move(from.0, from.1);
+    f.rt.pointer_down(from.0, from.1);
+    f.rt.pointer_move(from.0 + 40.0, from.1);
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.dragging.as_deref(), Some(wind.as_str()));
+    f.rt.pointer_move(to.0, to.1);
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.drop_status, Some("done"));
+    assert_eq!(status(&f), "todo", "nothing moves before the drop");
+    f.rt.pointer_up(to.0, to.1);
+    f.rt.frame(0.0);
+    assert_eq!(status(&f), "done");
+    assert!(f.rt.state.dragging.is_none() && f.rt.state.drop_status.is_none());
+    assert!(f.db().tasks().unwrap()[0].done_at.is_some());
+
+    // Dropped outside any column, the card stays where it was.
+    let from = centre(&f, &format!("card-box:{wind}"));
+    f.rt.pointer_move(from.0, from.1);
+    f.rt.pointer_down(from.0, from.1);
+    f.rt.pointer_move(from.0, from.1 + 40.0);
+    f.rt.pointer_move(700.0, 20.0);
+    f.rt.pointer_up(700.0, 20.0);
+    f.rt.frame(0.0);
+    assert_eq!(status(&f), "done");
+    assert!(f.rt.state.dragging.is_none());
+
+    f.click(&format!("card:{wind}"));
+    assert_eq!(f.rt.state.task_draft.as_ref().map(|d| d.id.clone()), Some(wind.clone()));
+}

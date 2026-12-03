@@ -3,12 +3,12 @@
 use std::path::Path;
 
 use rune_kit::{ScrollBar, ScrollBarStyle};
-use rune::{Color, Cursor, Cx, Drag, El, ImageFilter, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{Color, Cursor, Cx, Drag, El, PayloadHover, PayloadHoverPhase, ImageFilter, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
-use crate::app::{AiStage, Asset, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::app::{AiStage, Asset, CardDrag, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
 use crate::document;
 use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
@@ -961,14 +961,35 @@ fn board(s: &State, t: &Theme) -> El {
                 .child(arrow(format!("card-right:{}", task.id), ">", "Move to the column on the right", i < last).on_press(move |s: &mut State| s.move_task(&right, 1)));
             // The stripe takes the colour of the first tag.
             let stripe = task.tags.first().map_or(t.ink_muted, |name| t.tags[s.tag_color(name).rem_euclid(t.tags.len() as i64) as usize]);
-            cards = cards.child(col().w_full().padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).border_sides([2.0, 2.0, 2.0, 6.0], stripe)
+            // The whole card can be dragged to another column; a plain press still opens it.
+            let (drag_id, start_id) = (task.id.clone(), task.id.clone());
+            let lifted = s.dragging.as_deref() == Some(task.id.as_str());
+            cards = cards.child(col().key(format!("card-box:{}", task.id)).w_full().padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).border_sides([2.0, 2.0, 2.0, 6.0], stripe)
+                .opacity(if lifted { 0.45 } else { 1.0 })
+                .drag_payload(CardDrag(drag_id)).drag_preview_label(task.title.clone())
+                .on_payload_drag_start(move |s: &mut State, _, _| s.dragging = Some(start_id.clone()))
+                .on_payload_drag_end(|s: &mut State, _, _| {
+                    s.dragging = None;
+                    s.drop_status = None;
+                    s.drag_at = None;
+                })
                 .child(title).child(marks).child(foot));
         }
         if tasks.is_empty() {
             cards = cards.child(text("Nothing here.").font(t.small).color(t.ink_muted));
         }
+        let target = s.drop_status == Some(status) && s.dragging.is_some();
         columns = columns.child(col().key(format!("column:{status}")).role("list").label(format!("{name}, {} tasks", tasks.len()))
-            .grow(1.0).w(0.0).min_w(0.0).h_full().border(2.0, t.ink_muted)
+            .grow(1.0).w(0.0).min_w(0.0).h_full().border(2.0, if target { t.accent_hi } else { t.ink_muted })
+            .fill(if target { t.paper_inset } else { t.paper })
+            .on_payload_hover(move |s: &mut State, hover: &PayloadHover, _| match hover.phase() {
+                PayloadHoverPhase::Leave => if s.drop_status == Some(status) { s.drop_status = None },
+                _ => {
+                    s.drop_status = Some(status);
+                    s.drag_at = hover.point().map(|p| [p.window_x, p.window_y]);
+                }
+            })
+            .on_payload_drop_as(move |s: &mut State, card: &CardDrag, _, _| s.drop_task(&card.0, status))
             .child(row().w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(t.ink)
                 .child(text(name.to_uppercase()).font(t.body).color(t.paper))
                 .child(spacer())
@@ -1832,6 +1853,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(page_header(s, &t))
         .child(body)
         .child(status_bar(s, &t));
+    // The dragged card follows the pointer as a label, set off so it never sits under it.
+    if let (Some(id), Some([x, y])) = (&s.dragging, s.drag_at)
+        && let Some(task) = s.tasks.iter().find(|task| &task.id == id)
+    {
+        root = root.child(el().key("card-ghost").a11y_hidden().pin(Some(y + 14.0), None, None, Some(x + 14.0)).max_w(330.0).px(8.0).py(6.0)
+            .fill(t.paper).border(2.0, t.accent_hi)
+            .child(text(task.title.clone()).font(t.body).color(t.ink).truncate()));
+    }
     if let Some(prompt) = &s.prompt {
         root = root.child(prompt_dialog(s, &t, prompt));
     } else if s.settings_open {
