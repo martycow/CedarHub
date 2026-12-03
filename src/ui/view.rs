@@ -654,7 +654,7 @@ fn draft_field(s: &mut State, kind: Kind, which: usize) -> &mut TextEdit {
 /// A one-line text field in a box, on paper or on a panel.
 fn boxed_input(t: &Theme, edit: &TextEdit, key: &str, label: &str, hint: &str) -> El {
     text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).placeholder(hint.to_string(), t.ink_muted)
-        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .single_line().w_full().caret(t.accent_hi, t.focus.alpha(0.45))
 }
 
 fn in_box(t: &Theme, field: El) -> El {
@@ -680,13 +680,13 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         let here = open == Some(id);
         inner.w_full().items_center()
             .border(2.0, if here { t.focus } else { t.focus.alpha(0.0) })
-            .fill(if here { t.selected } else { t.panel })
+            .fill(if here { t.selected } else { t.panel }).hover_fill(t.selected)
     };
     let main = |id: &str, title: &str, dim: bool| {
         let id = id.to_string();
         row().key(format!("record:{id}")).role("button").label(title.to_string()).focusable(true)
             .grow(1.0).min_w(0.0).h(33.0).px(6.0).gap(8.0).items_center()
-            .hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .focus_ring(2.0, -2.0, t.focus)
             .child(text(title.to_string()).font(t.body).color(if dim { t.line } else { t.text }).truncate())
             .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(kind, id.clone()), tx))
     };
@@ -757,7 +757,7 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     };
     let save = button(t, "record-save", "Save", true, true).disabled(!dirty).opacity(if dirty { 1.0 } else { 0.45 })
         .on_press(move |s: &mut State| { s.save_record(kind); });
-    let title = text_input(&d.title, t.heading).key("record-title").label("Title").color(t.ink)
+    let title = text_input(&d.title, t.heading).key("record-title").single_line().label("Title").color(t.ink)
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(move |s: &mut State| draft_field(s, kind, 0))
         .on_submit(move |s: &mut State, _| { s.save_record(kind); });
@@ -791,13 +791,14 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         let due = boxed_input(t, &d.extra, "record-extra", "Due date", "YYYY-MM-DD")
             .on_edit(move |s: &mut State| draft_field(s, kind, 2))
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
-        meta = meta.child(label("Priority")).child(row_).child(label("Due")).child(in_box(t, due).w(154.0));
+        // The field keeps its width (the row wraps instead), so the date never breaks in two.
+        meta = meta.child(row().gap(11.0).items_center().child(label("Priority")).child(row_)).child(row().gap(11.0).items_center().child(label("Due")).child(in_box(t, due).w(187.0).min_w(187.0)));
     } else {
         let version = s.blocks.iter().find(|x| x.id == id).map_or(1, |x| x.version);
         let category = boxed_input(t, &d.extra, "record-extra", "Category", "e.g. mechanic")
             .on_edit(move |s: &mut State| draft_field(s, kind, 2))
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
-        meta = meta.child(label("Category")).child(in_box(t, category).w(264.0))
+        meta = meta.child(row().gap(11.0).items_center().child(label("Category")).child(in_box(t, category).w(264.0).min_w(264.0)))
             .child(text(format!("Version {version}")).key("record-version").font(t.body).color(t.ink_muted))
             .child(el().key("record-history").role("button").label("Version history").focusable(true)
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
@@ -829,6 +830,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .child(text(name.to_string()).font(t.body).color(t.ink))
     };
     links = links.child(paper_button("link-add", "+ Link").on_press(|s: &mut State| s.ask_link()))
+        .child(paper_button("link-file", "+ File").help("Attach a file: one in the project is linked, any other is copied into attachments/")
+            .on_press_tx(|s: &mut State, tx| s.ask_attach(tx)))
         .child(spacer())
         .child(paper_button("record-delete", "Delete").on_press(move |s: &mut State| s.ask_delete_record(kind)));
     let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).child(links);

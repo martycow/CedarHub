@@ -742,6 +742,39 @@ fn blocks_keep_versions_and_closing_asks_about_unsaved_records() {
 }
 
 #[test]
+fn attaching_links_a_project_file_and_copies_an_outside_one() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    f.add("Record wind");
+    assert!(f.rt.find("link-file").is_some());
+    let titles = |f: &Fixture| f.rt.state.draft(Kind::Task).unwrap().links.iter().map(|l| l.title.clone()).collect::<Vec<_>>();
+
+    // A file of the project is linked where it is.
+    let inside = f.root().join("notes/relay.md");
+    f.rt.update(|s, _| s.attach_path(&inside));
+    assert_eq!(titles(&f), ["notes/relay.md"]);
+    assert!(!f.root().join("attachments").exists());
+
+    // A file from elsewhere is copied into attachments/, and a second one never replaces it.
+    let outside = f.tmp.path().join("wind.wav");
+    fs::write(&outside, b"RIFF").unwrap();
+    f.rt.update(|s, _| s.attach_path(&outside));
+    fs::write(&outside, b"RIFF2").unwrap();
+    f.rt.update(|s, _| s.attach_path(&outside));
+    f.rt.frame(0.0);
+    assert_eq!(titles(&f), ["attachments/wind 2.wav", "attachments/wind.wav", "notes/relay.md"]);
+    assert_eq!((f.disk("attachments/wind.wav"), f.disk("attachments/wind 2.wav")), ("RIFF".to_string(), "RIFF2".to_string()));
+    assert_eq!(fs::read(&outside).unwrap(), b"RIFF2", "the source file is left alone");
+    assert!(f.rt.state.rows.iter().any(|r| r.rel == Path::new("attachments")), "the tree shows the new folder");
+
+    // A folder or a missing file is an error, not a link.
+    let dir = f.tmp.path().to_path_buf();
+    f.rt.update(|s, _| s.attach_path(&dir));
+    assert!(f.error().is_some());
+    assert_eq!(titles(&f).len(), 3);
+}
+
+#[test]
 fn block_history_shows_versions_and_restores_one_into_the_editor() {
     let mut f = fixture();
     f.click("tab:Blocks");

@@ -151,6 +151,50 @@ impl Root {
         Ok(rel)
     }
 
+    /// The path inside the root of the existing file or folder `path`, or `None` when it is
+    /// not in the root (after resolving links).
+    pub fn rel_of(&self, path: &Path) -> Option<PathBuf> {
+        let full = fs::canonicalize(path).ok()?;
+        full.strip_prefix(&self.path).ok().map(Path::to_path_buf)
+    }
+
+    /// Copies the file `src` (anywhere on disk) into the folder `dir` of the root, creating
+    /// `dir` (one level) when it is missing. Nothing is replaced: when the name is taken the
+    /// copy is called `name 2.ext`, `name 3.ext` and so on. `src` itself is not changed.
+    pub fn import(&self, src: &Path, dir: &Path) -> Result<PathBuf, FsError> {
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Root::check_name(&name)?;
+        if !fs::metadata(src).map_err(io_err("read", src))?.is_file() {
+            return Err(FsError::BadName("Only a file can be attached".to_string()));
+        }
+        if self.resolve(dir).is_err()
+            && let (Some(parent), Some(dir_name)) = (dir.parent(), dir.file_name())
+        {
+            self.create_dir(parent, &dir_name.to_string_lossy())?;
+        }
+        let (stem, ext) = match name.rfind('.').filter(|i| *i > 0) {
+            Some(dot) => (&name[..dot], &name[dot..]),
+            None => (name.as_str(), ""),
+        };
+        for n in 1..1000 {
+            let candidate = if n == 1 { name.clone() } else { format!("{stem} {n}{ext}") };
+            let (rel, full) = match self.vacant(dir, &candidate) {
+                Err(FsError::Exists(_)) => continue,
+                other => other?,
+            };
+            let mut from = fs::File::open(src).map_err(io_err("read", src))?;
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(io_err("create", &rel))?;
+            if let Err(e) = std::io::copy(&mut from, &mut to) {
+                // Leave no half-written copy behind; it is the file this call just created.
+                drop(to);
+                let _ = fs::remove_file(&full);
+                return Err(io_err("copy", &rel)(e));
+            }
+            return Ok(rel);
+        }
+        Err(FsError::Exists(dir.join(name)))
+    }
+
     /// Renames the entry `rel` to `name` in the same folder; never replaces an existing entry.
     pub fn rename(&self, rel: &Path, name: &str) -> Result<PathBuf, FsError> {
         Root::check_name(name)?;

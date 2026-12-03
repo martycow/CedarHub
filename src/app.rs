@@ -131,6 +131,9 @@ pub enum Intent {
     Quit,
 }
 
+/// The project folder that files attached from outside the project are copied into.
+pub const ATTACHMENTS: &str = "attachments";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {
     /// The document is dirty and `Intent` waits for Save, Discard or Cancel.
@@ -1016,6 +1019,45 @@ impl State {
         });
         if done.is_some() {
             self.reload_records();
+        }
+    }
+
+    /// Shows the file dialog for [`State::attach_path`].
+    pub fn ask_attach(&mut self, tx: &mut Tx) {
+        if self.tab.kind().and_then(|kind| self.draft(kind)).is_none() || self.prompt.is_some() {
+            return;
+        }
+        let options = FileDialogOptions {
+            title: "Attach a file".into(),
+            directory: self.root.as_ref().map(|r| r.path().to_path_buf()),
+            ..Default::default()
+        };
+        tx.open_file(options, |s: &mut State, result, _| match result {
+            Ok(Some(path)) => s.attach_path(&path),
+            Ok(None) => {}
+            Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
+        });
+    }
+
+    /// Links the open task or block to the file `path`. A file inside the project is linked
+    /// where it is; a file from anywhere else is first copied into [`ATTACHMENTS`] in the
+    /// project (never over an existing file), and the copy is linked.
+    pub fn attach_path(&mut self, path: &Path) {
+        let (Some(root), Some(id)) = (self.root.clone(), self.tab.kind().and_then(|kind| self.draft(kind)).map(|d| d.id.clone())) else { return };
+        let (rel, copied) = match root.rel_of(path).filter(|rel| path.is_file() && !rel.as_os_str().is_empty()) {
+            Some(rel) => (rel, false),
+            None => match root.import(path, Path::new(ATTACHMENTS)) {
+                Ok(rel) => (rel, true),
+                Err(e) => return self.error(e),
+            },
+        };
+        let done = self.db(|store| store.link(&id, &store.file_ref(&rel)?));
+        if copied {
+            self.rebuild_rows();
+        }
+        if done.is_some() {
+            self.reload_records();
+            self.notice = Some(Notice::Info(if copied { format!("Copied to {}", rel.display()) } else { format!("Linked {}", rel.display()) }));
         }
     }
 

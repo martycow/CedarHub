@@ -17,7 +17,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 54 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 55 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks` and `history` write sample records into `<folder>` when it has none) | works |
 
@@ -47,6 +47,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Tasks:** title, status (to do / doing / done), priority (none to high), due date (`YYYY-MM-DD`), Markdown notes. The box in the list marks a task done.
 - **Design blocks:** title, category, status (draft / review / final), Markdown body. Every save that changes the title or body stores a new version in `block_version`. The History button lists the versions (newest first, UTC time) with their text; Restore puts the picked version into the editor as an undoable edit, and saving it stores a new version, so no version is ever rewritten.
 - **Editing:** the notes / body use the same live preview, formatting toolbar and Undo / Redo as Markdown files. Title, text and due date / category are saved by Save (`Cmd+S`); leaving a record with unsaved text asks Save / Discard / Cancel. Status and priority are written when picked. Deleting a record asks first and cannot be undone.
+- **Attaching files:** "+ File" on a task or block opens the file dialog. A file inside the project is linked where it is; a file from anywhere else is first copied into `attachments/` in the project root (`Root::import`: the folder is created when missing, nothing is replaced, a taken name becomes `name 2.ext`, the source is not touched) and the copy is linked. The link opens the file in Files.
 - **Links:** "+ Link" joins the open task or block to another task or block, or to the file open (or selected) in Files. A link shows on both sides and leads to the other side. File references follow renames done in the project tree; a file renamed outside CedarHub keeps a stale path (`content_hash` is reserved for finding it again).
 
 ## Code layout
