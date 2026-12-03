@@ -104,7 +104,9 @@ pub fn is_diagram(name: &str) -> bool {
 
 /// The sources of the ```` ```mermaid ```` fenced blocks of a Markdown text, in order.
 pub fn mermaid_blocks(text: &str) -> Vec<String> {
-    let (mut out, mut open): (Vec<String>, Option<((u8, usize), bool, String)>) = (Vec::new(), None);
+    // The open fence: its marker, whether it is a Mermaid block, and the block's text so far.
+    type Open = ((u8, usize), bool, String);
+    let (mut out, mut open): (Vec<String>, Option<Open>) = (Vec::new(), None);
     for line in text.lines() {
         let body = line.trim_start();
         match &mut open {
