@@ -474,6 +474,11 @@ pub enum KeyOp {
 /// Does `op` on the key of `provider` and reports what the store holds after it. Blocks.
 pub fn key_op(provider: Provider, op: KeyOp, keys: &Credentials) -> KeyState {
     let Some(service) = provider.service() else { return KeyState::Unknown };
+    service_key_op(service, op, keys)
+}
+
+/// [`key_op`] for a key named by its credential store service.
+pub fn service_key_op(service: &str, op: KeyOp, keys: &Credentials) -> KeyState {
     let done = match op {
         KeyOp::Check => Ok(()),
         KeyOp::Save(secret) => keys.write(service, ACCOUNT, secret.as_bytes()),

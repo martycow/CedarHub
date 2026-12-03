@@ -1861,3 +1861,84 @@ fn ai_generated_material_waits_in_the_inbox_as_a_block_proposal() {
     assert_eq!(f.rt.state.blocks.len(), 2);
     assert!(f.rt.state.blocks.iter().any(|b| b.title == "Names: Night watch"));
 }
+
+#[test]
+fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
+    use cedarhub::app::{GenStage, Prompt};
+    use cedarhub::generate::{Request, What};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<u8>, String> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        assert_eq!((request.what, request.prompt.as_str(), request.size.as_str()), (What::Image, "A lamp in fog", "1536x1024"));
+        // A 1 x 1 PNG.
+        Ok(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+            0, 0, 0, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0, 5, 0, 1, 0xff, 0x89, 0x99, 0x3d, 0x1d,
+            0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Media");
+    f.click("media-generate-image");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Generate));
+
+    // An empty prompt sends nothing.
+    f.click("gen-send");
+    assert!(matches!(f.rt.state.gen_job.as_ref().unwrap().stage, GenStage::Failed(_)));
+    f.click("gen-size:1536x1024");
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0, "nothing is sent before Send");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert!(f.rt.find("gen-picture").is_some());
+    assert!(!f.root().join("generated").exists(), "nothing is written before Save");
+
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("generated/a-lamp-in-fog.png").is_file());
+    assert_eq!(f.rt.state.tab, Tab::Files);
+    assert!(f.rt.find("asset-image").is_some(), "the saved picture is open");
+
+    // A second one with the same prompt gets its own name; Discard writes nothing.
+    f.click("tab:Media");
+    f.click("media-generate-image");
+    f.click("gen-size:1536x1024");
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    f.click("gen-send");
+    f.settle("the second picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    f.click("prompt-cancel");
+    assert_eq!(fs::read_dir(f.root().join("generated")).unwrap().count(), 1);
+    assert!(f.rt.state.gen_job.is_none());
+}
+
+#[test]
+fn a_generated_sound_needs_its_own_key_and_opens_in_the_player() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::{Request, What};
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<u8>, String> {
+        assert_eq!((request.what, request.seconds), (What::Sound, 5));
+        Ok(b"ID3 not really a sound".to_vec())
+    }
+    let mut f = fixture();
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Media");
+    f.click("media-generate-sound");
+    f.click("gen-seconds:5");
+    f.click("gen-prompt");
+    f.enter("Wind in the wires");
+    // The real sender, with no key stored: the provider is never reached.
+    f.click("gen-send");
+    f.settle("the refusal", |s| s.gen_job.as_ref().is_some_and(|j| matches!(j.stage, GenStage::Failed(_))));
+    assert!(matches!(&f.rt.state.gen_job.as_ref().unwrap().stage, GenStage::Failed(e) if e.starts_with("No API key for ElevenLabs")));
+
+    f.rt.state.gen_runner = fake;
+    f.click("gen-send");
+    f.settle("the sound", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    assert!(f.rt.find("gen-sound").is_some());
+    f.click("gen-keep");
+    assert_eq!(fs::read(f.root().join("generated/wind-in-the-wires.mp3")).unwrap(), b"ID3 not really a sound");
+    assert!(f.rt.find("player-play").is_some(), "the saved sound is in the player");
+}

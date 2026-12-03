@@ -751,9 +751,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Ai {
         return ai_dialog(s, t);
     }
+    if *prompt == Prompt::Generate {
+        return generate_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -908,6 +911,101 @@ fn ai_settings(s: &State, t: &Theme) -> El {
     out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap())
 }
 
+/// Settings: the ElevenLabs key that sound generation uses.
+fn sound_key_settings(s: &State, t: &Theme) -> El {
+    let (state, color) = match &s.sound_key_state {
+        KeyState::Stored => ("stored in the Keychain".to_string(), t.title),
+        KeyState::Missing => ("none stored".to_string(), t.accent),
+        KeyState::Failed(e) => (e.clone(), t.accent),
+        KeyState::Checking | KeyState::Unknown => ("checking".to_string(), t.muted),
+    };
+    let field = boxed_input(t, &s.sound_key_edit, "sound-key", "New ElevenLabs API key", "paste a new key").secure()
+        .on_edit(|s: &mut State| &mut s.sound_key_edit)
+        .on_submit(|s: &mut State, _| s.save_sound_key());
+    col().w_full().gap(16.0)
+        .child(row().w_full().gap(11.0).items_center()
+            .child(text("Sound generation key (ElevenLabs)").font(t.body).color(t.text))
+            .child(el().grow(1.0).min_w(0.0).child(text(state).key("sound-key-state").font(t.body).color(color).truncate())))
+        .child(row().w_full().gap(11.0).items_center()
+            .child(in_box(t, field).grow(1.0))
+            .child(button(t, "sound-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_sound_key()))
+            .child(button(t, "sound-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_sound_key())))
+        .child(text("Pictures are generated with the OpenAI key above (Images API), sounds with this key. Both are kept in the macOS Keychain, and a prompt is sent only when you press Send.").font(t.body).color(t.muted).w_full().wrap())
+}
+
+/// The media generation dialog: the prompt and where it goes, then the wait, then the result.
+fn generate_dialog(s: &State, t: &Theme) -> El {
+    use crate::app::GenStage;
+    use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, What};
+    let Some(job) = &s.gen_job else { return el() };
+    let request = job.request();
+    let line = |name: &str, value: String| row().w_full().gap(11.0).items_start()
+        .child(el().w(121.0).child(text(name.to_string()).font(t.body).color(t.muted)))
+        .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap()));
+    let cancel = |label: &str| button(t, "prompt-cancel", label, false, false).on_press(|s: &mut State| s.prompt_cancel());
+    let send = |label: &str| button(t, "gen-send", label, true, false).on_press(|s: &mut State| s.gen_send());
+    let mut inner = col().w_full().padding(22.0).gap(11.0)
+        .child(el().pb(11.0).child(text(format!("Generate: {}", job.what.label().to_lowercase())).font(t.heading).color(t.title)))
+        .child(line("Provider", job.what.provider().to_string()))
+        .child(line("Model", request.model().to_string()))
+        .child(line("Goes to", job.what.destination().to_string()));
+    let editing = matches!(job.stage, GenStage::Edit | GenStage::Failed(_));
+    if editing {
+        let mut options = row().key("gen-options").w_full().gap(8.0).items_center().flex_wrap();
+        match job.what {
+            What::Image => {
+                options = options.child(el().w(113.0).child(text("Size").font(t.body).color(t.muted)));
+                for (i, size) in IMAGE_SIZES.iter().enumerate() {
+                    options = options.child(button(t, &format!("gen-size:{size}"), size, i == job.size, false).on_press(move |s: &mut State| s.gen_set(|j| j.size = i)));
+                }
+            }
+            What::Sound => {
+                options = options.child(el().w(113.0).child(text("Length").font(t.body).color(t.muted)));
+                for (i, seconds) in SOUND_SECONDS.iter().enumerate() {
+                    let label = if *seconds == 0 { "Auto".to_string() } else { format!("{seconds} s") };
+                    options = options.child(button(t, &format!("gen-seconds:{seconds}"), &label, i == job.seconds, false).on_press(move |s: &mut State| s.gen_set(|j| j.seconds = i)));
+                }
+            }
+        }
+        let field = col().key("gen-prompt-scroll").w_full().h(132.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(text_input(&job.prompt, t.body).key("gen-prompt").label("What to generate").color(t.ink)
+                .placeholder("Describe it. Only this text is sent.".to_string(), t.ink_muted).w_full().autofocus()
+                .caret(t.accent_hi, t.focus.alpha(0.45))
+                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the dialog is open").prompt))
+            .scroll_bar_styled(bars(t, true));
+        inner = inner.child(options).child(field);
+        if let GenStage::Failed(e) = &job.stage {
+            inner = inner.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap()));
+        }
+        inner = inner
+            .child(text("Nothing has been sent yet. Send costs money on the provider's account. Do not ask for a copy of someone else's work.").font(t.body).color(t.muted).w_full().wrap())
+            .child(row().w_full().pt(11.0).child(cancel("Cancel")).child(spacer()).child(send(if matches!(job.stage, GenStage::Failed(_)) { "Try again" } else { "Send" })));
+    } else if job.stage == GenStage::Waiting {
+        inner = inner
+            .child(line("Prompt", request.prompt.clone()))
+            .child(el().py(22.0).child(text("Sent. Waiting for the result; this can take a minute.").key("gen-waiting").font(t.body).color(t.title)))
+            .child(row().w_full().child(cancel("Cancel").autofocus()));
+    } else {
+        let shown = match &job.image {
+            Some((image, size)) => col().key("gen-picture").w_full().h(330.0).center().fill(t.paper).border(2.0, t.ink)
+                .child(el().role("img").label("The generated picture").w(300.0 * (size[0] as f32 / size[1].max(1) as f32).min(2.0)).h(300.0).pixels_fit(image.pixels(), SurfaceFit::Fit)),
+            None => col().key("gen-sound").w_full().padding(22.0).fill(t.paper).border(2.0, t.ink)
+                .child(text(format!("{} of MP3 arrived. Save it to hear it in the player.", crate::stats::size(job.bytes.len() as u64))).font(t.body).color(t.ink).w_full().wrap()),
+        };
+        inner = inner
+            .child(line("Prompt", request.prompt.clone()))
+            .child(shown)
+            .child(el().w_full().child(text(format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::app::GENERATED_DIR)).key("gen-note").font(t.body).color(t.accent).w_full().wrap()))
+            .child(row().w_full().pt(11.0).child(cancel("Discard").autofocus()).child(spacer())
+                .child(button(t, "gen-keep", "Save to project", true, false).on_press_tx(|s: &mut State, tx| s.gen_keep(tx))));
+    }
+    let dialog = col().key("prompt").role("dialog").label("Generate media").w(770.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 /// The AI request dialog: what is sent and where, then the wait, then the reply to review.
 fn ai_dialog(s: &State, t: &Theme) -> El {
     let Some(job) = &s.ai_job else { return el() };
@@ -1029,7 +1127,9 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .child(el().w_full().h(2.0).fill(t.line_dim))
         .child(ai_settings(s, t))
         .child(el().w_full().h(2.0).fill(t.line_dim))
-        .child(context_settings(s, t));
+        .child(context_settings(s, t))
+        .child(el().w_full().h(2.0).fill(t.line_dim))
+        .child(sound_key_settings(s, t));
     // The list can grow past the window, so it scrolls between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Settings").font(t.heading).color(t.title))
@@ -1650,7 +1750,9 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
     let header = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
         .child(row().w_full().gap(11.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text(title).key("media-title").font(t.heading).color(t.ink).truncate()))
-            .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted)))
+            .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted))
+            .child(chip("media-generate-image".to_string(), "AI image", false).help("Generate a picture from a prompt with OpenAI. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Image)))
+            .child(chip("media-generate-sound".to_string(), "AI sound", false).help("Generate a sound from a prompt with ElevenLabs. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Sound))))
         .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
 
     let mut grid = row().key("media-grid").w_full().flex_wrap().gap(11.0);

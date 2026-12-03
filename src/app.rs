@@ -253,6 +253,8 @@ pub enum Prompt {
     ExportOver(PathBuf),
     /// The AI request in [`State::ai_job`]: confirm, wait, then review the reply.
     Ai,
+    /// The media generation in [`State::gen_job`]: write the prompt, wait, then look at the result.
+    Generate,
 }
 
 /// Where an AI request stands.
@@ -311,6 +313,47 @@ pub struct AiJob {
     /// The title of the document or the id of the review the request is about.
     target: String,
 }
+
+/// Where a media generation stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GenStage {
+    /// The prompt is being written; nothing has been sent.
+    Edit,
+    Waiting,
+    Failed(String),
+    /// The bytes are here and wait for Save or Discard.
+    Done,
+}
+
+/// One media generation, from the prompt to the file.
+pub struct GenJob {
+    pub what: crate::generate::What,
+    pub prompt: TextEdit,
+    /// Images: an index into [`crate::generate::IMAGE_SIZES`].
+    pub size: usize,
+    /// Sounds: an index into [`crate::generate::SOUND_SECONDS`].
+    pub seconds: usize,
+    pub stage: GenStage,
+    /// What came back; in memory only until Save.
+    pub bytes: Vec<u8>,
+    /// The picture that came back, decoded for the dialog.
+    pub image: Option<(Image, [u32; 2])>,
+}
+
+impl GenJob {
+    pub fn request(&self) -> crate::generate::Request {
+        crate::generate::Request {
+            what: self.what,
+            prompt: self.prompt.text.trim().chars().take(crate::generate::MAX_PROMPT_CHARS).collect(),
+            model: String::new(),
+            size: crate::generate::IMAGE_SIZES[self.size].to_string(),
+            seconds: crate::generate::SOUND_SECONDS[self.seconds],
+        }
+    }
+}
+
+/// The folder generated media is saved into, in the project root.
+pub const GENERATED_DIR: &str = "generated";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -421,6 +464,15 @@ pub struct State {
     /// The credential store API keys live in: the Keychain in the app, memory in headless runs.
     pub keys: Credentials,
     ai_reply: Latest<Result<String, String>>,
+    /// The media generation the [`Prompt::Generate`] dialog shows.
+    pub gen_job: Option<GenJob>,
+    /// Sends media generations; tests put a stand-in here.
+    pub gen_runner: crate::generate::Runner,
+    gen_reply: Latest<Result<Vec<u8>, String>>,
+    /// Settings: the ElevenLabs key field and what the Keychain holds.
+    pub sound_key_edit: TextEdit,
+    pub sound_key_state: KeyState,
+    sound_key_reply: Latest<KeyState>,
     /// The Blender command, when one is installed. Tests put a stand-in here.
     pub blender: Option<PathBuf>,
     /// The model Blender is converting for the viewer now.
@@ -518,6 +570,12 @@ impl State {
             ai_runner: ai::run,
             keys: Credentials::system(),
             ai_reply: Latest::default(),
+            gen_job: None,
+            gen_runner: crate::generate::run,
+            gen_reply: Latest::default(),
+            sound_key_edit: TextEdit::new("").secure(),
+            sound_key_state: KeyState::Unknown,
+            sound_key_reply: Latest::default(),
             blender: crate::blender::find(),
             blender_busy: None,
             blender_reply: Latest::default(),
@@ -964,6 +1022,11 @@ impl State {
             // A request on its way is dropped: its reply never lands.
             self.ai_reply.cancel();
             self.ai_job = None;
+        }
+        if self.prompt == Some(Prompt::Generate) {
+            // The same for a generation; what came back and was not saved is dropped.
+            self.gen_reply.cancel();
+            self.gen_job = None;
         }
         self.prompt = None;
     }
@@ -2000,6 +2063,8 @@ impl State {
         // Thumbnails finish decoding in the background and then ask for a redraw.
         self.images = ImageCache::new(waker.clone());
         self.ai_reply.set_waker(waker.clone());
+        self.gen_reply.set_waker(waker.clone());
+        self.sound_key_reply.set_waker(waker.clone());
         self.blender_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
@@ -2022,6 +2087,31 @@ impl State {
                         job.stage = AiStage::Done;
                     }
                     Err(e) => job.stage = AiStage::Failed(e),
+                }
+            }
+            changed = true;
+        }
+        if let Some(state) = self.sound_key_reply.take() {
+            self.sound_key_state = state;
+            changed = true;
+        }
+        if let Some(reply) = self.gen_reply.take() {
+            let decoded = match &reply {
+                Ok(bytes) if self.gen_job.as_ref().is_some_and(|j| j.what == crate::generate::What::Image) => {
+                    let image = self.images.load(bytes.clone());
+                    let size = image.wait().map_err(|e| format!("The reply is not a picture CedarHub can show: {e}"));
+                    Some(size.map(|size| (image, size)))
+                }
+                _ => None,
+            };
+            if let Some(job) = self.gen_job.as_mut().filter(|j| j.stage == GenStage::Waiting) {
+                match (reply, decoded) {
+                    (Err(e), _) | (Ok(_), Some(Err(e))) => job.stage = GenStage::Failed(e),
+                    (Ok(bytes), picture) => {
+                        job.bytes = bytes;
+                        job.image = picture.and_then(Result::ok);
+                        job.stage = GenStage::Done;
+                    }
                 }
             }
             changed = true;
@@ -2130,6 +2220,8 @@ impl State {
     pub fn open_settings(&mut self) {
         self.settings_open = true;
         self.load_ai_fields();
+        self.sound_key_edit = TextEdit::new("").secure();
+        self.check_sound_key();
         self.load_context_files();
     }
 
@@ -2320,6 +2412,81 @@ impl State {
         let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text, context };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
         self.prompt = Some(Prompt::Ai);
+    }
+
+    // ── Media generation: a picture or a sound from a prompt ────────────────────────────────
+
+    /// Opens the generation dialog. Nothing is sent before [`State::gen_send`].
+    pub fn ask_generate(&mut self, what: crate::generate::What) {
+        if self.prompt.is_some() || self.root.is_none() {
+            return;
+        }
+        self.gen_job = Some(GenJob { what, prompt: TextEdit::new(""), size: 0, seconds: 0, stage: GenStage::Edit, bytes: Vec::new(), image: None });
+        self.prompt = Some(Prompt::Generate);
+    }
+
+    /// Generation dialog, before Send: changes what is asked for. The prompt stays.
+    pub fn gen_set(&mut self, change: impl FnOnce(&mut GenJob)) {
+        if let Some(job) = self.gen_job.as_mut().filter(|j| matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) {
+            change(job);
+            job.stage = GenStage::Edit;
+        }
+    }
+
+    /// Generation dialog: the user pressed Send, so the prompt goes out, off the UI thread.
+    pub fn gen_send(&mut self) {
+        let Some(job) = self.gen_job.as_mut().filter(|j| matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
+        if job.prompt.text.trim().is_empty() {
+            job.stage = GenStage::Failed("Write what to generate first.".to_string());
+            return;
+        }
+        job.stage = GenStage::Waiting;
+        let runner = self.gen_runner;
+        self.gen_reply.request((job.request(), self.keys.clone()), move |(request, keys)| runner(&request, &keys));
+    }
+
+    /// Generation dialog: saves what came back as a new file in `generated/` and opens it.
+    /// Nothing is replaced.
+    pub fn gen_keep(&mut self, tx: &mut Tx) {
+        if self.prompt != Some(Prompt::Generate) {
+            return;
+        }
+        let Some(job) = self.gen_job.take().filter(|j| j.stage == GenStage::Done) else { return };
+        self.prompt = None;
+        let Some(root) = self.root.clone() else { return };
+        let name = format!("{}.{}", crate::generate::file_stem(&job.prompt.text), job.what.extension());
+        match root.create_bytes(Path::new(GENERATED_DIR), &name, &job.bytes) {
+            Ok(rel) => {
+                self.rebuild_rows();
+                self.refresh_media();
+                self.open_media(&rel, tx);
+                self.notice = Some(Notice::Info(format!("Saved {}", rel.display())));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Settings: checks, stores or removes the ElevenLabs key in the Keychain, off the UI thread.
+    fn sound_key_request(&mut self, op: KeyOp) {
+        self.sound_key_state = KeyState::Checking;
+        self.sound_key_reply.request((op, self.keys.clone()), |(op, keys)| ai::service_key_op(crate::generate::ELEVENLABS_SERVICE, op, &keys));
+    }
+
+    pub fn check_sound_key(&mut self) {
+        self.sound_key_request(KeyOp::Check);
+    }
+
+    pub fn save_sound_key(&mut self) {
+        let key = self.sound_key_edit.text.trim().to_string();
+        self.sound_key_edit = TextEdit::new("").secure();
+        if !key.is_empty() {
+            self.sound_key_request(KeyOp::Save(key));
+        }
+    }
+
+    pub fn remove_sound_key(&mut self) {
+        self.sound_key_edit = TextEdit::new("").secure();
+        self.sound_key_request(KeyOp::Remove);
     }
 
     /// AI generate, before Send: picks what to generate. The text to send stays the same.

@@ -197,6 +197,36 @@ impl Root {
         Err(FsError::Exists(dir.join(name)))
     }
 
+    /// Writes `bytes` as a new file called `name` in the folder `dir`, creating `dir` (one
+    /// level) when it is missing. Nothing is replaced: a taken name becomes `name 2.ext`.
+    pub fn create_bytes(&self, dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, FsError> {
+        Root::check_name(name)?;
+        if self.resolve(dir).is_err()
+            && let (Some(parent), Some(dir_name)) = (dir.parent(), dir.file_name())
+        {
+            self.create_dir(parent, &dir_name.to_string_lossy())?;
+        }
+        let (stem, ext) = match name.rfind('.').filter(|i| *i > 0) {
+            Some(dot) => (&name[..dot], &name[dot..]),
+            None => (name, ""),
+        };
+        for n in 1..1000 {
+            let candidate = if n == 1 { name.to_string() } else { format!("{stem} {n}{ext}") };
+            let (rel, full) = match self.vacant(dir, &candidate) {
+                Err(FsError::Exists(_)) => continue,
+                other => other?,
+            };
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(io_err("create", &rel))?;
+            if let Err(e) = std::io::Write::write_all(&mut to, bytes) {
+                drop(to);
+                let _ = fs::remove_file(&full);
+                return Err(io_err("write", &rel)(e));
+            }
+            return Ok(rel);
+        }
+        Err(FsError::Exists(dir.join(name)))
+    }
+
     /// Renames the entry `rel` to `name` in the same folder; never replaces an existing entry.
     pub fn rename(&self, rel: &Path, name: &str) -> Result<PathBuf, FsError> {
         Root::check_name(name)?;
