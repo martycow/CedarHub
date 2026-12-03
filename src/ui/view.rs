@@ -734,6 +734,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                 Mode::Format => ("AI text, source-only by instruction. Check it against the document before you rely on it.", "Save as file"),
                 Mode::Suggest => ("AI suggestions, not design. Your blocks do not change.", "Save as file"),
                 Mode::Questions => ("AI questions. Insert adds them to the review text; Save writes it.", "Insert into review"),
+                Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
             };
             inner
                 .child(el().w_full().child(text(note).key("ai-note").font(t.body).color(t.accent).w_full().wrap()))
@@ -996,7 +997,12 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .child(el().key("record-history").role("button").label("Version history").focusable(true)
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
                 .child(text("History").font(t.body).color(t.ink))
-                .on_press(|s: &mut State| s.ask_history()));
+                .on_press(|s: &mut State| s.ask_history()))
+            .child(el().key("block-ai").role("button").label("AI revision").focusable(true)
+                .help("Ask the AI provider to propose a revision of this block. You confirm before anything is sent, and review it before it reaches the editor.")
+                .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("AI revise").font(t.body).color(t.ink))
+                .on_press(|s: &mut State| s.ask_ai(Mode::Revise)));
     }
 
     let mut links = row().key("links").w_full().gap(8.0).items_center().flex_wrap().child(label("Links"));

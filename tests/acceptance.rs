@@ -1161,3 +1161,40 @@ fn api_keys_go_to_the_credential_store_and_never_to_a_file() {
     f.settle("the key to be removed", |s| s.key_state == KeyState::Missing);
     assert!(keys.read(service).unwrap().is_none());
 }
+
+#[test]
+fn an_ai_revision_reaches_a_block_only_through_the_editor_and_save() {
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert_eq!((ask.mode, ask.text.as_str()), (Mode::Revise, "# Night watch\n\nThe lamp burns oil.\n"));
+        Ok("The lamp burns oil.\n\nIt lasts six hours. (AI)".to_string())
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Blocks");
+    let block = f.add("Night watch");
+    f.click("record-body");
+    f.enter("The lamp burns oil.");
+    f.cmd('s');
+    let stored = |f: &Fixture| f.db().blocks().unwrap().into_iter().find(|b| b.id == block).map(|b| (b.body_md, b.version)).unwrap();
+    assert_eq!(stored(&f), ("The lamp burns oil.".to_string(), 2));
+    let body = |f: &Fixture| f.rt.state.draft(Kind::Block).unwrap().body.text.clone();
+
+    f.click("block-ai");
+    assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    // The proposal is only shown: neither the editor nor the stored block has changed.
+    assert_eq!((body(&f), stored(&f)), ("The lamp burns oil.".to_string(), ("The lamp burns oil.".to_string(), 2)));
+    f.click("ai-keep");
+    assert_eq!(body(&f), "The lamp burns oil.\n\nIt lasts six hours. (AI)");
+    assert!(f.rt.state.dirty());
+    assert_eq!(stored(&f).1, 2, "the block is not saved by the AI");
+    // One undo brings the designer's text back; Save stores what the designer kept.
+    f.rt.state.block_draft.as_mut().unwrap().body.undo();
+    assert_eq!(body(&f), "The lamp burns oil.");
+    f.rt.state.block_draft.as_mut().unwrap().body.redo();
+    f.cmd('s');
+    assert_eq!(stored(&f), ("The lamp burns oil.\n\nIt lasts six hours. (AI)".to_string(), 3));
+    assert_eq!(f.db().block_history(&block).unwrap().len(), 3, "the earlier version stays in the history");
+}

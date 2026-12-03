@@ -1582,6 +1582,14 @@ impl State {
                 let text = self.review_material(&id, &body);
                 (format!("the lens review \"{title}\" with the blocks and documents linked to it"), id, text)
             }
+            Mode::Revise => {
+                let Some((id, title, body)) = self.block_draft.as_ref().map(|d| (d.id.clone(), d.title.text.clone(), d.body.text.clone())) else { return };
+                if body.trim().is_empty() {
+                    self.error("There is no text to send yet.");
+                    return;
+                }
+                (format!("the design block \"{title}\" as it is in the editor"), id, format!("# {}\n\n{}\n", title.trim(), body.trim()))
+            }
             Mode::Format | Mode::Suggest => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
@@ -1620,6 +1628,20 @@ impl State {
             match self.review_draft.as_mut().filter(|d| d.id == job.target) {
                 Some(draft) => insert_before_findings(&mut draft.body, format!("## AI questions ({by})\n\n{reply}\n\n")),
                 None => self.error("The review is no longer open."),
+            }
+            return;
+        }
+        if job.ask.mode == Mode::Revise {
+            // The proposal replaces the text in the editor, not in the database: the block
+            // changes only when the user saves it, as a new version, and Undo brings the old
+            // text back.
+            match self.block_draft.as_mut().filter(|d| d.id == job.target) {
+                Some(draft) => draft.body.undo_group(|e| {
+                    e.set_selection(0, e.text.len());
+                    e.insert(reply);
+                    e.set_selection(0, 0);
+                }),
+                None => self.error("The block is no longer open."),
             }
             return;
         }
