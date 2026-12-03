@@ -1640,3 +1640,65 @@ fn a_sound_opens_in_the_player_without_playing() {
     assert!(f.rt.state.asset.as_ref().unwrap().kind.player().unwrap().looping());
     assert_eq!(fs::read(f.root().join("notes/tap.wav")).unwrap(), wav);
 }
+
+#[test]
+fn the_gallery_lists_media_by_folder_sorts_and_moves_a_file_without_replacing() {
+    let mut f = fixture();
+    let png = [0x89u8, 0x50, 0x4e, 0x47];
+    for d in ["refs/forest", "refs/gate"] {
+        fs::create_dir_all(f.root().join(d)).unwrap();
+    }
+    for (file, n) in [("refs/b.png", 30), ("refs/a.png", 90), ("refs/tap.wav", 10), ("refs/forest/a.png", 5)] {
+        let mut bytes = png.to_vec();
+        bytes.resize(n, 0);
+        fs::write(f.root().join(file), bytes).unwrap();
+    }
+    f.click("tab:Media");
+    assert_eq!(f.rt.state.tab, Tab::Media);
+    // The first look is the folder with the most media.
+    assert_eq!(f.rt.state.media_dir, Path::new("refs"));
+    let names = |f: &Fixture| f.rt.state.shown_media().map(|i| i.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&f), ["a.png", "b.png", "tap.wav"]);
+    assert!(f.rt.find("media:refs|a.png").is_some() && f.rt.find("media-folder:refs|gate").is_some());
+
+    f.click("media-sort:Size");
+    assert_eq!(names(&f), ["tap.wav", "b.png", "a.png"]);
+    f.click("media-sort:Size");
+    assert_eq!(names(&f), ["a.png", "b.png", "tap.wav"]);
+    f.click("media-kind:Sounds");
+    assert_eq!(names(&f), ["tap.wav"]);
+    f.click("media-kind:all");
+
+    // Dragging a tile onto a folder moves the file there.
+    let centre = |f: &Fixture, key: &str| {
+        let ([x, y, w, h], _) = f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown"));
+        (x + w / 2.0, y + h / 2.0)
+    };
+    let drag = |f: &mut Fixture, from: &str, to: &str| {
+        let (a, b) = (centre(f, from), centre(f, to));
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.pointer_down(a.0, a.1);
+        f.rt.pointer_move(a.0 + 30.0, a.1 + 10.0);
+        f.rt.pointer_move(b.0, b.1);
+        f.rt.frame(0.0);
+        f.rt.pointer_up(b.0, b.1);
+        f.rt.frame(0.0);
+    };
+    drag(&mut f, "media:refs|b.png", "media-folder:refs|gate");
+    assert!(f.root().join("refs/gate/b.png").is_file() && !f.root().join("refs/b.png").exists());
+    assert_eq!(names(&f), ["a.png", "tap.wav"]);
+    assert!(f.error().is_none());
+
+    // A name taken in the target folder is never replaced.
+    drag(&mut f, "media:refs|a.png", "media-folder:refs|forest");
+    assert!(f.error().is_some_and(|e| e.contains("exists")), "{:?}", f.error());
+    assert_eq!(fs::read(f.root().join("refs/forest/a.png")).unwrap().len(), 5);
+    assert_eq!(fs::read(f.root().join("refs/a.png")).unwrap().len(), 90);
+
+    f.click("media-folder:refs|gate");
+    assert_eq!(names(&f), ["b.png"]);
+    // A press opens the file in Files.
+    f.click("media:refs|gate|b.png");
+    assert_eq!(f.rt.state.tab, Tab::Files);
+    assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("refs/gate/b.png")));
+}

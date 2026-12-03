@@ -11,6 +11,7 @@ pub mod document;
 pub mod markdown;
 pub mod mcp;
 pub mod settings;
+pub mod media;
 pub mod model;
 pub mod stats;
 pub mod store;
@@ -178,6 +179,7 @@ pub fn build() -> App<State> {
                     s.open(&file);
                 }
             }),
+            ("media", |s| s.set_tab(app::Tab::Media)),
             ("stats", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);

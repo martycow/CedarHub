@@ -19,11 +19,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1440x900) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 98 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 100 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `model` opens the first 3D model of `<folder>`; `tasks`, `board`, `stats`, `chat`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `model` opens the first 3D model of `<folder>` and `media` its gallery; `tasks`, `board`, `stats`, `chat`, `blocks`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -49,6 +49,13 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`off` by default, `default`, `hinted`), `h1_size` / `h2_size` (Markdown heading sizes in pt, steps of 5.5; 22 to 55 and 16.5 to 44; the `#` / `##` markers scale with them), `tree_width`, `text_wrap` (written as `off` only when wrapping is off), `last_root` and the AI choices (`ai_provider`, `ai_model_<provider>`, `lm_studio_url`, `ai_context`, `ai_chat`; written only when they differ from the defaults). The Settings button in the top bar edits smoothing, text wrap, heading sizes, the AI choices and the context files. API keys are never in this file. `CEDARHUB_CONFIG_DIR` overrides the directory.
 - **Context files:** Settings lists `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `README.md` of the project root with their size. Open shows the file in Files; Create writes a short starting text and never replaces a file. A ticked file (`ai_context`, nothing ticked by default) goes with every AI request as background next to the instructions, so the message stays the document or block alone; the confirmation names the files and shows their text. A file over 64 KB is not sent.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
+
+## Media gallery (Stage 5)
+
+- **The Media tab** lists every folder of the project (dot-entries and links are skipped, up to 2,000 folders) with the count of media files directly inside, and shows the media of one folder as tiles: pictures as thumbnails (decoded small, off the UI thread), sounds, videos and models as labelled tiles. It opens on the folder with the most media. 60 tiles show at first; More adds 60.
+- **Order and filter:** Name, Size, Date or Kind (a second press turns the order around), and one kind at a time (Images, Sounds, Videos, Models).
+- **Sorting into folders:** drag a tile onto a folder in the list to move the file there (`Root::move_to`). Nothing is replaced: a name taken in the target folder is an error and the file stays. Links from tasks and blocks follow the move. `+` makes a new folder inside the shown one.
+- **Opening:** a press on a tile opens the file in Files, in its viewer or player.
 
 ## Tasks, design blocks and links (Stage 2)
 
@@ -101,8 +108,8 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/model.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Inbox and Statistics screens).
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/media.rs`, `src/model.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Media, Tasks, Blocks, Documents, Inbox and Statistics screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
 ## CedarHub ≠ Cedar Station

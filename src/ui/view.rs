@@ -8,7 +8,7 @@ use rune::{Color, Cursor, Cx, Drag, El, PayloadHover, PayloadHoverPhase, ImageFi
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
-use crate::app::{AiStage, Asset, AssetKind, CardDrag, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::app::{AiStage, Asset, AssetKind, CardDrag, MediaDrag, THUMB, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
 use crate::document;
 use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
@@ -88,8 +88,9 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
 type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
 
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 6] = [
+    let entries: [TabEntry; 7] = [
         ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
+        ("Media", icons::ASSETS, (11.0, 8.0), Some(Tab::Media)),
         ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
@@ -131,6 +132,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Documents => ("Design documents", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Stats => ("Statistics", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
+        Tab::Media => ("Media", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -1520,6 +1522,118 @@ fn stat_card(t: &Theme, key: &str, title: &str, body: El) -> El {
         .child(body)
 }
 
+/// Gallery: every folder of the project. A press shows its media; a tile dropped on a folder
+/// moves the file there.
+fn media_list(s: &State, t: &Theme) -> El {
+    let mut list = col().key("media-folders").role("list").label("Folders").w_full().gap(2.0).padding(4.0);
+    if s.root.is_none() {
+        list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
+    }
+    for f in &s.media_folders {
+        let (here, target) = (f.rel == s.media_dir, s.media_drag.is_some() && s.media_drop.as_ref() == Some(&f.rel));
+        let depth = f.rel.components().count();
+        let name = if depth == 0 { s.root.as_ref().map(|r| r.name()).unwrap_or_default() } else { f.rel.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+        let (open, hover, leave, drop) = (f.rel.clone(), f.rel.clone(), f.rel.clone(), f.rel.clone());
+        list = list.child(row().key(path_key("media-folder", &f.rel)).role("button").label(format!("{name}, {} media files", f.items)).focusable(true)
+            .w_full().h(33.0).pl(6.0 + depth as f32 * 16.0).pr(8.0).gap(8.0).items_center()
+            .border(2.0, if target { t.accent_hi } else if here { t.focus } else { t.focus.alpha(0.0) })
+            .fill(if here || target { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(layered(&[(icons::FOLDER, t.folder), (icons::FOLDER_SHADE, t.folder_shade)], (11.0, 8.0), 2.0))
+            .child(el().grow(1.0).min_w(0.0).child(text(name).font(t.body).color(if f.items == 0 && !here { t.muted } else { t.text }).truncate()))
+            .child(text(if f.items == 0 { String::new() } else { f.items.to_string() }).font(t.body).color(t.muted))
+            .on_press(move |s: &mut State| s.open_media_dir(&open))
+            .on_payload_hover(move |s: &mut State, h: &PayloadHover, _| match h.phase() {
+                PayloadHoverPhase::Leave => if s.media_drop.as_ref() == Some(&leave) { s.media_drop = None },
+                _ => s.media_drop = Some(hover.clone()),
+            })
+            .on_payload_drop_as(move |s: &mut State, file: &MediaDrag, _, _| s.move_media(&file.0, &drop)));
+    }
+    if s.media_partial {
+        list = list.child(text("The project has more folders than the list shows.").font(t.body).color(t.accent_hi).w_full().wrap());
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
+        .child(row().w_full().pb(8.0).gap(8.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+            .child(text("FOLDERS").font(t.body).color(t.title))
+            .child(spacer())
+            .child(small_button(t, "media-new-folder".to_string(), "+", "New folder in the shown folder").on_press(|s: &mut State| s.ask_media_folder())))
+        .child(col().key("media-folders-scroll").w_full().grow(1.0).min_h(0.0).pt(8.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
+    col().w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
+}
+
+/// Gallery: the media of the shown folder as tiles, with the order and the kind filter above.
+fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
+    let chip = |key: String, label: &str, on: bool| el().key(key).role("radio").label(label.to_string()).focusable(true).checked(on)
+        .h(27.0).px(8.0).center().border(2.0, t.ink).fill(if on { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text(label.to_string()).font(t.body).color(if on { t.paper } else { t.ink }));
+    let mut kinds = row().gap(4.0).items_center().child(chip("media-kind:all".to_string(), "All", s.media_filter.is_none()).on_press(|s: &mut State| s.set_media_filter(None)));
+    for k in crate::media::Kind::ALL {
+        if s.media_items.iter().any(|i| i.kind == k) {
+            kinds = kinds.child(chip(format!("media-kind:{}", k.label()), k.label(), s.media_filter == Some(k)).on_press(move |s: &mut State| s.set_media_filter(Some(k))));
+        }
+    }
+    let mut sorts = row().gap(4.0).items_center().child(text("Sort").font(t.body).color(t.ink_muted));
+    for by in crate::media::Sort::ALL {
+        let on = s.media_sort == by;
+        let label = if on { format!("{} {}", by.label(), if s.media_desc { "v" } else { "^" }) } else { by.label().to_string() };
+        sorts = sorts.child(chip(format!("media-sort:{}", by.label()), &label, on).help("Order by this; press again to turn the order around").on_press(move |s: &mut State| s.set_media_sort(by)));
+    }
+    let shown: Vec<_> = s.shown_media().collect();
+    let title = if s.media_dir.as_os_str().is_empty() { "Project folder".to_string() } else { s.media_dir.display().to_string() };
+    let header = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(row().w_full().gap(11.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text(title).key("media-title").font(t.heading).color(t.ink).truncate()))
+            .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted)))
+        .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
+
+    let mut grid = row().key("media-grid").w_full().flex_wrap().gap(11.0);
+    for item in shown.iter().take(s.media_shown) {
+        let picture = match item.kind {
+            crate::media::Kind::Image => match s.thumb(&item.rel, scale) {
+                Some(image) => el().size(THUMB, 99.0).pixels_fit(image.pixels(), SurfaceFit::Fit),
+                None => el().size(THUMB, 99.0).center().child(text("?").font(t.heading).color(t.ink_muted)),
+            },
+            kind => {
+                let (word, color) = match kind {
+                    crate::media::Kind::Sound => ("SOUND", t.tags[1]),
+                    crate::media::Kind::Video => ("VIDEO", t.tags[3]),
+                    _ => ("MODEL", t.tags[2]),
+                };
+                el().size(THUMB, 99.0).center().fill(t.paper).border(2.0, color).child(text(word).font(t.body).color(color))
+            }
+        };
+        let (open, drag, start) = (item.rel.clone(), item.rel.clone(), item.rel.clone());
+        let lifted = s.media_drag.as_ref() == Some(&item.rel);
+        grid = grid.child(col().key(path_key("media", &item.rel)).role("button").label(format!("Open {}", item.name)).help("Press to open in Files; drag onto a folder to move it there").focusable(true)
+            .w(THUMB + 20.0).padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).hover_fill(t.paper).focus_ring(2.0, 2.0, t.accent_hi)
+            .opacity(if lifted { 0.45 } else { 1.0 })
+            .child(picture)
+            .child(text(item.name.clone()).font(t.small).color(t.ink).truncate())
+            .child(text(crate::stats::size(item.bytes)).font(t.small).color(t.ink_muted))
+            .on_press_tx(move |s: &mut State, tx| s.open_media(&open, tx))
+            .drag_payload(MediaDrag(drag)).drag_preview_label(item.name.clone())
+            .on_payload_drag_start(move |s: &mut State, _, _| s.media_drag = Some(start.clone()))
+            .on_payload_drag_end(|s: &mut State, _, _| (s.media_drag, s.media_drop) = (None, None)));
+    }
+    let mut body = col().w_full().gap(16.0).pr(16.0);
+    if shown.is_empty() {
+        body = body.child(text(if s.root.is_none() { "Choose a project folder first." } else { "No pictures, sounds, videos or models in this folder." }).key("media-empty").font(t.body).color(t.ink_muted));
+    } else {
+        body = body.child(grid);
+    }
+    if shown.len() > s.media_shown {
+        body = body.child(row().w_full().gap(11.0).items_center()
+            .child(el().key("media-more").role("button").label("Show more").focusable(true)
+                .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("More").font(t.body).color(t.ink))
+                .on_press(|s: &mut State| s.media_shown += crate::app::MEDIA_PAGE))
+            .child(text(format!("Showing {} of {}", s.media_shown, shown.len())).font(t.body).color(t.ink_muted)));
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0)
+        .child(header)
+        .child(col().key("media-scroll").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, true)));
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
+}
+
 /// Statistics: the tracker, the design texts and the project's files in numbers. It only reads.
 fn stats_panel(s: &State, t: &Theme) -> El {
     if s.root.is_none() {
@@ -1927,6 +2041,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
+        None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
         None => (tree_panel(s, &t), editor_panel(s, &t)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
@@ -1981,7 +2096,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

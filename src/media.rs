@@ -1,0 +1,203 @@
+//! The media of a project for the gallery: which files are pictures, sounds, videos or models,
+//! which folders hold them, and their order. Reads only; no UI.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::model;
+use crate::workspace::Root;
+
+/// The most folders the gallery lists.
+pub const MAX_FOLDERS: usize = 2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Image,
+    Sound,
+    Video,
+    Model,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Image, Kind::Sound, Kind::Video, Kind::Model];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Image => "Images",
+            Kind::Sound => "Sounds",
+            Kind::Video => "Videos",
+            Kind::Model => "Models",
+        }
+    }
+}
+
+fn has_ext(name: &str, exts: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Whether `name` is an image the viewer and the live preview can show, by its extension.
+pub fn is_image(name: &str) -> bool {
+    has_ext(name, &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"])
+}
+
+/// Sounds the player takes, by extension.
+pub fn is_sound(name: &str) -> bool {
+    has_ext(name, &[".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".m4a"])
+}
+
+/// Videos the player takes, by extension.
+pub fn is_video(name: &str) -> bool {
+    has_ext(name, &[".mp4", ".mov", ".m4v"])
+}
+
+/// What the gallery shows `name` as; `None` for anything it does not show.
+pub fn kind(name: &str) -> Option<Kind> {
+    if is_image(name) {
+        Some(Kind::Image)
+    } else if is_sound(name) {
+        Some(Kind::Sound)
+    } else if is_video(name) {
+        Some(Kind::Video)
+    } else if model::is_model(name) || model::is_foreign_model(name) {
+        Some(Kind::Model)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub rel: PathBuf,
+    pub name: String,
+    pub kind: Kind,
+    pub bytes: u64,
+    /// When the file last changed, in seconds since 1970.
+    pub modified: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    /// Path relative to the root; empty for the root itself.
+    pub rel: PathBuf,
+    /// Media files directly in it.
+    pub items: usize,
+}
+
+/// Every folder of the project (dot-entries and links are skipped), by path, with the count of
+/// media files directly inside. The second value is true when the list stopped at
+/// [`MAX_FOLDERS`].
+pub fn folders(root: &Root) -> (Vec<Folder>, bool) {
+    let (mut out, mut stack, mut partial) = (Vec::new(), vec![PathBuf::new()], false);
+    while let Some(dir) = stack.pop() {
+        if out.len() >= MAX_FOLDERS {
+            partial = true;
+            break;
+        }
+        let mut items = 0;
+        if let Ok(entries) = fs::read_dir(root.path().join(&dir)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+                if name.starts_with('.') || meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(dir.join(&name));
+                } else if kind(&name).is_some() {
+                    items += 1;
+                }
+            }
+        }
+        out.push(Folder { rel: dir, items });
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    (out, partial)
+}
+
+/// The media files directly in the folder `dir`, by name.
+pub fn items(root: &Root, dir: &Path) -> Vec<Item> {
+    let mut out = Vec::new();
+    let Ok(entries) = root.list(dir) else { return out };
+    for entry in entries.into_iter().filter(|e| !e.is_dir) {
+        let Some(kind) = kind(&entry.name) else { continue };
+        let Ok(meta) = fs::symlink_metadata(root.path().join(&entry.rel)) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        out.push(Item { rel: entry.rel, name: entry.name, kind, bytes: meta.len(), modified });
+    }
+    sort(&mut out, Sort::Name, false);
+    out
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Name,
+    Size,
+    Date,
+    Kind,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Name, Sort::Size, Sort::Date, Sort::Kind];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::Size => "Size",
+            Sort::Date => "Date",
+            Sort::Kind => "Kind",
+        }
+    }
+}
+
+/// Orders `items`; ties fall back to the name, so the order never jumps.
+pub fn sort(items: &mut [Item], by: Sort, descending: bool) {
+    let name = |i: &Item| i.name.to_lowercase();
+    items.sort_by(|a, b| {
+        let order = match by {
+            Sort::Name => name(a).cmp(&name(b)),
+            Sort::Size => a.bytes.cmp(&b.bytes),
+            Sort::Date => a.modified.cmp(&b.modified),
+            Sort::Kind => a.kind.cmp(&b.kind),
+        };
+        let order = if descending { order.reverse() } else { order };
+        order.then_with(|| name(a).cmp(&name(b)))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_and_items_show_only_media_and_skip_hidden_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for d in ["refs/forest", ".cedarhub", "empty"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for (f, n) in [("refs/b.PNG", 3), ("refs/a.jpg", 9), ("refs/tap.wav", 1), ("refs/tower.fbx", 5), ("refs/notes.md", 2), ("refs/forest/fog.webp", 4), (".cedarhub/x.png", 1), ("refs/.hidden.png", 1)] {
+            fs::write(dir.join(f), vec![0u8; n]).unwrap();
+        }
+        let root = Root::open(dir).unwrap();
+        let (list, partial) = folders(&root);
+        let seen: Vec<(String, usize)> = list.iter().map(|f| (f.rel.to_string_lossy().into_owned(), f.items)).collect();
+        assert_eq!(seen, [(String::new(), 0), ("empty".to_string(), 0), ("refs".to_string(), 4), ("refs/forest".to_string(), 1)]);
+        assert!(!partial);
+
+        let mut got = items(&root, Path::new("refs"));
+        let names = |got: &[Item]| got.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&got), ["a.jpg", "b.PNG", "tap.wav", "tower.fbx"]);
+        assert_eq!(got[3].kind, Kind::Model);
+        sort(&mut got, Sort::Size, true);
+        assert_eq!(names(&got), ["a.jpg", "tower.fbx", "b.PNG", "tap.wav"]);
+        sort(&mut got, Sort::Kind, false);
+        assert_eq!(names(&got), ["a.jpg", "b.PNG", "tap.wav", "tower.fbx"]);
+        assert!(items(&root, Path::new("../outside")).is_empty());
+    }
+}

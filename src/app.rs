@@ -13,6 +13,7 @@ use crate::ai::{self, Ask, KeyOp, KeyState, Mode, Provider};
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::document;
+use crate::media;
 use crate::model::{self, Mesh};
 use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Tag, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, MAX_MODEL_BYTES, Root};
@@ -61,18 +62,20 @@ pub enum Tab {
     Inbox,
     /// Numbers about the tracker, the design texts and the project's files. Read-only.
     Stats,
+    /// The gallery: pictures, sounds, videos and models by folder.
+    Media,
 }
 
 impl Tab {
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media)
     }
 
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats => None,
+            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -192,26 +195,7 @@ impl Drop for Ticker {
     }
 }
 
-fn has_ext(name: &str, exts: &[&str]) -> bool {
-    let lower = name.to_ascii_lowercase();
-    exts.iter().any(|ext| lower.ends_with(ext))
-}
-
-/// Sounds the player takes, by extension.
-pub fn is_sound(name: &str) -> bool {
-    has_ext(name, &[".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".m4a"])
-}
-
-/// Videos the player takes, by extension.
-pub fn is_video(name: &str) -> bool {
-    has_ext(name, &[".mp4", ".mov", ".m4v"])
-}
-
-/// Whether `name` is an image the viewer and the live preview can show, by its extension.
-pub fn is_image(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|ext| lower.ends_with(ext))
-}
+pub use crate::media::{is_image, is_sound, is_video};
 
 /// What a name typed into the name dialog is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +275,15 @@ pub struct ContextFile {
     /// It goes with AI requests.
     pub send: bool,
 }
+
+/// A gallery tile being dragged onto a folder: the file's path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaDrag(pub PathBuf);
+
+/// How many tiles the gallery shows at first and adds with "More".
+pub const MEDIA_PAGE: usize = 60;
+/// The side of a gallery thumbnail in points.
+pub const THUMB: f32 = 132.0;
 
 /// A task card being dragged over the board: the task's id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -387,6 +380,20 @@ pub struct State {
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
+    /// Gallery: the folder shown, all folders, the media of the shown folder, the order, the
+    /// kind shown (all when `None`), how many tiles are shown, and the drag in progress.
+    pub media_dir: PathBuf,
+    pub media_folders: Vec<media::Folder>,
+    pub media_partial: bool,
+    pub media_items: Vec<media::Item>,
+    pub media_sort: media::Sort,
+    pub media_desc: bool,
+    pub media_filter: Option<media::Kind>,
+    pub media_shown: usize,
+    pub media_drag: Option<PathBuf>,
+    pub media_drop: Option<PathBuf>,
+    /// Thumbnails of the shown folder, decoded small and off the UI thread.
+    thumbs: RefCell<HashMap<PathBuf, Option<Image>>>,
     /// Board: the task being dragged and the status column under it.
     pub dragging: Option<String>,
     pub drop_status: Option<&'static str>,
@@ -476,6 +483,17 @@ impl State {
             version_pick: 0,
             notice: None,
             prompt: None,
+            media_dir: PathBuf::new(),
+            media_folders: Vec::new(),
+            media_partial: false,
+            media_items: Vec::new(),
+            media_sort: media::Sort::default(),
+            media_desc: false,
+            media_filter: None,
+            media_shown: MEDIA_PAGE,
+            media_drag: None,
+            media_drop: None,
+            thumbs: RefCell::new(HashMap::new()),
             dragging: None,
             drop_status: None,
             drag_at: None,
@@ -1113,6 +1131,9 @@ impl State {
                 }
                 self.selected = Some(new.clone());
                 self.rebuild_rows();
+                if self.tab == Tab::Media {
+                    self.refresh_media();
+                }
                 if self.rows.iter().any(|r| r.rel == new && !r.is_dir) {
                     self.request(Intent::Open(new), tx);
                 }
@@ -1310,6 +1331,106 @@ impl State {
         if tab == Tab::Stats {
             self.scan_files();
         }
+        if tab == Tab::Media {
+            self.refresh_media();
+        }
+    }
+
+    // ── Gallery ─────────────────────────────────────────────────────────────────────────────
+
+    /// Reads the folders and the media of the shown folder again.
+    pub fn refresh_media(&mut self) {
+        let Some(root) = self.root.clone() else {
+            (self.media_folders, self.media_items) = (Vec::new(), Vec::new());
+            return;
+        };
+        (self.media_folders, self.media_partial) = media::folders(&root);
+        if !self.media_folders.iter().any(|f| f.rel == self.media_dir) {
+            self.media_dir = PathBuf::new();
+        }
+        // The first look goes to the folder with the most media, not to an empty root.
+        if self.media_dir.as_os_str().is_empty() && self.media_folders.first().is_some_and(|f| f.items == 0)
+            && let Some(best) = self.media_folders.iter().max_by_key(|f| f.items).filter(|f| f.items > 0)
+        {
+            self.media_dir = best.rel.clone();
+        }
+        self.media_items = media::items(&root, &self.media_dir);
+        media::sort(&mut self.media_items, self.media_sort, self.media_desc);
+        let here: BTreeSet<&Path> = self.media_items.iter().map(|i| i.rel.as_path()).collect();
+        self.thumbs.borrow_mut().retain(|rel, _| here.contains(rel.as_path()));
+    }
+
+    pub fn open_media_dir(&mut self, dir: &Path) {
+        self.media_dir = dir.to_path_buf();
+        self.media_shown = MEDIA_PAGE;
+        self.thumbs.borrow_mut().clear();
+        self.refresh_media();
+    }
+
+    /// Orders the gallery by `sort`; the same order again turns it around.
+    pub fn set_media_sort(&mut self, sort: media::Sort) {
+        self.media_desc = self.media_sort == sort && !self.media_desc;
+        self.media_sort = sort;
+        media::sort(&mut self.media_items, sort, self.media_desc);
+    }
+
+    pub fn set_media_filter(&mut self, kind: Option<media::Kind>) {
+        self.media_filter = if self.media_filter == kind { None } else { kind };
+        self.media_shown = MEDIA_PAGE;
+    }
+
+    /// The media of the shown folder that pass the kind filter.
+    pub fn shown_media(&self) -> impl Iterator<Item = &media::Item> {
+        self.media_items.iter().filter(|i| self.media_filter.is_none_or(|k| k == i.kind))
+    }
+
+    /// The small picture of the image `rel`; decoding runs off the UI thread.
+    pub fn thumb(&self, rel: &Path, scale: f32) -> Option<Image> {
+        if let Some(known) = self.thumbs.borrow().get(rel) {
+            return known.clone();
+        }
+        let image = self.root.as_ref()
+            .and_then(|root| root.read_bytes(rel, MAX_IMAGE_BYTES).ok())
+            .map(|bytes| self.images.load_scaled(bytes, THUMB, scale));
+        self.thumbs.borrow_mut().insert(rel.to_path_buf(), image.clone());
+        image
+    }
+
+    /// Gallery: moves the file `rel` into the folder `dir`. Nothing is replaced, and what names
+    /// the file (links, the open document) follows it.
+    pub fn move_media(&mut self, rel: &Path, dir: &Path) {
+        (self.media_drag, self.media_drop) = (None, None);
+        let Some(root) = self.root.clone() else { return };
+        if rel.parent().unwrap_or(Path::new("")) == dir {
+            return;
+        }
+        match root.move_to(rel, dir) {
+            Ok(new) => {
+                if let Some(Err(e)) = self.store.as_ref().map(|store| store.rename_path(rel, &new)) {
+                    self.error(e);
+                } else {
+                    let to = if dir.as_os_str().is_empty() { "the project folder".to_string() } else { dir.display().to_string() };
+                    self.notice = Some(Notice::Info(format!("Moved {} to {to}", new.file_name().unwrap_or_default().to_string_lossy())));
+                }
+                self.moved(rel, &new);
+                self.reload_records();
+                self.rebuild_rows();
+                self.refresh_media();
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Gallery: opens the file in Files, where its viewer or player is.
+    pub fn open_media(&mut self, rel: &Path, tx: &mut Tx) {
+        self.set_tab(Tab::Files);
+        self.selected = Some(rel.to_path_buf());
+        self.request(Intent::Open(rel.to_path_buf()), tx);
+    }
+
+    /// Gallery: asks for the name of a new folder inside the shown one.
+    pub fn ask_media_folder(&mut self) {
+        self.ask_name(NameOp::NewDir(self.media_dir.clone()), "New folder");
     }
 
     /// Counts the project's files again for the Statistics screen.
@@ -1831,6 +1952,8 @@ impl State {
     /// Background answers wake the window through `waker`.
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
+        // Thumbnails finish decoding in the background and then ask for a redraw.
+        self.images = ImageCache::new(waker.clone());
         self.ai_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
@@ -1840,6 +1963,7 @@ impl State {
     pub fn poll(&mut self) -> bool {
         // A clip that plays moves its time display.
         let mut changed = self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
+        changed |= self.tab == Tab::Media;
         if let Some(state) = self.key_reply.take() {
             self.key_state = state;
             changed = true;
@@ -1886,7 +2010,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Inbox | Tab::Stats => None,
+            Tab::Inbox | Tab::Stats | Tab::Media => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }

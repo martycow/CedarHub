@@ -213,6 +213,31 @@ impl Root {
         Ok(new_rel)
     }
 
+    /// Moves the file `rel` into the folder `dir` under the same name; never replaces an
+    /// existing entry. Moving a file to the folder it is in changes nothing.
+    pub fn move_to(&self, rel: &Path, dir: &Path) -> Result<PathBuf, FsError> {
+        let from = self.entry(rel)?;
+        let meta = fs::symlink_metadata(&from).map_err(io_err("move", rel))?;
+        if meta.is_dir() {
+            return Err(FsError::NotADirectory(rel.to_path_buf()));
+        }
+        let folder = self.resolve(dir)?;
+        if !folder.is_dir() {
+            return Err(FsError::NotADirectory(dir.to_path_buf()));
+        }
+        let Some(name) = rel.file_name() else { return Err(FsError::Outside(rel.to_path_buf())) };
+        let new_rel = dir.join(name);
+        if new_rel == rel {
+            return Ok(new_rel);
+        }
+        let to = folder.join(name);
+        if fs::symlink_metadata(&to).is_ok() {
+            return Err(FsError::Exists(new_rel));
+        }
+        fs::rename(&from, &to).map_err(io_err("move", rel))?;
+        Ok(new_rel)
+    }
+
     /// Deletes the entry `rel` (a folder with everything in it). A symlink is removed itself,
     /// never what it points to. The root cannot be deleted.
     pub fn delete(&self, rel: &Path, how: Delete) -> Result<(), FsError> {
