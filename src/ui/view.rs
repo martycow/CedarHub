@@ -1801,6 +1801,44 @@ fn stats_panel(s: &State, t: &Theme) -> El {
             .child(stat(t, "largest-folder", &format!("Largest folder: {}", folder.to_string_lossy()), crate::stats::size(*bytes), t.text));
     }
 
+    // Unity project, when the folder holds one.
+    let unity = s.unity.as_ref().map(|u| {
+        let at = if u.dir.as_os_str().is_empty() { "the project folder".to_string() } else { u.dir.to_string_lossy().into_owned() };
+        let n = |v: u64| if v == 0 { t.muted } else { t.text };
+        let mut numbers = body()
+            .child(row().w_full().gap(11.0).items_end()
+                .child(text(u.version.clone()).key("stat:unity-version").font(t.display).color(t.text))
+                .child(text(format!("editor, in {at}")).font(t.body).color(t.muted)))
+            .child(stat(t, "unity-scenes", "Scenes", u.scenes.to_string(), n(u.scenes)))
+            .child(stat(t, "unity-prefabs", "Prefabs", u.prefabs.to_string(), n(u.prefabs)))
+            .child(stat(t, "unity-scripts", "Scripts", u.scripts.to_string(), n(u.scripts)))
+            .child(stat(t, "unity-materials", "Materials", u.materials.to_string(), n(u.materials)))
+            .child(stat(t, "unity-shaders", "Shaders", u.shaders.to_string(), n(u.shaders)))
+            .child(stat(t, "unity-animations", "Animations", u.animations.to_string(), n(u.animations)))
+            .child(el().w_full().h(2.0).fill(t.line_dim))
+            .child(stat(t, "unity-assets", "Files in Assets", format!("{} / {}", u.assets, crate::stats::size(u.bytes)), n(u.assets)));
+        if u.partial {
+            numbers = numbers.child(text(format!("Assets has more than {} entries; the numbers cover the first ones.", crate::unity::MAX_ENTRIES)).font(t.body).color(t.accent_hi).w_full().wrap());
+        }
+        let mut lists = body().child(text("Build scenes").font(t.body).color(t.muted));
+        if u.build_scenes.is_empty() {
+            lists = lists.child(text("None in the build list.").font(t.body).color(t.muted));
+        }
+        for (i, scene) in u.build_scenes.iter().enumerate() {
+            lists = lists.child(text(format!("{i}  {scene}")).font(t.body).color(t.text).w_full().truncate());
+        }
+        lists = lists.child(el().w_full().h(2.0).fill(t.line_dim))
+            .child(stat(t, "unity-packages", "Packages", u.packages.len().to_string(), n(u.packages.len() as u64)));
+        for (name, version) in &u.packages {
+            lists = lists.child(row().w_full().gap(8.0).items_center()
+                .child(el().grow(1.0).min_w(0.0).child(text(name.trim_start_matches("com.unity.").to_string()).font(t.body).color(t.muted).truncate()))
+                .child(text(version.clone()).font(t.body).color(t.text)));
+        }
+        row().w_full().gap(16.0).items_start()
+            .child(stat_card(t, "unity", "Unity project (read only)", numbers))
+            .child(stat_card(t, "unity-lists", "Unity build and packages", lists))
+    });
+
     let head = row().w_full().gap(11.0).items_center()
         .child(text(if s.today.is_empty() { "Numbers as of the last refresh.".to_string() } else { format!("As of {}. Hidden entries (names starting with a dot) and links are not counted.", s.today) }).font(t.body).color(t.muted))
         .child(spacer())
@@ -1814,6 +1852,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
                 .child(stat_card(t, "tags", "Tags", tags).grow(0.0).w_full()))
             .child(stat_card(t, "blocks", "Design blocks", blocks))
             .child(stat_card(t, "documents", "Documents and Inbox", documents)))
+        .children(unity)
         .child(row().w_full().gap(16.0).items_start()
             .child(stat_card(t, "files", "Files and assets", files))
             .child(stat_card(t, "heavy", "Heaviest files", heavy)));

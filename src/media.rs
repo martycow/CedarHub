@@ -90,6 +90,7 @@ pub struct Folder {
 /// [`MAX_FOLDERS`].
 pub fn folders(root: &Root) -> (Vec<Folder>, bool) {
     let (mut out, mut stack, mut partial) = (Vec::new(), vec![PathBuf::new()], false);
+    let generated = crate::unity::generated(root);
     while let Some(dir) = stack.pop() {
         if out.len() >= MAX_FOLDERS {
             partial = true;
@@ -100,7 +101,7 @@ pub fn folders(root: &Root) -> (Vec<Folder>, bool) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-                if name.starts_with('.') || meta.file_type().is_symlink() {
+                if name.starts_with('.') || meta.file_type().is_symlink() || generated.contains(&dir.join(&name)) {
                     continue;
                 }
                 if meta.is_dir() {

@@ -14,6 +14,7 @@ pub mod settings;
 pub mod media;
 pub mod model;
 pub mod stats;
+pub mod unity;
 pub mod store;
 pub mod ui;
 pub mod workspace;

@@ -45,18 +45,20 @@ fn kind_of(path: &Path) -> usize {
 }
 
 /// Counts the files of the project. Dot-entries (`.git`, `.cedarhub`) and symlinks are skipped,
-/// so nothing outside the root is ever measured.
+/// so nothing outside the root is ever measured. The folders Unity generates (`Library`, `Temp`)
+/// are skipped too: they are not project content.
 pub fn scan(root: &Root) -> Files {
     let mut out = Files::default();
     let mut kinds = vec![(0u64, 0u64); FILE_KINDS.len() + 1];
     let mut top: BTreeMap<PathBuf, u64> = BTreeMap::new();
     let mut stack = vec![PathBuf::new()];
     let mut seen = 0usize;
+    let generated = crate::unity::generated(root);
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(root.path().join(&dir)) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            if name.to_string_lossy().starts_with('.') || generated.contains(&dir.join(&name)) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };

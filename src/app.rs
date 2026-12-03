@@ -371,6 +371,8 @@ pub struct State {
     pub exports: HashMap<String, document::Export>,
     /// The file counts of the Statistics screen; scanned when the screen opens or on Refresh.
     pub files: Option<crate::stats::Files>,
+    /// The Unity project inside the root, read with the files for Statistics.
+    pub unity: Option<crate::unity::Project>,
     /// The waiting proposals of MCP clients, oldest first, and the id of the one shown.
     pub proposals: Vec<Proposal>,
     pub proposal: Option<String>,
@@ -471,6 +473,7 @@ impl State {
             new_title: TextEdit::new(""),
             exports: HashMap::new(),
             files: None,
+            unity: None,
             proposals: Vec::new(),
             proposal: None,
             proposed: TextEdit::new(""),
@@ -1443,6 +1446,7 @@ impl State {
     /// Counts the project's files again for the Statistics screen.
     pub fn scan_files(&mut self) {
         self.files = self.root.as_ref().map(crate::stats::scan);
+        self.unity = self.root.as_ref().and_then(crate::unity::read);
     }
 
     /// Statistics: read the records and count the files again.

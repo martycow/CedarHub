@@ -1733,3 +1733,31 @@ fn mermaid_diagrams_draw_beside_the_text_and_never_change_it() {
     assert!(f.disk("map.mmd").starts_with("flowchart TD\n"));
     assert!(f.doc_text().starts_with("flowchart TD\n") && f.rt.find("diagram:0").is_some());
 }
+
+#[test]
+fn statistics_show_a_unity_project_and_leave_its_generated_folders_out() {
+    let mut f = fixture();
+    f.click("tab:Stats");
+    assert!(f.rt.state.unity.is_none());
+    assert!(f.rt.find("stats-unity").is_none(), "no Unity card without a Unity project");
+    let before = f.rt.state.files.as_ref().unwrap().files;
+
+    let game = f.root().join("Game");
+    for dir in ["ProjectSettings", "Assets/Scenes", "Library"] {
+        fs::create_dir_all(game.join(dir)).unwrap();
+    }
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    fs::write(game.join("Assets/Scenes/Dock.unity"), "scene").unwrap();
+    fs::write(game.join("Library/cache.bin"), vec![0u8; 9000]).unwrap();
+    f.click("stats-refresh");
+
+    let unity = f.rt.state.unity.clone().expect("the Unity project is read");
+    assert_eq!((unity.dir.as_path(), unity.version.as_str(), unity.scenes), (Path::new("Game"), "6000.6.4f1", 1));
+    for key in ["stats-unity", "stat:unity-version", "stat:unity-scenes", "stats-unity-lists"] {
+        assert!(f.rt.find(key).is_some(), "{key} is shown");
+    }
+    let files = f.rt.state.files.clone().unwrap();
+    assert_eq!(files.files, before + 2, "Library is not counted");
+    assert!(files.heaviest.iter().all(|(rel, _)| !rel.starts_with("Game/Library")));
+    assert!(!game.join(".cedarhub").exists() && fs::read_dir(&game).unwrap().count() == 3, "nothing is written into the Unity project");
+}

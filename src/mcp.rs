@@ -60,7 +60,7 @@ pub fn tools(propose: bool) -> Value {
     };
     let kind = json!({ "type": "string", "enum": ["task", "block", "document"], "description": "The kind of record." });
     let mut list = json!([
-        tool("project_overview", "Project overview", "The project name and how many tasks, design blocks and design documents it has.", json!({}), json!([])),
+        tool("project_overview", "Project overview", "The project name, how many tasks, design blocks and design documents it has and, when it holds a Unity project, the editor version, asset counts, build scenes and packages.", json!({}), json!([])),
         tool("list_records", "List records", "Lists the records of one kind with their ids, titles and states.", json!({ "kind": kind }), json!(["kind"])),
         tool(
             "get_record",
@@ -146,8 +146,14 @@ impl Server {
 
     fn overview(&self) -> ToolResult {
         let mut out = format!("Project: {}\n", self.root.name());
-        let Some(store) = self.store()? else {
-            return Ok(out + "No tasks, blocks or documents yet: the project has no CedarHub database.\n");
+        if let Some(unity) = crate::unity::read(&self.root) {
+            out.push_str(&crate::unity::summary(&unity));
+        }
+        // The Unity part is worth having even when the records cannot be read.
+        let store = match self.store() {
+            Ok(Some(store)) => store,
+            Ok(None) => return Ok(out + "No tasks, blocks or documents yet: the project has no CedarHub database.\n"),
+            Err(why) => return Ok(format!("{out}Records: {why}\n")),
         };
         let e = |e: crate::store::StoreError| e.to_string();
         let counts = [
