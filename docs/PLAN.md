@@ -31,7 +31,7 @@ Left for later: Markdown markers in a left gutter, custom title bar, the pixel-a
 
 - **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), finding files moved outside CedarHub.
 - **Stage 3 (implemented):** done: design-document builder with source-only assembly, block version traces, stale marks and Markdown export; AI providers (OpenAI API, Claude API, Claude Code CLI, LM Studio; user decision 2026-12-03) with keys in the Keychain, a confirmation before every request and a review of every reply; AI formatting of documents (source-only), labelled AI suggestions. Also done: an MCP server on stdio (`cedarhub --mcp <folder>`), read-only by default. AI revision proposals for a block go through the editor and Save. MCP writes exist only as proposals (`--allow-proposals`) that the user applies or rejects in the Inbox tab.
-- **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
+- **Stage 4 (implemented; scope from the user, 2026-12-03):** lenses and lens reviews removed; a larger first window (1440x900); Tasks as a tracker (board by status, coloured tags); a Statistics screen (tracker, design texts, files and assets); Settings with context file management (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `README.md`: open, create, send with AI requests); AI task suggestions that wait in the Inbox; an AI chat panel that can be hidden; out-of-date detection for exported documents. Not done: drag and drop on the board, chat history kept between runs, replies shown as formatted Markdown, statistics over time (only the current numbers and the 7 / 30 day counts).
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
 
 ## Proposed design: blocks and design documents
@@ -54,4 +54,4 @@ Proposed, not implemented and not final architecture.
 - Concurrency and sharing for two people.
 - Adapter boundaries: decided for AI (HTTP APIs for OpenAI, Claude and LM Studio, the CLI for Claude Code; keys in the OS credential store). MCP is a stdio server over the same core, read-only except for proposals gated by the Inbox. Open for Unity and Blender.
 - Which generation providers to use for each content type.
-- Metric definitions for the statistics screen.
+- Metric definitions for the statistics screen: a first set is implemented (see README "Statistics"); history over time is open.

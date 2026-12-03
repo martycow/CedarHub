@@ -203,6 +203,16 @@ pub struct ContextFile {
     pub send: bool,
 }
 
+/// One turn of the AI chat panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatTurn {
+    /// The designer's turn; otherwise the reply.
+    pub user: bool,
+    pub text: String,
+    /// What went along with the message, or who replied.
+    pub note: String,
+}
+
 /// One AI request, from the confirmation to the reviewed reply.
 pub struct AiJob {
     pub ask: Ask,
@@ -281,6 +291,14 @@ pub struct State {
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
+    /// The AI chat: its turns (kept in memory only), the message being typed, whether the open
+    /// item goes along, and the request on its way.
+    pub chat: Vec<ChatTurn>,
+    pub chat_edit: TextEdit,
+    pub chat_attach: bool,
+    pub chat_waiting: bool,
+    pub chat_error: Option<String>,
+    chat_reply: Latest<Result<String, String>>,
     pub settings_open: bool,
     /// The context files of the project, looked up when the settings dialog opens.
     pub context_files: Vec<ContextFile>,
@@ -355,6 +373,12 @@ impl State {
             version_pick: 0,
             notice: None,
             prompt: None,
+            chat: Vec::new(),
+            chat_edit: TextEdit::new(""),
+            chat_attach: false,
+            chat_waiting: false,
+            chat_error: None,
+            chat_reply: Latest::default(),
             settings_open: false,
             context_files: Vec::new(),
             editing: false,
@@ -1597,6 +1621,7 @@ impl State {
     /// Background answers wake the window through `waker`.
     pub fn set_waker(&mut self, waker: Waker) {
         self.ai_reply.set_waker(waker.clone());
+        self.chat_reply.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
     }
 
@@ -1619,7 +1644,82 @@ impl State {
             }
             changed = true;
         }
+        if let Some(reply) = self.chat_reply.take() {
+            if std::mem::take(&mut self.chat_waiting) {
+                match reply {
+                    Ok(text) => {
+                        let provider = self.settings.ai_provider;
+                        self.chat.push(ChatTurn { user: false, text: text.trim().to_string(), note: provider.label().to_string() });
+                    }
+                    Err(e) => self.chat_error = Some(e),
+                }
+            }
+            changed = true;
+        }
         changed
+    }
+
+    // ── AI chat: a panel beside the work, shown or hidden ───────────────────────────────────
+
+    pub fn toggle_chat(&mut self) {
+        self.settings.chat_open = !self.settings.chat_open;
+        self.persist_settings();
+    }
+
+    /// What "Attach" would send along: the name and the text of what is open on this screen.
+    pub fn chat_attachment(&self) -> Option<(String, String)> {
+        let draft = |d: &Draft, what: &str| (format!("{what} \"{}\"", d.title.text.trim()), format!("# {}\n\n{}\n", d.title.text.trim(), d.body.text.trim()));
+        let found = match self.tab {
+            Tab::Files => self.doc.as_ref().map(|d| (format!("file {}", d.rel.display()), d.edit.text.clone())),
+            Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
+            Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
+            Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
+            Tab::Inbox | Tab::Stats => None,
+        };
+        found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
+    }
+
+    /// The names of the context files that go with a request now.
+    pub fn context_names(&self) -> Vec<String> {
+        self.ai_context().1
+    }
+
+    /// Chat: sends the typed message. Send is the confirmation here: the panel shows where the
+    /// text goes and what goes along before it is pressed.
+    pub fn chat_send(&mut self) {
+        let message = self.chat_edit.text.trim().to_string();
+        if message.is_empty() || self.chat_waiting {
+            return;
+        }
+        let attached = if self.chat_attach { self.chat_attachment() } else { None };
+        let turns: Vec<(bool, String)> = self.chat.iter().map(|t| (t.user, t.text.clone())).collect();
+        let text = ai::chat_text(&turns, attached.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &message);
+        let provider = self.settings.ai_provider;
+        let (context, names, _) = self.ai_context();
+        let mut with: Vec<String> = attached.into_iter().map(|(name, _)| name).collect();
+        with.extend(names);
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Chat, text, context };
+        self.chat.push(ChatTurn { user: true, text: message, note: if with.is_empty() { String::new() } else { format!("with {}", with.join(", ")) } });
+        self.chat_edit = TextEdit::new("");
+        self.chat_error = None;
+        self.chat_waiting = true;
+        // The item goes along once; the next message needs the box ticked again.
+        self.chat_attach = false;
+        let runner = self.ai_runner;
+        self.chat_reply.request((ask, self.keys.clone()), move |(ask, keys)| runner(&ask, &keys));
+    }
+
+    /// Chat: stops waiting; a reply on its way is dropped.
+    pub fn chat_cancel(&mut self) {
+        self.chat_reply.cancel();
+        self.chat_waiting = false;
+    }
+
+    /// Chat: forgets the turns. They are kept nowhere else.
+    pub fn chat_clear(&mut self) {
+        self.chat_cancel();
+        self.chat.clear();
+        self.chat_error = None;
     }
 
     pub fn open_settings(&mut self) {
@@ -1780,7 +1880,13 @@ impl State {
             return;
         }
         let (subject, target, text) = match mode {
-            Mode::Revise => {
+            // The chat has its own panel and its own Send.
+            Mode::Chat => return,
+            Mode::Tasks if self.tab != Tab::Blocks => {
+                let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
+                (format!("the design document \"{title}\""), title, self.assembled.text.clone())
+            }
+            Mode::Revise | Mode::Tasks => {
                 let Some((id, title, body)) = self.block_draft.as_ref().map(|d| (d.id.clone(), d.title.text.clone(), d.body.text.clone())) else { return };
                 if body.trim().is_empty() {
                     self.error("There is no text to send yet.");
@@ -1807,7 +1913,7 @@ impl State {
             subject.push_str(&format!(" ({} left out: over 64 KB or not text)", skipped.join(", ")));
         }
         let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text, context };
-        self.ai_job = Some(AiJob { preview: TextEdit::new(&ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
         self.prompt = Some(Prompt::Ai);
     }
 
@@ -1826,10 +1932,32 @@ impl State {
         if self.prompt != Some(Prompt::Ai) {
             return;
         }
+        // A task reply with no task lines stays in the dialog as a failure, so it can be asked again.
+        if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Done && j.ask.mode == Mode::Tasks && ai::parse_tasks(&j.result.text).is_empty()) {
+            job.stage = AiStage::Failed("The reply holds no task lines (`- Title :: note`). Nothing was added.".to_string());
+            return;
+        }
         let Some(job) = self.ai_job.take().filter(|j| j.stage == AiStage::Done) else { return };
         self.prompt = None;
         let by = format!("{}, {}", job.ask.provider.label(), job.ask.model_label());
         let reply = job.result.text.trim();
+        if job.ask.mode == Mode::Tasks {
+            // Suggested tasks only wait in the Inbox: each becomes a task when it is applied there.
+            let tasks = ai::parse_tasks(reply);
+            let (source, note) = (format!("CedarHub AI ({by})"), format!("Suggested from {}.", job.subject));
+            let mut added = 0;
+            for (title, body) in &tasks {
+                if self.db(|store| store.add_proposal(&source, crate::store::Action::NewTask, None, title, body, &note)).is_none() {
+                    break;
+                }
+                added += 1;
+            }
+            self.reload_records();
+            if added == tasks.len() {
+                self.notice = Some(Notice::Info(format!("{added} task proposals wait in the Inbox")));
+            }
+            return;
+        }
         if job.ask.mode == Mode::Revise {
             // The proposal replaces the text in the editor, not in the database: the block
             // changes only when the user saves it, as a new version, and Undo brings the old

@@ -162,6 +162,15 @@ pub fn build() -> App<State> {
                 }
                 s.set_tab(app::Tab::Inbox);
             }),
+            ("chat", |s| {
+                records_scene(s, app::Tab::Blocks);
+                s.settings.chat_open = true;
+                s.chat = vec![
+                    app::ChatTurn { user: true, text: "How long should the night watch last?".to_string(), note: "with block \"Relay tower controls\"".to_string() },
+                    app::ChatTurn { user: false, text: "Long enough for two refills: about eight minutes of play. Shorter and the lamp never matters; longer and the walk to the tower gets dull.".to_string(), note: "LM Studio".to_string() },
+                ];
+                s.chat_edit = rune::TextEdit::new("And in winter?");
+            }),
             ("stats", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);

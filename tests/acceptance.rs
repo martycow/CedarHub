@@ -1421,3 +1421,105 @@ fn context_files_are_created_never_replaced_and_sent_only_when_ticked() {
     assert!(!f.rt.state.settings_open && f.rt.state.tab == Tab::Files);
     assert!(f.doc_text().starts_with("# AGENTS.md\n"));
 }
+
+#[test]
+fn ai_task_suggestions_wait_in_the_inbox_until_applied() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert_eq!((ask.mode, ask.text.as_str()), (Mode::Tasks, "# Night watch\n\nThe lamp burns oil.\n"));
+        Ok(if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { "I have no ideas.".to_string() } else { "Tasks:\n- Record wind :: Needed for the tower.\n2. Sketch the gate\n".to_string() })
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Blocks");
+    f.add("Night watch");
+    f.click("record-body");
+    f.enter("The lamp burns oil.");
+    f.cmd('s');
+    let done = |s: &State| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done);
+
+    f.click("block-ai-tasks");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0, "nothing is sent before Send");
+    f.click("ai-send");
+    f.settle("the reply", done);
+    // A reply without task lines adds nothing and can be asked again.
+    f.click("ai-keep");
+    assert!(matches!(f.rt.state.ai_job.as_ref().unwrap().stage, AiStage::Failed(_)) && f.rt.state.proposals.is_empty());
+    f.click("ai-send");
+    f.settle("the second reply", done);
+    f.click("ai-keep");
+
+    assert!(f.rt.state.tasks.is_empty(), "a suggestion is not a task yet");
+    let waiting: Vec<_> = f.rt.state.proposals.iter().map(|p| (p.title.clone(), p.body_md.clone())).collect();
+    assert_eq!(waiting, [("Record wind".to_string(), "Needed for the tower.".to_string()), ("Sketch the gate".to_string(), String::new())]);
+    assert!(f.rt.state.proposals[0].source.starts_with("CedarHub AI (LM Studio"));
+    assert!(f.rt.state.proposals[0].note.contains("the design block \"Night watch\""));
+
+    f.click("tab:Inbox");
+    f.click("proposal-apply");
+    assert_eq!(f.rt.state.tasks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Record wind"]);
+    f.click("proposal-reject");
+    assert!(f.rt.state.proposals.is_empty() && f.rt.state.tasks.len() == 1);
+}
+
+#[test]
+fn the_ai_chat_hides_sends_only_on_send_and_changes_nothing() {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert_eq!(ask.mode, Mode::Chat);
+        let mut seen = SEEN.lock().unwrap();
+        seen.push(ask.text.clone());
+        if seen.len() == 3 { Err("Cannot reach LM Studio: refused".to_string()) } else { Ok(format!("reply {}", seen.len())) }
+    }
+    let seen = || SEEN.lock().unwrap().clone();
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Blocks");
+    let block = f.add("Night watch");
+    f.click("record-body");
+    f.enter("The lamp burns oil.");
+    f.cmd('s');
+
+    assert!(f.rt.find("chat").is_none(), "the chat starts hidden");
+    f.click("chat-toggle");
+    assert!(f.rt.find("chat").is_some() && f.rt.find("chat-destination").is_some());
+    assert!(Settings::load(&f.tmp.path().join("config/settings.toml")).chat_open);
+
+    f.click("chat-input");
+    f.enter("How long is the night?");
+    assert!(seen().is_empty(), "typing sends nothing");
+    f.click("chat-send");
+    f.settle("the reply", |s| !s.chat_waiting);
+    assert_eq!(seen(), ["How long is the night?\n"]);
+    assert_eq!(f.rt.state.chat.iter().map(|t| (t.user, t.text.as_str())).collect::<Vec<_>>(), [(true, "How long is the night?"), (false, "reply 1")]);
+
+    // The open block goes along only when ticked, and only once.
+    f.click("chat-attach");
+    f.click("chat-input");
+    f.enter("And this block?");
+    f.click("chat-send");
+    f.settle("the second reply", |s| !s.chat_waiting);
+    assert_eq!(seen()[1], "Earlier in this chat:\n\nDesigner: How long is the night?\n\nAssistant: reply 1\n\nAttached from the project (block \"Night watch\"):\n\n# Night watch\n\nThe lamp burns oil.\n\nThe designer's message now:\n\nAnd this block?\n");
+    assert!(!f.rt.state.chat_attach && f.rt.state.chat[2].note == "with block \"Night watch\"");
+
+    // A failure is shown and the message stays in the chat.
+    f.click("chat-input");
+    f.enter("Again");
+    f.click("chat-send");
+    f.settle("the failure", |s| !s.chat_waiting);
+    assert!(f.rt.find("chat-error").is_some() && f.rt.state.chat.len() == 5);
+    assert!(!seen()[2].contains("Attached from the project"));
+
+    // Nothing in the project changed.
+    let stored = f.db().blocks().unwrap().into_iter().find(|b| b.id == block).map(|b| (b.body_md, b.version)).unwrap();
+    assert_eq!(stored, ("The lamp burns oil.".to_string(), 2));
+    assert!(f.rt.state.proposals.is_empty() && f.rt.state.tasks.is_empty());
+
+    f.click("chat-clear");
+    assert!(f.rt.state.chat.is_empty() && f.rt.find("chat-error").is_none());
+    f.click("chat-hide");
+    assert!(f.rt.find("chat").is_none());
+    assert!(!Settings::load(&f.tmp.path().join("config/settings.toml")).chat_open);
+}

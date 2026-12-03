@@ -74,6 +74,13 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(divider(t.line_dim, 22.0))
         .child(project)
         .child(spacer())
+        .child(el().key("chat-toggle").role("button").label("AI chat").focusable(true).checked(s.settings.chat_open)
+            .help(if s.settings.chat_open { "Hide the AI chat" } else { "Show the AI chat beside the work" })
+            .h(33.0).px(11.0).center().border(2.0, if s.settings.chat_open { t.muted } else { t.line_dim })
+            .fill(if s.settings.chat_open { t.selected } else { t.bar }).hover_fill(t.selected)
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(text("AI chat").font(t.body).color(t.text))
+            .on_press(|s: &mut State| s.toggle_chat()))
         .child(settings)
 }
 
@@ -792,6 +799,8 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                 Mode::Format => ("AI text, source-only by instruction. Check it against the document before you rely on it.", "Save as file"),
                 Mode::Suggest => ("AI suggestions, not design. Your blocks do not change.", "Save as file"),
                 Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
+                Mode::Tasks => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
+                Mode::Chat => ("", "Close"),
             };
             inner
                 .child(el().w_full().child(text(note).key("ai-note").font(t.body).color(t.accent).w_full().wrap()))
@@ -1167,7 +1176,12 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
                 .help("Ask the AI provider to propose a revision of this block. You confirm before anything is sent, and review it before it reaches the editor.")
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
                 .child(text("AI revise").font(t.body).color(t.ink))
-                .on_press(|s: &mut State| s.ask_ai(Mode::Revise)));
+                .on_press(|s: &mut State| s.ask_ai(Mode::Revise)))
+            .child(el().key("block-ai-tasks").role("button").label("AI tasks").focusable(true)
+                .help("Ask the AI provider which tasks this block calls for. You confirm before anything is sent; the tasks wait in the Inbox.")
+                .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("AI tasks").font(t.body).color(t.ink))
+                .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)));
     }
 
     let mut links = row().key("links").w_full().gap(8.0).items_center().flex_wrap().child(label("Links"));
@@ -1343,7 +1357,9 @@ fn document_panel(s: &State, t: &Theme) -> El {
         .child(dim(has_text, paper_button("document-ai-format".to_string(), "AI format", "Ask the AI provider to format this document, adding nothing. You confirm before anything is sent."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Format)))
         .child(dim(has_text, paper_button("document-ai-ideas".to_string(), "AI ideas", "Ask the AI provider for suggestions about this document. You confirm before anything is sent."))
-            .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)));
+            .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)))
+        .child(dim(has_text, paper_button("document-ai-tasks".to_string(), "AI tasks", "Ask the AI provider which tasks this document calls for. You confirm before anything is sent; the tasks wait in the Inbox."))
+            .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)));
     let mut meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
         .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections).scroll_bar_styled(bars(t, true)))
         .child(tools);
@@ -1703,6 +1719,97 @@ fn history_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// The AI chat: a panel beside the work. It only shows text; nothing in a reply is run and
+/// nothing in the project changes from here.
+fn chat_panel(s: &State, t: &Theme) -> El {
+    let provider = s.settings.ai_provider;
+    let small = |key: &str, label: &str, help: &str| el().key(key.to_string()).role("button").label(label.to_string()).help(help.to_string()).focusable(true)
+        .h(27.0).px(8.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+        .child(text(label.to_string()).font(t.body).color(t.text));
+    let header = row().w_full().gap(8.0).items_center()
+        .child(text("AI CHAT").font(t.body).color(t.title))
+        .child(spacer())
+        .child(small("chat-clear", "Clear", "Forget this chat. It is kept nowhere else.").on_press(|s: &mut State| s.chat_clear()))
+        .child(small("chat-hide", "Hide", "Hide the chat; its turns stay until CedarHub closes").on_press(|s: &mut State| s.toggle_chat()));
+    let model = s.settings.ai_models[provider.index()].clone();
+    let to = match provider {
+        Provider::OpenAi => "api.openai.com".to_string(),
+        Provider::Claude => "api.anthropic.com".to_string(),
+        Provider::ClaudeCode => "the claude command, then Anthropic".to_string(),
+        Provider::LmStudio => "LM Studio on this Mac".to_string(),
+    };
+    let goes = text(format!("Send goes to {} ({}{}). Change it in Settings.", provider.label(), to, if model.is_empty() { String::new() } else { format!(", {model}") }))
+        .key("chat-destination").font(t.body).color(t.muted).w_full().wrap();
+
+    let mut turns = col().w_full().gap(11.0).pr(11.0);
+    if s.chat.is_empty() {
+        turns = turns.child(text("Ask about the design, a task or the open text. The chat is kept only until CedarHub closes, and it cannot change the project.").font(t.body).color(t.muted).w_full().wrap());
+    }
+    for (i, turn) in s.chat.iter().enumerate() {
+        let who = match (turn.user, turn.note.is_empty()) {
+            (true, true) => "YOU".to_string(),
+            (true, false) => format!("YOU, {}", turn.note),
+            (false, _) => format!("AI ({})", turn.note),
+        };
+        turns = turns.child(col().key(format!("chat-turn:{i}")).w_full().gap(4.0).padding(8.0)
+            .border_sides([0.0, 0.0, 0.0, 2.0], if turn.user { t.line } else { t.accent_hi })
+            .fill(if turn.user { t.bar } else { t.selected })
+            .child(text(who).font(t.small).color(t.muted).w_full().wrap())
+            .child(text(turn.text.clone()).font(t.body).color(t.text).w_full().wrap()));
+    }
+    if s.chat_waiting {
+        turns = turns.child(text("Sent. Waiting for the reply.").key("chat-waiting").font(t.body).color(t.title));
+    }
+    if let Some(e) = &s.chat_error {
+        turns = turns.child(text(e.clone()).key("chat-error").font(t.body).color(t.accent).w_full().wrap());
+    }
+
+    let attachment = s.chat_attachment();
+    let can_attach = attachment.is_some();
+    let on = s.chat_attach && can_attach;
+    let attach = row().w_full().gap(8.0).items_center()
+        .child(el().key("chat-attach").role("checkbox").label("Attach what is open").focusable(can_attach).checked(on)
+            .size(26.0, 26.0).center().border(2.0, if on { t.text } else { t.muted }).fill(t.bar).focus_ring(2.0, 2.0, t.focus)
+            .opacity(if can_attach { 1.0 } else { 0.45 })
+            .child(if on { icon(icons::CHECK, (8.0, 8.0), 2.0, t.accent_hi) } else { el() })
+            .on_press(move |s: &mut State| if can_attach { s.chat_attach = !s.chat_attach }))
+        .child(el().grow(1.0).min_w(0.0).child(text(match &attachment {
+            Some((name, body)) => format!("Attach {name} ({} chars)", body.chars().count()),
+            None => "Nothing open to attach".to_string(),
+        }).key("chat-attach-label").font(t.body).color(if on { t.text } else { t.muted }).truncate()));
+    let names = s.context_names();
+    let field = text_input(&s.chat_edit, t.body).key("chat-input").label("Message").color(t.ink).placeholder("Message (Cmd+Return sends)".to_string(), t.ink_muted)
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(|s: &mut State| &mut s.chat_edit)
+        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+            if ev.key == Key::Enter && ev.mods.cmd {
+                s.chat_send();
+                return true;
+            }
+            false
+        });
+    let mut foot = col().w_full().gap(8.0)
+        .child(col().key("chat-input-scroll").w_full().h(99.0).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
+            .scroll(ScrollSpec { stick_bottom: false }).child(field).scroll_bar_styled(bars(t, true)))
+        .child(attach);
+    if !names.is_empty() {
+        foot = foot.child(text(format!("Context files go along: {}", names.join(", "))).key("chat-context").font(t.body).color(t.muted).w_full().wrap());
+    }
+    let send = if s.chat_waiting {
+        button(t, "chat-cancel", "Cancel", false, false).help("Stop waiting; the reply is dropped").on_press(|s: &mut State| s.chat_cancel())
+    } else {
+        button(t, "chat-send", "Send", true, false).help("Send the message to the AI provider (Cmd+Return)").on_press(|s: &mut State| s.chat_send())
+    };
+    foot = foot.child(row().w_full().child(spacer()).child(send));
+
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0)
+        .child(header)
+        .child(goes)
+        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(turns).scroll_bar_styled(bars(t, false)))
+        .child(foot);
+    col().key("chat").role("group").label("AI chat").w(418.0).h_full().ml(11.0).child(t.frame(t.line, t.panel, inner))
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = Theme::new(cx.env().scale);
     cx.focus_ring(2.0, 2.0, t.focus);
@@ -1718,6 +1825,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0);
     // Statistics has no list beside it.
     let body = if s.tab == Tab::Stats { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
+    let body = if s.settings.chat_open { body.child(chat_panel(s, &t)) } else { body };
     let mut root = col().w_full().h_full().fill(t.bg)
         .child(top_bar(s, &t, inset))
         .child(tabs(s, &t))

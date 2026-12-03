@@ -89,6 +89,8 @@ pub struct Settings {
     pub lm_studio_url: String,
     /// Names of the context files in the project root that go with AI requests.
     pub ai_context: Vec<String>,
+    /// The AI chat panel is shown.
+    pub chat_open: bool,
 }
 
 /// The settings key of a provider's model.
@@ -109,6 +111,7 @@ impl Default for Settings {
             ai_models: Default::default(),
             lm_studio_url: LM_STUDIO_URL.to_string(),
             ai_context: Vec::new(),
+            chat_open: false,
         }
     }
 }
@@ -173,6 +176,7 @@ impl Settings {
                 "text_wrap" => s.text_wrap = value != "off",
                 "tree_width" => s.tree_width = value.parse::<f32>().ok().filter(|w| w.is_finite()).map_or(TREE_WIDTH.default, |w| TREE_WIDTH.clamp(w.round() as i32)),
                 "ai_provider" => s.ai_provider = Provider::parse(&value).unwrap_or_default(),
+                "ai_chat" => s.chat_open = value == "on",
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
                 "ai_context" => s.ai_context = crate::ai::CONTEXT_FILES.iter().filter(|name| value.split(',').any(|v| v.trim() == **name)).map(|name| name.to_string()).collect(),
@@ -196,7 +200,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -222,6 +226,9 @@ impl Settings {
         }
         if self.lm_studio_url != LM_STUDIO_URL {
             lines.push(format!("lm_studio_url = {}", quote(&self.lm_studio_url)));
+        }
+        if self.chat_open {
+            lines.push("ai_chat = \"on\"".to_string());
         }
         if !self.ai_context.is_empty() {
             lines.push(format!("ai_context = {}", quote(&self.ai_context.join(", "))));
