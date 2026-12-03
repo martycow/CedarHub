@@ -341,7 +341,12 @@ fn formatting_toolbar_edits_the_selection_and_only_for_markdown() {
     let mut f = fixture();
     fs::write(f.root().join("notes/relay.md"), "wind\n").unwrap();
     f.open_relay();
+    assert!(f.rt.find("format-bar").is_none(), "the toolbar waits for the text to be edited");
+    assert!(f.rt.find("beautify").is_some(), "Beautify is in the header");
+    f.click("editor");
     assert!(f.rt.find("format-bar").is_some());
+    f.click_path("notes");
+    assert!(f.rt.find("format-bar").is_none(), "the toolbar goes when the focus leaves the text");
     f.click("editor");
     f.rt.update(|s, _| s.doc.as_mut().unwrap().edit.set_selection(0, 4));
     f.rt.frame(0.0);

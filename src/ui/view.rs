@@ -290,17 +290,16 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         row().child(text("Saved").font(t.body).color(t.ink_muted))
     };
     let save = button(t, "save", "Save", true, true).disabled(!dirty).opacity(if dirty { 1.0 } else { 0.45 })
-        .on_press(|s: &mut State| { s.save(); });
-    let header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .help("Save (Cmd+S)").on_press(|s: &mut State| { s.save(); });
+    let header = row().mx(22.0).h(66.0).gap(11.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
         .child(icon(icons::FILE, (11.0, 10.0), 2.0, t.ink))
         .child(text(doc.name.clone()).font(t.heading).color(t.ink).truncate())
         .child(divider(t.ink, 22.0))
         .child(status)
         .child(spacer())
         .child(wrap_toggle(s, t, true))
-        .child(history_buttons(s, t))
-        .child(text("Cmd+S").font(t.body).color(t.ink_muted))
-        .child(save);
+        .child(history_buttons(s, t));
+    let header = if s.can_format() { header.child(beautify_button(t)) } else { header }.child(save);
     let field = unwrapped(s, text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink))
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| match s.doc.as_mut() {
@@ -313,11 +312,8 @@ fn editor_panel(s: &State, t: &Theme) -> El {
     let tools = s.can_format();
     // Room under the last line, so the floating toolbar never hides it.
     let viewport = scroll_text(s, t, col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
-        .child(col().w_full().padding(22.0).pb(if tools { 88.0 } else { 22.0 }).child(field)));
-    let mut inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(viewport);
-    if tools {
-        inner = inner.child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
-    }
+        .child(col().w_full().padding(22.0).pb(if tools && s.editing { 88.0 } else { 22.0 }).child(field)));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(edit_area(s, t, tools, viewport));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
@@ -333,7 +329,7 @@ fn wrap_toggle(s: &State, t: &Theme, on_paper: bool) -> El {
     };
     el().key("wrap").role("switch").label("Text wrap").help("Wrap long lines. Off: lines run on and the editor scrolls sideways.").checked(on).focusable(true)
         .h(if on_paper { 38.0 } else { 33.0 }).px(11.0).center().border(2.0, line).fill(fill).focus_ring(2.0, 2.0, t.focus)
-        .child(text(if on { "Wrap: on" } else { "Wrap: off" }).font(t.body).color(fg))
+        .child(text(if on_paper { "Wrap" } else if on { "On" } else { "Off" }).font(t.body).color(fg))
         .on_press(|s: &mut State| s.toggle_wrap())
 }
 
@@ -398,9 +394,29 @@ fn format_bar(t: &Theme) -> El {
         bar = bar.child(small_button(t, format!("format:{}", f.id()), label, f.name()).keyboard_focus_only()
             .on_press(move |s: &mut State| s.format(f)));
     }
-    bar.child(divider(t.line_dim, 22.0))
-        .child(small_button(t, "beautify".to_string(), "Beautify", "Beautify: align tables and tidy spacing (Cmd+Shift+F)").keyboard_focus_only()
+    bar
+}
+
+/// Beautify, in the header of a Markdown editor. A press keeps the editor focused.
+fn beautify_button(t: &Theme) -> El {
+    let name = "Beautify: align tables and tidy spacing (Cmd+Shift+F)";
+    row().preserve_focus_on_press(true)
+        .child(el().key("beautify").role("button").label(name).help(name).focusable(true).keyboard_focus_only()
+            .h(38.0).px(11.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.focus)
+            .child(text("Beautify").font(t.body).color(t.ink))
             .on_press(|s: &mut State| s.beautify()))
+}
+
+/// A text viewport with the formatting toolbar floating over its bottom. The toolbar shows
+/// only while the focus is in the text or on the toolbar itself.
+fn edit_area(s: &State, t: &Theme, tools: bool, viewport: El) -> El {
+    let mut area = col().key("edit-area").w_full().grow(1.0).min_h(0.0)
+        .on_focus_within_change(|s: &mut State, within, _| s.editing = within)
+        .child(viewport);
+    if tools && s.editing {
+        area = area.child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
+    }
+    area
 }
 
 /// Live preview is on for Markdown files small enough to rescan on every edit.
@@ -992,6 +1008,7 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .child(el().grow(1.0).min_w(0.0).child(title))
         .child(status)
         .child(history_buttons(s, t))
+        .child(beautify_button(t))
         .child(save);
 
     let label = |name: &str| text(name.to_string()).font(t.body).color(t.ink_muted);
@@ -1100,9 +1117,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     // Pictures are looked up from the project folder.
     let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
     let viewport = scroll_text(s, t, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
-        .child(col().w_full().padding(22.0).pb(88.0).child(body)));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(viewport)
-        .child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
+        .child(col().w_full().padding(22.0).pb(if s.editing { 88.0 } else { 22.0 }).child(body)));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(edit_area(s, t, true, viewport));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 

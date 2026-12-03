@@ -270,6 +270,8 @@ pub struct State {
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
     pub settings_open: bool,
+    /// The focus is in a Markdown text (or on its formatting toolbar): the toolbar shows.
+    pub editing: bool,
     /// The AI request the [`Prompt::Ai`] dialog shows.
     pub ai_job: Option<AiJob>,
     /// Sends AI requests; tests replace it, so they never reach a provider.
@@ -352,6 +354,7 @@ impl State {
             notice: None,
             prompt: None,
             settings_open: false,
+            editing: false,
             ai_job: None,
             ai_runner: ai::run,
             keys: Credentials::system(),
