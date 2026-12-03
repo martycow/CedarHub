@@ -23,7 +23,9 @@ Acceptance criteria (each covered by `tests/stage1.rs` or `src/workspace.rs` tes
 
 Not verified by tests: the native folder dialog and the look of each font smoothing mode in a real window (check by hand).
 
-Left for later: Bear-like live preview editing, custom title bar, creating/renaming/deleting files, the pixel-art header image.
+Also implemented: Bear-like live preview for Markdown files (source stays raw; decorations only).
+
+Left for later: real inline images, Markdown markers in a left gutter, custom title bar, creating/renaming/deleting files, the pixel-art header image.
 
 ## Later stages
 

@@ -222,7 +222,9 @@ impl State {
         match root.read_text(rel) {
             Ok(disk) => {
                 let crlf = disk.contains("\r\n");
-                let edit = TextEdit::new(disk.replace("\r\n", "\n"));
+                let mut edit = TextEdit::new(disk.replace("\r\n", "\n"));
+                // A new document starts with the caret at its top.
+                (edit.anchor, edit.focus) = (0, 0);
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.doc = Some(Doc { rel: rel.to_path_buf(), name, baseline: edit.text.clone(), edit, disk, crlf });
                 self.notice = None;

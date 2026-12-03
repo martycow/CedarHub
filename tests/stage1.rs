@@ -268,3 +268,28 @@ fn tree_is_reachable_from_the_keyboard() {
     f.rt.frame(0.0);
     assert_eq!(f.doc_text(), "# Relay\n", "Down then Return opens the file");
 }
+
+#[test]
+fn live_preview_styles_markdown_without_changing_the_source() {
+    let mut f = fixture();
+    let source = "# Relay\n\n- wind in the **guy wires**\n- run `cargo test`\n\n![tower](art/tower.png)\n\n> quote\n";
+    fs::write(f.root().join("notes/relay.md"), source).unwrap();
+    f.open_relay();
+    assert!(f.rt.find("live-preview").is_some(), "Markdown files show the live preview indicator");
+    assert_eq!(f.doc_text(), source, "the editor holds the raw source");
+    assert!(!f.rt.state.dirty(), "decorations do not make the document dirty");
+
+    f.type_text("X");
+    f.rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.doc_text(), source, "typing and deleting leaves the source intact");
+    f.type_text("X");
+    f.cmd('s');
+    let disk = f.disk("notes/relay.md");
+    assert_eq!(disk, f.doc_text());
+    assert_eq!(disk.replacen('X', "", 1), source, "Save writes the source plus the typed character only");
+
+    f.click_path("other.txt");
+    assert!(f.rt.find("live-preview").is_none(), "plain text files have no live preview");
+    assert!(f.rt.find("caret-pos").is_some());
+}

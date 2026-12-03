@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod markdown;
 pub mod settings;
 pub mod ui;
 pub mod workspace;

@@ -2,11 +2,12 @@
 
 use std::path::Path;
 
-use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
+use rune::{Color, Cx, El, Key, KeyEvent, LineFill, ScrollSpec, Span, SpanBox, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use super::icons::{self, icon, layered};
 use super::theme::Theme;
 use crate::app::{Intent, Notice, Prompt, Row, State};
+use crate::markdown::{self, Kind};
 use crate::settings::Smoothing;
 
 /// An element key for a project path: path separators would read as key nesting.
@@ -192,11 +193,55 @@ fn editor_panel(s: &State, t: &Theme) -> El {
         })
         // Return in a field without `on_submit` goes to the default button; an editor types a newline.
         .on_submit(|s: &mut State, _| if let Some(doc) = s.doc.as_mut() { doc.edit.insert("\n") });
+    let field = if live_preview(&doc.name, &doc.edit) { decorated(field, &doc.edit, t) } else { field };
     let viewport = col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(col().w_full().padding(22.0).child(field));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(viewport);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+/// Live preview is on for Markdown files small enough to rescan on every edit.
+pub fn live_preview(name: &str, edit: &TextEdit) -> bool {
+    markdown::is_markdown(name) && edit.text.len() <= 256 * 1024
+}
+
+/// Styles the Markdown source in `field` in place: the text stays the raw source, and
+/// headings, markers, emphasis, code, quotes and images are drawn over it.
+fn decorated(mut field: El, edit: &TextEdit, t: &Theme) -> El {
+    let src = &edit.text;
+    let mut spans = Vec::new();
+    let mut fills = Vec::new();
+    // The line with the caret, as in the design's cursor-line highlight.
+    let caret = edit.line_range(edit.line_of_byte(edit.focus));
+    if edit.focused && edit.anchor == edit.focus {
+        fills.push(LineFill::new(caret.start, caret.end.max(caret.start + 1).min(src.len().max(caret.start))).bg(t.paper_line).radius(0.0));
+    }
+    for d in markdown::decorate(src) {
+        let (a, b) = (d.range.start, d.range.end);
+        match d.kind {
+            Kind::Heading(1) => spans.push(Span::new(a, b).size(t.display.size)),
+            Kind::Heading(2) => spans.push(Span::new(a, b).size(t.heading.size)),
+            Kind::Heading(_) => spans.push(Span::new(a, b).color(t.accent)),
+            Kind::Marker => spans.push(Span::new(a, b).color(t.ink_muted)),
+            Kind::Bullet => {
+                field = field.replace_range(a..b, "\u{25A0}");
+                spans.push(Span::new(a, b).color(t.accent));
+            }
+            Kind::Strong => spans.push(Span::new(a, b).color(t.accent)),
+            Kind::Emphasis | Kind::Link => spans.push(Span::new(a, b).underline(t.ink)),
+            Kind::Code => field = field.span_box(a..b, SpanBox::new().bg(t.paper_line).radius(0.0)),
+            Kind::CodeLine => fills.push(LineFill::new(a, b).bg(t.paper_inset).radius(0.0)),
+            Kind::Quote => fills.push(LineFill::new(a, b).left_bar(2.0, t.accent)),
+            Kind::Image { alt } => {
+                let label = format!("[image: {}]", &src[alt]);
+                let placeholder = el().w_full().h(110.0).mt(11.0).center().fill(t.paper_inset).border(2.0, t.ink_muted).border_dash(6.0, 6.0)
+                    .child(text(label).font(t.body).color(t.ink_muted).truncate());
+                field = field.line_widget(b, 132.0, placeholder);
+            }
+        }
+    }
+    field.spans(spans).line_fills(fills)
 }
 
 fn file_kind(name: &str) -> (String, &'static str) {
@@ -225,6 +270,9 @@ fn status_bar(s: &State, t: &Theme) -> El {
             .child(text("UTF-8").font(t.body).color(t.muted))
             .child(sep())
             .child(text(if doc.crlf { "CRLF" } else { "LF" }).font(t.body).color(t.muted));
+        if live_preview(&doc.name, &doc.edit) {
+            bar = bar.child(sep()).child(text("Live preview").key("live-preview").font(t.body).color(t.muted));
+        }
     }
     match &s.notice {
         Some(Notice::Error(msg)) => {
@@ -237,7 +285,12 @@ fn status_bar(s: &State, t: &Theme) -> El {
     }
     bar = bar.child(spacer());
     if let Some(root) = &s.root {
-        bar = bar.child(text(root.path().display().to_string()).font(t.body).color(t.muted).truncate_head());
+        bar = bar.child(text(root.path().display().to_string()).font(t.body).color(t.line_dim).truncate_head());
+    }
+    if let Some(doc) = &s.doc {
+        let line = doc.edit.line_of_byte(doc.edit.focus);
+        let col = doc.edit.text[doc.edit.line_range(line).start..doc.edit.focus.min(doc.edit.text.len())].chars().count();
+        bar = bar.child(text(format!("Ln {}, Col {}", line + 1, col + 1)).key("caret-pos").font(t.body).color(t.muted));
     }
     bar
 }

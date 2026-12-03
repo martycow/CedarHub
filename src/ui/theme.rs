@@ -34,6 +34,10 @@ pub struct Theme {
     pub paper: Color,
     pub ink: Color,
     pub ink_muted: Color,
+    /// Cursor line on paper.
+    pub paper_line: Color,
+    /// Code and image placeholders on paper.
+    pub paper_inset: Color,
     pub accent: Color,
     pub accent_hi: Color,
     pub focus: Color,
@@ -70,6 +74,8 @@ impl Theme {
             paper: hex("#F2E9D4"),
             ink: hex("#1A1F1E"),
             ink_muted: hex("#5E6B66"),
+            paper_line: hex("#E8DCC0"),
+            paper_inset: hex("#F7F0DF"),
             accent: hex("#B5461C"),
             accent_hi: hex("#E2662A"),
             focus: hex("#E8B84A"),

@@ -6,7 +6,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
-- The editor is plain text for now. The Bear-like live preview from the design reference is not built yet.
+- Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and image placeholders are drawn over it. Other text files stay plain.
 
 ## Build, run, test
 
@@ -16,7 +16,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 20 passed |
+| `cargo test` | Unit tests + headless Stage 1 acceptance tests on a temp fixture | 25 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
 | `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`) | works |
 
@@ -28,13 +28,14 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, arrows / Return in the tree, `Tab` be
 - **Unsaved changes:** switching file, changing folder, closing or quitting with unsaved edits asks Save / Discard / Cancel.
 - **External changes:** Save asks Overwrite / Reload / Cancel when the file changed on disk since it was opened.
 - **Errors:** read, write and settings errors show in the status bar.
+- **Live preview:** `src/markdown.rs` only reports byte ranges to style; it never rewrites the text, so Save writes exactly what was typed. Off for files over 256 KB. Images show a placeholder, not the picture. Differences from the design: markers are dimmed inline (not in a left gutter); with no bold face, `**strong**` is the accent colour and `*emphasis*` is underlined.
 - **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.
 - **Settings:** `settings.toml` in the OS config directory (macOS: `~/Library/Application Support/CedarHub/`), holding `font_smoothing` (`default` / `off` / `hinted`, switched in the top bar) and `last_root`. `CEDARHUB_CONFIG_DIR` overrides the directory.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
 
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`: core logic, no UI.
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`: core logic, no UI.
 - `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files screen).
 - `tests/stage1.rs`: acceptance tests driven through a headless Rune runtime.
 
