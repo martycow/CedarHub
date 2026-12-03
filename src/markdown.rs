@@ -52,12 +52,42 @@ pub fn decorate(text: &str) -> Vec<Decoration> {
     let mut out = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
     let mut start = 0;
-    for line in text.split('\n') {
-        let end = start + line.len();
-        block(line.trim_end_matches('\r'), start, &mut fence, &mut out);
-        start = end + 1;
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let tables = table_lines(&lines);
+    for (i, line) in lines.iter().enumerate() {
+        match tables[i] {
+            Some(part) => table_line(line, start, part, &mut out),
+            None => block(line, start, &mut fence, &mut out),
+        }
+        // `split` cut one `\n`; a `\r` before it was trimmed off `line`.
+        start += text[start..].find('\n').unwrap_or(line.len()) + 1;
     }
     out
+}
+
+/// A table line: the pipes are markers, the delimiter row is one marker and header cells are
+/// strong.
+fn table_line(line: &str, at: usize, part: TablePart, out: &mut Vec<Decoration>) {
+    if part == TablePart::Delimiter {
+        push(out, at..at + line.len(), Kind::Marker);
+        return;
+    }
+    let pipes = pipes(line);
+    let mut from = line.len() - line.trim_start().len();
+    for p in pipes.iter().copied().chain([line.len()]) {
+        let cell = &line[from.min(p)..p];
+        let a = from.min(p) + (cell.len() - cell.trim_start().len());
+        let b = a + cell.trim().len();
+        if part == TablePart::Header {
+            push(out, at + a..at + b, Kind::Strong);
+        } else {
+            inline(&line[a..b], at + a, out);
+        }
+        if p < line.len() {
+            push(out, at + p..at + p + 1, Kind::Marker);
+        }
+        from = p + 1;
+    }
 }
 
 fn push(out: &mut Vec<Decoration>, range: Range<usize>, kind: Kind) {
@@ -382,6 +412,259 @@ fn prefix(all: &[&str], prefix: &str) -> Vec<String> {
         .collect()
 }
 
+// ── Tables and Beautify ────────────────────────────────────────────────────────────────────
+
+/// What a line of a pipe table is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TablePart {
+    Header,
+    Delimiter,
+    Row,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// Byte offsets of the `|` in `line` that separate cells (not escaped as `\|`).
+fn pipes(line: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut escaped = false;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'|' => out.push(i),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The trimmed cells of a table line, or `None` when it has no cell separator. Outer pipes
+/// are optional, as in GitHub Flavored Markdown.
+fn cells(line: &str) -> Option<Vec<&str>> {
+    let line = line.trim();
+    let pipes = pipes(line);
+    if pipes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    for p in pipes.iter().copied().chain([line.len()]) {
+        out.push(line[from..p].trim());
+        from = p + 1;
+    }
+    if pipes[0] == 0 {
+        out.remove(0);
+    }
+    if pipes.last() == Some(&(line.len() - 1)) {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Column alignments when `line` is a delimiter row such as `| --- | :-: |`.
+fn delimiter(line: &str) -> Option<Vec<Align>> {
+    let cells = cells(line)?;
+    if cells.is_empty() {
+        return None;
+    }
+    cells
+        .iter()
+        .map(|c| {
+            let dashes = c.trim_matches(':');
+            if dashes.is_empty() || dashes.bytes().any(|b| b != b'-') || c.len() - dashes.len() > 2 {
+                return None;
+            }
+            Some(match (c.starts_with(':'), c.len() > 1 && c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (true, false) => Align::Left,
+                (false, true) => Align::Right,
+                (false, false) => Align::None,
+            })
+        })
+        .collect()
+}
+
+/// Which lines are inside a fenced code block, fences included.
+fn fenced(lines: &[&str]) -> Vec<bool> {
+    let mut fence: Option<(u8, usize)> = None;
+    lines
+        .iter()
+        .map(|line| {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let body = &line[indent..];
+            match fence {
+                Some((c, n)) => {
+                    if fence_of(body).is_some_and(|(fc, fn_)| fc == c && fn_ >= n) && body.trim_matches(c as char).trim().is_empty() {
+                        fence = None;
+                    }
+                    true
+                }
+                None => {
+                    fence = fence_of(body).filter(|_| indent <= 3);
+                    fence.is_some()
+                }
+            }
+        })
+        .collect()
+}
+
+/// For each line, its part in a pipe table: a header row, the delimiter row right under it
+/// with as many columns, then the rows down to the first line without a cell separator.
+fn table_lines(lines: &[&str]) -> Vec<Option<TablePart>> {
+    let fenced = fenced(lines);
+    let mut out = vec![None; lines.len()];
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let header = cells(lines[i]).filter(|_| !fenced[i] && !fenced[i + 1] && delimiter(lines[i]).is_none());
+        let columns = delimiter(lines[i + 1]).map(|d| d.len());
+        if header.is_none() || columns.is_none() || header.map(|h| h.len()) != columns {
+            i += 1;
+            continue;
+        }
+        out[i] = Some(TablePart::Header);
+        out[i + 1] = Some(TablePart::Delimiter);
+        i += 2;
+        while i < lines.len() && !fenced[i] && cells(lines[i]).is_some() {
+            out[i] = Some(TablePart::Row);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// How many columns of a monospace font `s` takes: wide East Asian characters and emoji take
+/// two, combining marks none.
+fn width(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x0300..=0x036F | 0x200B..=0x200D | 0xFE00..=0xFE0F => 0,
+            0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// The table in `lines` (header, delimiter, rows) with every column padded to one width, so
+/// the pipes line up in a monospace font. No cell text is changed or dropped.
+fn align_table(lines: &[&str]) -> Vec<String> {
+    let indent = &lines[0][..lines[0].len() - lines[0].trim_start().len()];
+    let mut aligns = delimiter(lines[1]).unwrap_or_default();
+    let rows: Vec<Vec<&str>> = lines.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, l)| cells(l).unwrap_or_default()).collect();
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(aligns.len());
+    aligns.resize(columns, Align::None);
+    let widths: Vec<usize> = (0..columns).map(|c| rows.iter().map(|r| r.get(c).map_or(0, |cell| width(cell))).max().unwrap_or(0).max(3)).collect();
+    let line = |cells: Vec<String>| format!("{indent}| {} |", cells.join(" | "));
+    let mut out = Vec::new();
+    for (n, row) in rows.iter().enumerate() {
+        out.push(line(
+            (0..columns)
+                .map(|c| {
+                    let cell = row.get(c).copied().unwrap_or("");
+                    let pad = widths[c] - width(cell);
+                    let left = match aligns[c] {
+                        Align::Right => pad,
+                        Align::Center => pad / 2,
+                        _ => 0,
+                    };
+                    format!("{}{cell}{}", " ".repeat(left), " ".repeat(pad - left))
+                })
+                .collect(),
+        ));
+        if n == 0 {
+            out.push(line(
+                (0..columns)
+                    .map(|c| {
+                        let (l, r) = match aligns[c] {
+                            Align::None => ("", ""),
+                            Align::Left => (":", ""),
+                            Align::Center => (":", ":"),
+                            Align::Right => ("", ":"),
+                        };
+                        format!("{l}{}{r}", "-".repeat(widths[c] - l.len() - r.len()))
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    out
+}
+
+/// The change that tidies the whole Markdown `text`, or `None` when it is tidy already:
+/// table columns are aligned, spaces at line ends are dropped (a two-space hard break stays),
+/// runs of blank lines become one, blank lines at the start and the end go, and a heading
+/// has one space after its `#`. Fenced code is left as it is. `caret` stays on its line.
+pub fn beautify(text: &str, caret: usize) -> Option<Change> {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let caret = caret.min(text.len());
+    let caret_line = text.as_bytes()[..caret].iter().filter(|b| **b == b'\n').count();
+    let caret_col = caret - text[..caret].rfind('\n').map_or(0, |n| n + 1);
+    let fenced = fenced(&lines);
+    let tables = table_lines(&lines);
+
+    let mut out: Vec<String> = Vec::new();
+    // The output line the caret's line became.
+    let mut caret_out = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        let first = out.len();
+        let mut n = 1;
+        if fenced[i] {
+            out.push(lines[i].to_string());
+        } else if tables[i] == Some(TablePart::Header) {
+            n = 2 + tables[i + 2..].iter().take_while(|p| **p == Some(TablePart::Row)).count();
+            out.extend(align_table(&lines[i..i + n]));
+        } else {
+            let line = lines[i];
+            let body = line.trim_end();
+            if body.is_empty() {
+                // One blank line between blocks, none at the start.
+                if out.last().is_some_and(|l| !l.is_empty()) {
+                    out.push(String::new());
+                }
+            } else {
+                let hashes = body.bytes().take_while(|b| *b == b'#').count();
+                let rest = &body[hashes..];
+                let heading = (1..=6).contains(&hashes) && rest.starts_with([' ', '\t']);
+                let hard_break = !heading && line.ends_with("  ");
+                let mut tidy = if heading { format!("{} {}", &body[..hashes], rest.trim_start()) } else { body.to_string() };
+                if hard_break {
+                    tidy.push_str("  ");
+                }
+                out.push(tidy);
+            }
+        }
+        if (i..i + n).contains(&caret_line) {
+            caret_out = (first + caret_line - i).min(out.len().saturating_sub(1));
+        }
+        i += n;
+    }
+    let ends_with_newline = lines.last().is_some_and(|l| l.is_empty()) && lines.len() > 1;
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    caret_out = caret_out.min(out.len().saturating_sub(1));
+    let start: usize = out[..caret_out.min(out.len())].iter().map(|l| l.len() + eol.len()).sum();
+    let line = out.get(caret_out).map_or("", String::as_str);
+    let mut col = caret_col.min(line.len());
+    while !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    let mut tidy = out.join(eol);
+    if ends_with_newline && !tidy.is_empty() {
+        tidy.push_str(eol);
+    }
+    let at = (start + col).min(tidy.len());
+    (tidy != text).then_some(Change { range: 0..text.len(), text: tidy, select: at..at })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +691,56 @@ mod tests {
             out.insert(c.select.start, '{');
         }
         out
+    }
+
+    fn tidy(text: &str) -> String {
+        beautify(text, 0).map_or_else(|| text.to_string(), |c| c.text)
+    }
+
+    #[test]
+    fn beautify_aligns_tables() {
+        let src = "|Name|HP|Role|\n|---|--:|:-:|\n|Ada|7|scout|\n|Борис|120|tank|\n";
+        let out = "\
+| Name  |  HP | Role  |
+| ----- | --: | :---: |
+| Ada   |   7 | scout |
+| Борис | 120 | tank  |
+";
+        assert_eq!(tidy(src), out);
+        assert_eq!(beautify(out, 0), None, "a tidy text gives no change");
+        // No outer pipes, a short row, a long row and an escaped pipe: nothing is lost.
+        assert_eq!(tidy("a|b\n-|-\n1\\|x|2|3\n4"), "| a    | b   |     |\n| ---- | --- | --- |\n| 1\\|x | 2   | 3   |\n4", "a line without a separator ends the table");
+        assert_eq!(tidy("a|b\n-|-\n1\\|x|2|3\n|4"), "| a    | b   |     |\n| ---- | --- | --- |\n| 1\\|x | 2   | 3   |\n| 4    |     |     |");
+        // Wide characters take two columns.
+        assert_eq!(tidy("|a|\n|-|\n|日本|"), "| a    |\n| ---- |\n| 日本 |");
+        // Not tables: no delimiter row, a column count that differs, fenced code.
+        for plain in ["a | b\nc | d", "| a | b |\n| --- |\n| 1 | 2 |", "```\n|a|b|\n|-|-|\n```"] {
+            assert_eq!(beautify(plain, 0), None, "{plain}");
+        }
+        // The indent of the header is kept, and CRLF stays CRLF.
+        assert_eq!(tidy("  |a|b|\r\n|-|-|\r\n"), "  | a   | b   |\r\n  | --- | --- |\r\n");
+    }
+
+    #[test]
+    fn beautify_tidies_whitespace_and_keeps_the_caret_line() {
+        assert_eq!(tidy("\n\n#   Title  \n\n\n\ntext \t\nbreak  \nend\n\n\n"), "# Title\n\ntext\nbreak  \nend\n");
+        assert_eq!(tidy("#tag\n```\n\n\n  x  \n```"), "#tag\n```\n\n\n  x  \n```", "fenced code is not touched");
+        assert_eq!(tidy("no newline"), "no newline");
+        assert_eq!(tidy("\n\n"), "");
+        // The caret stays on its line: here the last table row, after two dropped blank lines.
+        let src = "\n\nx\n\n|a|b|\n|-|-|\n|1|2|";
+        let c = beautify(src, src.len()).unwrap();
+        assert_eq!(c.text, "x\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |");
+        assert_eq!(&c.text[..c.select.start], "x\n\n| a   | b   |\n| --- | --- |\n| 1  ");
+    }
+
+    #[test]
+    fn tables_are_decorated() {
+        let d = decorate("| a | b |\n|---|---|\n| *x* | y |");
+        let has = |range: Range<usize>, kind: Kind| d.contains(&Decoration { range, kind });
+        assert!(has(0..1, Kind::Marker) && has(2..3, Kind::Strong) && has(6..7, Kind::Strong));
+        assert!(has(10..19, Kind::Marker), "the delimiter row is one marker");
+        assert!(has(23..24, Kind::Emphasis), "cells keep inline styles: {d:?}");
     }
 
     #[test]

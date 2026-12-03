@@ -17,11 +17,11 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 49 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 54 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`; `tasks` and `blocks` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks` and `history` write sample records into `<folder>` when it has none) | works |
 
-Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
+Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
 ## How Stage 1 behaves
 
@@ -33,6 +33,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Errors:** read, write and settings errors show in the status bar.
 - **Live preview:** `src/markdown.rs` only reports byte ranges to style; it never rewrites the text, so Save writes exactly what was typed. Off for files over 256 KB. Differences from the design: markers are dimmed inline (not in a left gutter); with no bold face, `**strong**` is the accent colour and `*emphasis*` is underlined.
 - **Formatting toolbar:** Markdown files show a floating bar at the bottom of the editor (H1, H2, bold, italic, code, bullet, quote, link). Each button toggles the Markdown markers around the selection or on its lines as one edit and keeps the editor focused; `markdown::format` computes the change.
+- **Beautify:** the last toolbar button (`Cmd+Shift+F`) tidies the whole Markdown text as one undoable edit (`markdown::beautify`): pipe-table columns are padded to one width so the table reads well as plain text (alignment colons are kept, wide characters count as two columns, no cell is dropped), spaces at line ends go (a two-space hard break stays), runs of blank lines become one, and a heading gets one space after its `#`. Fenced code is not touched. Like typing, it writes nothing before Save. In the live preview table pipes and the delimiter row are dimmed and header cells use the accent colour.
 - **Undo / Redo:** per open document, from the keyboard (with the focus anywhere in the window) or the Undo / Redo buttons in the editor header. A toolbar command is one step. The history starts empty when a file is opened or reloaded and survives Save; undoing back to the saved text makes the document clean.
 - **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.
 - **Project tree width:** drag the grip between the tree and the editor, 220 to 560 pt.
@@ -44,7 +45,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 - **Storage (user decision, 2026-12-03):** one SQLite file, `.cedarhub/cedarhub.db`, inside the project folder (`rusqlite`, bundled SQLite). It is created by the first task or block, never by just opening a folder, and refused when `.cedarhub` is a link out of the project. The schema (`src/store.rs`) is portable SQL: `entity` (stable UUID, kind), `task`, `block`, `block_version`, `file_ref`, `link`; `PRAGMA user_version` is the schema version.
 - **Tasks:** title, status (to do / doing / done), priority (none to high), due date (`YYYY-MM-DD`), Markdown notes. The box in the list marks a task done.
-- **Design blocks:** title, category, status (draft / review / final), Markdown body. Every save that changes the title or body stores a new version in `block_version` (not shown in the UI yet).
+- **Design blocks:** title, category, status (draft / review / final), Markdown body. Every save that changes the title or body stores a new version in `block_version`. The History button lists the versions (newest first, UTC time) with their text; Restore puts the picked version into the editor as an undoable edit, and saving it stores a new version, so no version is ever rewritten.
 - **Editing:** the notes / body use the same live preview, formatting toolbar and Undo / Redo as Markdown files. Title, text and due date / category are saved by Save (`Cmd+S`); leaving a record with unsaved text asks Save / Discard / Cancel. Status and priority are written when picked. Deleting a record asks first and cannot be undone.
 - **Links:** "+ Link" joins the open task or block to another task or block, or to the file open (or selected) in Files. A link shows on both sides and leads to the other side. File references follow renames done in the project tree; a file renamed outside CedarHub keeps a stale path (`content_hash` is reserved for finding it again).
 

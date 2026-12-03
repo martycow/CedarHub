@@ -90,6 +90,29 @@ pub fn build() -> App<State> {
                 s.selected = s.doc.as_ref().map(|d| d.rel.clone());
                 s.ask_rename();
             }),
+            ("table", |s| {
+                scene(s, false, false, false);
+                if let Some(doc) = s.doc.as_mut() {
+                    doc.edit.set_selection(0, doc.edit.text.len());
+                    doc.edit.insert("# Crew\n\nWho is on the station, before and after Beautify.\n\n```\n|Name|Role|HP|\n|---|:-:|--:|\n|Ada|scout|7|\n|Boris the Elder|tank|120|\n```\n\n|Name|Role|HP|\n|---|:-:|--:|\n|Ada|*scout*|7|\n|Boris the Elder|tank|120|\n");
+                    s.beautify();
+                }
+            }),
+            ("history", |s| {
+                records_scene(s, app::Tab::Blocks);
+                if s.blocks.first().is_some_and(|b| b.version == 1) {
+                    for text in ["# Night watch\n\nThe lamp burns oil.\n", "\n| Hour | Oil |\n| ---- | --: |\n| 1    |  10 |\n"] {
+                        if let Some(draft) = s.block_draft.as_mut() {
+                            let end = draft.body.text.len();
+                            draft.body.set_selection(end, end);
+                            draft.body.insert(text);
+                        }
+                        s.save_record(store::Kind::Block);
+                    }
+                }
+                s.ask_history();
+                s.pick_version(1);
+            }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),
             ("image", |s| {

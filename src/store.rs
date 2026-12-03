@@ -159,6 +159,16 @@ pub struct Block {
     pub version: i64,
 }
 
+/// One stored version of a design block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockVersion {
+    pub version: i64,
+    pub title: String,
+    pub body_md: String,
+    /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub created_at: String,
+}
+
 /// The other end of a link of one entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
@@ -355,6 +365,13 @@ impl Store {
         Ok(self.conn.query_row("SELECT count(*) FROM block_version WHERE block_id = ?1", params![id], |r| r.get(0))?)
     }
 
+    /// The stored versions of the block, newest first.
+    pub fn block_history(&self, id: &str) -> Result<Vec<BlockVersion>> {
+        let mut q = self.conn.prepare("SELECT version, title, body_md, created_at FROM block_version WHERE block_id = ?1 ORDER BY version DESC")?;
+        let rows = q.query_map(params![id], |r| Ok(BlockVersion { version: r.get(0)?, title: r.get(1)?, body_md: r.get(2)?, created_at: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ── Files and links ────────────────────────────────────────────────────────────────────
 
     /// The id of the reference to the project file `rel`, created when there is none.
@@ -474,6 +491,9 @@ mod tests {
         block.title = "Movement".to_string();
         assert_eq!(s.save_block(&block).unwrap(), 3);
         assert_eq!(s.block_versions(&id).unwrap(), 3);
+        let history = s.block_history(&id).unwrap();
+        assert_eq!(history.iter().map(|v| v.version).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!((history[2].body_md.as_str(), history[0].created_at.len()), ("", 20));
         let stored = s.blocks().unwrap().remove(0);
         assert_eq!((stored.title.as_str(), stored.category.as_str(), stored.status.as_str(), stored.version), ("Movement", "controls", "review", 3));
     }

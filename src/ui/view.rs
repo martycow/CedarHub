@@ -346,7 +346,9 @@ fn format_bar(t: &Theme) -> El {
         bar = bar.child(small_button(t, format!("format:{}", f.id()), label, f.name()).keyboard_focus_only()
             .on_press(move |s: &mut State| s.format(f)));
     }
-    bar
+    bar.child(divider(t.line_dim, 22.0))
+        .child(small_button(t, "beautify".to_string(), "Beautify", "Beautify: align tables and tidy spacing (Cmd+Shift+F)").keyboard_focus_only()
+            .on_press(|s: &mut State| s.beautify()))
 }
 
 /// Live preview is on for Markdown files small enough to rescan on every edit.
@@ -517,9 +519,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Link {
         return link_dialog(s, t);
     }
+    if *prompt == Prompt::History {
+        return history_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History => unreachable!("handled above"),
         Prompt::DeleteRecord(kind, id) => {
             let (what, title) = match kind {
                 Kind::Task => ("task", s.tasks.iter().find(|t| &t.id == id).map(|t| t.title.clone())),
@@ -793,7 +798,11 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .on_edit(move |s: &mut State| draft_field(s, kind, 2))
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
         meta = meta.child(label("Category")).child(in_box(t, category).w(264.0))
-            .child(text(format!("Version {version}")).key("record-version").font(t.body).color(t.ink_muted));
+            .child(text(format!("Version {version}")).key("record-version").font(t.body).color(t.ink_muted))
+            .child(el().key("record-history").role("button").label("Version history").focusable(true)
+                .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("History").font(t.body).color(t.ink))
+                .on_press(|s: &mut State| s.ask_history()));
     }
 
     let mut links = row().key("links").w_full().gap(8.0).items_center().flex_wrap().child(label("Links"));
@@ -877,6 +886,51 @@ fn link_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// The stored versions of the open block: a list, the text of the picked one, and Restore.
+fn history_dialog(s: &State, t: &Theme) -> El {
+    let mut list = col().w(286.0).gap(4.0).role("listbox").label("Versions").focus_group();
+    for (i, v) in s.versions.iter().enumerate() {
+        let on = i == s.version_pick;
+        // `2026-12-03T10:23:32Z` shown as `2026-12-03 10:23` (UTC).
+        let when = v.created_at.get(..16).unwrap_or(&v.created_at).replace('T', " ");
+        list = list.child(row().key(format!("version:{}", v.version)).role("option").label(format!("Version {}, {when} UTC", v.version)).checked(on).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(if on { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(tag(t, &format!("v{}", v.version), if on { t.title } else { t.muted }))
+            .child(text(when).font(t.body).color(t.text).truncate())
+            .on_press(move |s: &mut State| s.pick_version(i)));
+    }
+    let picked = s.versions.get(s.version_pick);
+    let mut body = col().w_full().gap(0.0);
+    match picked {
+        Some(v) if !v.body_md.is_empty() => {
+            for line in v.body_md.lines() {
+                // An empty line still takes a row.
+                body = body.child(row().h(22.0).items_center().child(text(line.to_string()).font(t.body).color(t.ink)));
+            }
+        }
+        _ => body = body.child(text("(empty)").font(t.body).color(t.ink_muted)),
+    }
+    let current = s.block_draft.as_ref().zip(picked).is_some_and(|(d, v)| d.title.text == v.title && d.body.text == v.body_md);
+    let preview = col().grow(1.0).min_w(0.0).gap(11.0)
+        .child(text(picked.map(|v| v.title.clone()).unwrap_or_default()).key("version-title").font(t.body).color(t.title).truncate())
+        .child(col().key("version-body").w_full().h(297.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+            .scroll(ScrollSpec { stick_bottom: false }).child(body));
+    let inner = col().w_full().padding(22.0).gap(22.0)
+        .child(text("Version history").font(t.heading).color(t.title))
+        .child(text("Restore fills the editor. Nothing is saved until Save. Times are UTC.").font(t.body).color(t.muted))
+        .child(row().w_full().gap(22.0).items_start()
+            .child(col().key("version-scroll").max_h(330.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+            .child(preview))
+        .child(row().w_full().gap(11.0)
+            .child(button(t, "prompt-cancel", "Close", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+            .child(spacer())
+            .child(button(t, "version-restore", "Restore", true, false).disabled(current).opacity(if current { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.restore_version())));
+    let dialog = col().key("prompt").role("dialog").label("Version history").w(924.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = Theme::new(cx.env().scale);
     cx.focus_ring(2.0, 2.0, t.focus);
@@ -913,6 +967,10 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.mods.shift {
+        if ev.is_command('f') && s.can_format() && !s.settings_open {
+            s.beautify();
+            return true;
+        }
         return false;
     }
     if ev.is_command('s') {

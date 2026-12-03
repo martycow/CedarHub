@@ -362,6 +362,35 @@ fn formatting_toolbar_edits_the_selection_and_only_for_markdown() {
 }
 
 #[test]
+fn beautify_aligns_tables_as_one_undoable_edit() {
+    let mut f = fixture();
+    let shift_f = KeyEvent { key: Key::Command('f'), mods: Mods { cmd: true, shift: true, ..Mods::default() } };
+    let src = "# Crew\n\n\n|Name|HP|\n|---|--:|\n|Ada|7|\n";
+    let tidy = "# Crew\n\n| Name |  HP |\n| ---- | --: |\n| Ada  |   7 |\n";
+    fs::write(f.root().join("notes/relay.md"), src).unwrap();
+    f.open_relay();
+    f.click("editor");
+    f.click("beautify");
+    assert_eq!(f.doc_text(), tidy);
+    assert_eq!(f.disk("notes/relay.md"), src, "Beautify writes nothing before Save");
+    assert_eq!(f.rt.state.history().0, 1);
+    f.click("beautify");
+    assert_eq!(f.rt.state.history().0, 1, "a tidy text is left alone");
+    f.cmd('z');
+    assert_eq!(f.doc_text(), src);
+    f.rt.key(shift_f.clone());
+    f.rt.frame(0.0);
+    assert_eq!(f.doc_text(), tidy);
+
+    f.rt.update(|s, _| s.open(Path::new("other.txt")));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("beautify").is_none());
+    f.rt.key(shift_f);
+    f.rt.frame(0.0);
+    assert_eq!(f.doc_text(), "other");
+}
+
+#[test]
 fn tree_is_reachable_from_the_keyboard() {
     let mut f = fixture();
     let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
@@ -710,6 +739,37 @@ fn blocks_keep_versions_and_closing_asks_about_unsaved_records() {
     f.cmd('s');
     let block = f.db().blocks().unwrap().remove(0);
     assert_eq!((block.title.as_str(), block.version), ("Movement", 3));
+}
+
+#[test]
+fn block_history_shows_versions_and_restores_one_into_the_editor() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let id = f.add("Controls");
+    f.click("record-body");
+    f.enter("WASD");
+    f.cmd('s');
+    f.rt.update(|s, _| {
+        let body = &mut s.block_draft.as_mut().unwrap().body;
+        body.set_selection(0, 4);
+        body.insert("Arrows");
+    });
+    f.rt.frame(0.0);
+    f.cmd('s');
+    assert_eq!(f.db().blocks().unwrap()[0].version, 3);
+
+    f.click("record-history");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::History));
+    assert_eq!(f.rt.state.versions.iter().map(|v| v.body_md.as_str()).collect::<Vec<_>>(), ["Arrows", "WASD", ""]);
+    f.click("version:2");
+    f.click("version-restore");
+    assert_eq!(f.rt.state.prompt, None);
+    let body = |f: &Fixture| f.rt.state.draft(Kind::Block).unwrap().body.text.clone();
+    assert_eq!(body(&f), "WASD");
+    assert_eq!(f.db().blocks().unwrap()[0].body_md, "Arrows", "Restore writes nothing before Save");
+    f.cmd('s');
+    let block = f.db().blocks().unwrap().remove(0);
+    assert_eq!((block.body_md.as_str(), block.version, f.db().block_versions(&id).unwrap()), ("WASD", 4, 4), "a restored version is saved as a new one");
 }
 
 #[test]

@@ -29,7 +29,7 @@ Left for later: Markdown markers in a left gutter, custom title bar, the pixel-a
 
 ## Later stages
 
-- **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), a block version history view, finding files moved outside CedarHub.
+- **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), finding files moved outside CedarHub.
 - **Stage 3:** one AI provider; MCP server read-only first, future writes only through an explicit gate; design-document builder with source-only assembly/formatting; lens reviews with user-entered lens references.
 - **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.

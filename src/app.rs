@@ -9,7 +9,7 @@ use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, TextEdit, Tx};
 
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
-use crate::store::{Block, Kind, Linked, Store, Task};
+use crate::store::{Block, BlockVersion, Kind, Linked, Store, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -145,6 +145,8 @@ pub enum Prompt {
     DeleteRecord(Kind, String),
     /// Waits for a pick of what to link the open task or block to.
     Link,
+    /// Shows [`State::versions`] of the open block; waits for Restore or Close.
+    History,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +184,10 @@ pub struct State {
     pub block_draft: Option<Draft>,
     /// The "new task" / "new block" title field.
     pub new_title: TextEdit,
+    /// The stored versions of the open block while the History prompt is up, newest first.
+    pub versions: Vec<BlockVersion>,
+    /// The version shown in the History prompt, an index into `versions`.
+    pub version_pick: usize,
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
     /// The settings dialog is open.
@@ -223,6 +229,8 @@ impl State {
             task_draft: None,
             block_draft: None,
             new_title: TextEdit::new(""),
+            versions: Vec::new(),
+            version_pick: 0,
             notice: None,
             prompt: None,
             settings_open: false,
@@ -605,6 +613,21 @@ impl State {
         });
     }
 
+    /// Beautify: tidies the whole Markdown text (aligned tables, spaces, blank lines) as one
+    /// edit. Like typing, it only changes the editor text; nothing is written until Save.
+    pub fn beautify(&mut self) {
+        if !self.can_format() {
+            return;
+        }
+        let Some(edit) = self.active_edit() else { return };
+        let Some(change) = markdown::beautify(&edit.text, edit.focus) else { return };
+        edit.undo_group(|e| {
+            e.set_selection(change.range.start, change.range.end);
+            e.insert(&change.text);
+            e.set_selection(change.select.start, change.select.end);
+        });
+    }
+
     /// How many steps the current section's text can undo and redo.
     pub fn history(&self) -> (usize, usize) {
         match self.tab.kind() {
@@ -930,6 +953,44 @@ impl State {
     /// tree row when it is a file.
     pub fn link_file_candidate(&self) -> Option<PathBuf> {
         self.open_rel().map(Path::to_path_buf).or_else(|| self.selected.clone().filter(|rel| self.rows.iter().any(|r| &r.rel == rel && !r.is_dir)))
+    }
+
+    /// Opens the version history of the open block.
+    pub fn ask_history(&mut self) {
+        let Some(id) = self.block_draft.as_ref().map(|d| d.id.clone()) else { return };
+        if self.prompt.is_some() {
+            return;
+        }
+        if let Some(versions) = self.db(|store| store.block_history(&id)) {
+            self.versions = versions;
+            self.version_pick = 0;
+            self.prompt = Some(Prompt::History);
+        }
+    }
+
+    pub fn pick_version(&mut self, index: usize) {
+        if index < self.versions.len() {
+            self.version_pick = index;
+        }
+    }
+
+    /// History prompt: puts the title and body of the shown version into the editor. Each is
+    /// one undoable edit, and nothing is written until Save, which stores it as a new version.
+    pub fn restore_version(&mut self) {
+        if self.prompt.take() != Some(Prompt::History) {
+            return;
+        }
+        let versions = std::mem::take(&mut self.versions);
+        let (Some(version), Some(draft)) = (versions.get(self.version_pick), self.block_draft.as_mut()) else { return };
+        for (edit, text) in [(&mut draft.title, &version.title), (&mut draft.body, &version.body_md)] {
+            if &edit.text != text {
+                edit.undo_group(|e| {
+                    e.set_selection(0, e.text.len());
+                    e.insert(text);
+                    e.set_selection(0, 0);
+                });
+            }
+        }
     }
 
     pub fn ask_link(&mut self) {
