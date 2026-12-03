@@ -1942,3 +1942,68 @@ fn a_generated_sound_needs_its_own_key_and_opens_in_the_player() {
     assert_eq!(fs::read(f.root().join("generated/wind-in-the-wires.mp3")).unwrap(), b"ID3 not really a sound");
     assert!(f.rt.find("player-play").is_some(), "the saved sound is in the player");
 }
+
+#[test]
+fn a_file_goes_into_the_unity_project_only_after_a_confirmation() {
+    let mut f = fixture();
+    let game = f.root().join("Game");
+    fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(game.join("Assets")).unwrap();
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    fs::write(f.root().join("notes/crate.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    f.click("tab:Stats");
+    f.click("tab:Files");
+    f.click_path("notes");
+    f.click_path("notes/crate.obj");
+
+    f.click("asset-to-unity");
+    assert!(!game.join("Assets/CedarHub").exists(), "nothing is copied before the confirmation");
+    f.click("prompt-cancel");
+    assert!(!game.join("Assets/CedarHub").exists());
+
+    f.click("asset-to-unity");
+    f.click("prompt-to-unity");
+    assert_eq!(f.error(), None);
+    assert!(game.join("Assets/CedarHub/crate.obj").is_file() && f.root().join("notes/crate.obj").is_file());
+    // Again: a second copy, nothing replaced.
+    f.click("asset-to-unity");
+    f.click("prompt-to-unity");
+    assert!(game.join("Assets/CedarHub/crate 2.obj").is_file());
+}
+
+#[test]
+fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::{Request, What};
+    static IMPORTS: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+    fn generate(request: &Request, _: &Credentials) -> Result<Vec<u8>, String> {
+        assert_eq!((request.what, request.prompt.as_str(), request.command.as_str()), (What::Model, "a rusty lamp", "uvx mcp-for-blender"));
+        Ok(triangle_glb())
+    }
+    fn import(command: &str, src: &Path) -> Result<String, String> {
+        IMPORTS.lock().unwrap().push((command.to_string(), src.to_path_buf()));
+        Ok("Imported into the Blender scene (1 new objects).".to_string())
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = generate;
+    f.rt.state.to_blender_runner = import;
+    f.click("tab:Media");
+    f.click("media-generate-model");
+    f.click("gen-prompt");
+    f.enter("a rusty lamp");
+    f.click("gen-send");
+    f.settle("the model", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("generated/a-rusty-lamp.glb").is_file());
+    assert!(f.rt.find("model-view").is_some(), "the saved model is in the viewer");
+
+    f.click("asset-to-blender");
+    assert!(IMPORTS.lock().unwrap().is_empty(), "nothing reaches Blender before the confirmation");
+    f.click("prompt-to-blender");
+    f.settle("the import", |s| s.to_blender_busy.is_none());
+    let imports = IMPORTS.lock().unwrap().clone();
+    assert_eq!(imports.len(), 1);
+    assert!(imports[0].0 == "uvx mcp-for-blender" && imports[0].1.ends_with("generated/a-rusty-lamp.glb"));
+    assert_eq!(f.error(), None);
+}

@@ -253,6 +253,10 @@ pub enum Prompt {
     ExportOver(PathBuf),
     /// The AI request in [`State::ai_job`]: confirm, wait, then review the reply.
     Ai,
+    /// Waits for Copy or Cancel before the open asset is copied into the Unity project.
+    ToUnity(PathBuf),
+    /// Waits for Import or Cancel before the open model is imported into the running Blender.
+    ToBlender(PathBuf),
     /// The media generation in [`State::gen_job`]: write the prompt, wait, then look at the result.
     Generate,
 }
@@ -341,13 +345,14 @@ pub struct GenJob {
 }
 
 impl GenJob {
-    pub fn request(&self) -> crate::generate::Request {
+    pub fn request(&self, command: &str) -> crate::generate::Request {
         crate::generate::Request {
             what: self.what,
             prompt: self.prompt.text.trim().chars().take(crate::generate::MAX_PROMPT_CHARS).collect(),
             model: String::new(),
             size: crate::generate::IMAGE_SIZES[self.size].to_string(),
             seconds: crate::generate::SOUND_SECONDS[self.seconds],
+            command: command.to_string(),
         }
     }
 }
@@ -470,6 +475,13 @@ pub struct State {
     pub gen_runner: crate::generate::Runner,
     gen_reply: Latest<Result<Vec<u8>, String>>,
     /// Settings: the ElevenLabs key field and what the Keychain holds.
+    /// Settings: the command of the Blender MCP server.
+    pub blender_mcp_edit: TextEdit,
+    /// The model being imported into the running Blender now.
+    pub to_blender_busy: Option<PathBuf>,
+    to_blender_reply: Latest<Result<String, String>>,
+    /// Imports a model into the running Blender; tests put a stand-in here.
+    pub to_blender_runner: fn(&str, &Path) -> Result<String, String>,
     pub sound_key_edit: TextEdit,
     pub sound_key_state: KeyState,
     sound_key_reply: Latest<KeyState>,
@@ -573,6 +585,10 @@ impl State {
             gen_job: None,
             gen_runner: crate::generate::run,
             gen_reply: Latest::default(),
+            blender_mcp_edit: TextEdit::new(""),
+            to_blender_busy: None,
+            to_blender_reply: Latest::default(),
+            to_blender_runner: crate::blender::import_into_scene,
             sound_key_edit: TextEdit::new("").secure(),
             sound_key_state: KeyState::Unknown,
             sound_key_reply: Latest::default(),
@@ -2064,6 +2080,7 @@ impl State {
         self.images = ImageCache::new(waker.clone());
         self.ai_reply.set_waker(waker.clone());
         self.gen_reply.set_waker(waker.clone());
+        self.to_blender_reply.set_waker(waker.clone());
         self.sound_key_reply.set_waker(waker.clone());
         self.blender_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
@@ -2088,6 +2105,14 @@ impl State {
                     }
                     Err(e) => job.stage = AiStage::Failed(e),
                 }
+            }
+            changed = true;
+        }
+        if let Some(reply) = self.to_blender_reply.take() {
+            self.to_blender_busy = None;
+            match reply {
+                Ok(said) => self.notice = Some(Notice::Info(said)),
+                Err(e) => self.error(format!("Blender: {e}")),
             }
             changed = true;
         }
@@ -2316,6 +2341,7 @@ impl State {
         let provider = self.settings.ai_provider;
         self.model_edit = TextEdit::new(&self.settings.ai_models[provider.index()]);
         self.lm_url_edit = TextEdit::new(&self.settings.lm_studio_url);
+        self.blender_mcp_edit = TextEdit::new(&self.settings.blender_mcp);
         self.key_edit = TextEdit::new("").secure();
         self.key_state = KeyState::Unknown;
         self.key_request(KeyOp::Check);
@@ -2327,6 +2353,8 @@ impl State {
         self.settings.ai_models[self.settings.ai_provider.index()] = self.model_edit.text.trim().to_string();
         let url = self.lm_url_edit.text.trim();
         self.settings.lm_studio_url = if url.is_empty() { ai::LM_STUDIO_URL.to_string() } else { url.to_string() };
+        let command = self.blender_mcp_edit.text.trim();
+        self.settings.blender_mcp = if command.is_empty() { crate::blender::MCP_COMMAND.to_string() } else { command.to_string() };
         if self.settings != before {
             self.persist_settings();
         }
@@ -2414,6 +2442,68 @@ impl State {
         self.prompt = Some(Prompt::Ai);
     }
 
+    // ── Writing to Unity and Blender: always asked first ────────────────────────────────────
+
+    /// The folder of the Unity project that assets are copied into, relative to the root.
+    pub fn unity_import_dir(&self) -> Option<PathBuf> {
+        self.unity.as_ref().map(|u| u.dir.join("Assets").join(crate::unity::IMPORT_DIR))
+    }
+
+    /// Whether the open asset can be copied into the Unity project: there is one, and the
+    /// file is not inside its `Assets` already.
+    pub fn can_send_to_unity(&self) -> bool {
+        match (&self.unity, &self.asset) {
+            (Some(u), Some(a)) => !a.rel.starts_with(u.dir.join("Assets")),
+            _ => false,
+        }
+    }
+
+    /// Asks before copying the open asset into the Unity project.
+    pub fn ask_to_unity(&mut self) {
+        if self.prompt.is_none() && self.can_send_to_unity() {
+            self.prompt = self.asset.as_ref().map(|a| Prompt::ToUnity(a.rel.clone()));
+        }
+    }
+
+    /// Unity prompt: copies the file into `Assets/CedarHub`. Nothing is replaced, and the
+    /// source stays where it is. Unity imports the copy the next time its window is active.
+    pub fn to_unity_confirm(&mut self) {
+        let (Some(Prompt::ToUnity(rel)), Some(root), Some(dir)) = (self.prompt.take(), self.root.clone(), self.unity_import_dir()) else { return };
+        match root.file_path(&rel).and_then(|src| root.import(&src, &dir)) {
+            Ok(copy) => {
+                self.rebuild_rows();
+                self.scan_files();
+                self.notice = Some(Notice::Info(format!("Copied to {}. Unity imports it when its window is active.", copy.display())));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Whether the open model can be imported into a running Blender.
+    pub fn can_send_to_blender(&self) -> bool {
+        self.asset.as_ref().is_some_and(|a| crate::blender::import_script(Path::new(&a.name)).is_some())
+    }
+
+    /// Asks before importing the open model into the running Blender.
+    pub fn ask_to_blender(&mut self) {
+        if self.prompt.is_none() && self.can_send_to_blender() && self.to_blender_busy.is_none() {
+            self.prompt = self.asset.as_ref().map(|a| Prompt::ToBlender(a.rel.clone()));
+        }
+    }
+
+    /// Blender prompt: imports the file into the scene open in Blender, through its MCP server.
+    pub fn to_blender_confirm(&mut self) {
+        let (Some(Prompt::ToBlender(rel)), Some(root)) = (self.prompt.take(), self.root.clone()) else { return };
+        let src = match root.file_path(&rel) {
+            Ok(src) => src,
+            Err(e) => return self.error(e),
+        };
+        self.notice = None;
+        self.to_blender_busy = Some(rel);
+        let runner = self.to_blender_runner;
+        self.to_blender_reply.request((self.settings.blender_mcp.clone(), src), move |(command, src)| runner(&command, &src));
+    }
+
     // ── Media generation: a picture or a sound from a prompt ────────────────────────────────
 
     /// Opens the generation dialog. Nothing is sent before [`State::gen_send`].
@@ -2442,7 +2532,7 @@ impl State {
         }
         job.stage = GenStage::Waiting;
         let runner = self.gen_runner;
-        self.gen_reply.request((job.request(), self.keys.clone()), move |(request, keys)| runner(&request, &keys));
+        self.gen_reply.request((job.request(&self.settings.blender_mcp), self.keys.clone()), move |(request, keys)| runner(&request, &keys));
     }
 
     /// Generation dialog: saves what came back as a new file in `generated/` and opens it.

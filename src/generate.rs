@@ -28,15 +28,18 @@ pub const ELEVENLABS_SERVICE: &str = "app.cedarhub.elevenlabs.api-key";
 pub enum What {
     Image,
     Sound,
+    /// A 3D model, made by the generator of the user's Blender MCP server.
+    Model,
 }
 
 impl What {
-    pub const ALL: [What; 2] = [What::Image, What::Sound];
+    pub const ALL: [What; 3] = [What::Image, What::Sound, What::Model];
 
     pub fn label(self) -> &'static str {
         match self {
             What::Image => "Image",
             What::Sound => "Sound",
+            What::Model => "3D model",
         }
     }
 
@@ -44,6 +47,7 @@ impl What {
         match self {
             What::Image => "OpenAI",
             What::Sound => "ElevenLabs",
+            What::Model => "Blender MCP",
         }
     }
 
@@ -52,6 +56,7 @@ impl What {
         match self {
             What::Image => "api.openai.com (Images API), billed to your OpenAI key",
             What::Sound => "api.elevenlabs.io (sound effects), billed to your ElevenLabs key",
+            What::Model => "the Blender MCP server on this Mac, which sends the prompt to the 3D generator set up in its Blender add-on; that can use one of your generations there. The model also appears in the open Blender scene",
         }
     }
 
@@ -59,6 +64,8 @@ impl What {
         match self {
             What::Image => crate::ai::Provider::OpenAi.service().unwrap_or_default(),
             What::Sound => ELEVENLABS_SERVICE,
+            // The add-on holds its own sign-in; CedarHub stores no key for it.
+            What::Model => "",
         }
     }
 
@@ -67,6 +74,7 @@ impl What {
         match self {
             What::Image => "png",
             What::Sound => "mp3",
+            What::Model => "glb",
         }
     }
 }
@@ -82,6 +90,8 @@ pub struct Request {
     pub size: String,
     /// Sounds: the length in seconds, 0 for the provider's pick.
     pub seconds: u32,
+    /// 3D models: the command of the Blender MCP server.
+    pub command: String,
 }
 
 impl Request {
@@ -89,6 +99,7 @@ impl Request {
         match (self.model.trim(), self.what) {
             ("", What::Image) => IMAGE_MODEL,
             ("", What::Sound) => SOUND_MODEL,
+            ("", What::Model) => "the generator picked in the add-on",
             (model, _) => model,
         }
     }
@@ -97,6 +108,8 @@ impl Request {
 /// The HTTP request for `request`, built apart from sending it so that tests can read it.
 pub fn http(request: &Request, key: &str) -> Http {
     match request.what {
+        // Not an HTTP call of CedarHub's own: see `blender::generate_model`.
+        What::Model => Http { url: String::new(), headers: Vec::new(), body: String::new() },
         What::Image => Http {
             url: "https://api.openai.com/v1/images/generations".to_string(),
             headers: vec![("Authorization", format!("Bearer {key}")), ("Content-Type", "application/json".to_string())],
@@ -133,7 +146,7 @@ pub fn reply(what: What, status: u16, body: &[u8]) -> Result<Vec<u8>, String> {
         return Err(failure(what, status, body));
     }
     let bytes = match what {
-        What::Sound => body.to_vec(),
+        What::Sound | What::Model => body.to_vec(),
         What::Image => {
             let value: Value = serde_json::from_slice(body).map_err(|_| "OpenAI sent a reply that is not JSON.".to_string())?;
             let encoded = value["data"][0]["b64_json"].as_str().ok_or("OpenAI sent no picture.")?;
@@ -149,6 +162,9 @@ pub type Runner = fn(&Request, &Credentials) -> Result<Vec<u8>, String>;
 /// Sends `request` and returns the media bytes. Blocks; call it off the UI thread.
 pub fn run(request: &Request, keys: &Credentials) -> Result<Vec<u8>, String> {
     let what = request.what;
+    if what == What::Model {
+        return crate::blender::generate_model(&request.command, &request.prompt, crate::workspace::MAX_MODEL_BYTES);
+    }
     let key = match keys.read(what.service()) {
         Ok(Some(found)) => String::from_utf8_lossy(found.secret()).into_owned(),
         Ok(None) => return Err(format!("No API key for {}. Add one in Settings.", what.provider())),
@@ -185,7 +201,7 @@ mod tests {
     use super::*;
 
     fn request(what: What) -> Request {
-        Request { what, prompt: "A lamp \"in\" fog".to_string(), model: String::new(), size: "1536x1024".to_string(), seconds: 5 }
+        Request { what, prompt: "A lamp \"in\" fog".to_string(), model: String::new(), size: "1536x1024".to_string(), seconds: 5, command: String::new() }
     }
 
     #[test]

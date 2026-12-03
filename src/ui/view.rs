@@ -302,7 +302,18 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
             .h(27.0).min_w(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
             .child(text(name.to_string()).font(t.body).color(t.ink))
     };
-    let outside = || paper_button("asset-open-outside".to_string(), "Open outside", "Open the file in the application macOS has for it").on_press_tx(|s: &mut State, tx| s.open_outside(tx));
+    let outside = || {
+        let mut out = row().gap(8.0).items_center();
+        if s.can_send_to_unity() {
+            out = out.child(paper_button("asset-to-unity".to_string(), "To Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
+        }
+        if s.to_blender_busy.is_some() {
+            out = out.child(text("Importing into Blender...").key("asset-to-blender-busy").font(t.body).color(t.ink_muted));
+        } else if s.can_send_to_blender() {
+            out = out.child(paper_button("asset-to-blender".to_string(), "To Blender", "Import this model into the scene open in Blender, through its MCP server. Asks first.").on_press(|s: &mut State| s.ask_to_blender()));
+        }
+        out.child(paper_button("asset-open-outside".to_string(), "Open outside", "Open the file in the application macOS has for it").on_press_tx(|s: &mut State, tx| s.open_outside(tx)))
+    };
     let mut header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
         .child(icon(icons::ASSETS, (11.0, 8.0), 2.0, t.ink))
         .child(el().shrink().min_w(0.0).child(text(a.name.clone()).font(t.heading).color(t.ink).truncate()));
@@ -373,7 +384,11 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
             note.child(outside())
         }
     };
-    header = header.child(spacer()).child(text(crate::stats::size(a.bytes as u64)).font(t.body).color(t.ink_muted));
+    header = header.child(spacer());
+    if matches!(a.kind, AssetKind::Image(_) | AssetKind::Sound(..) | AssetKind::Video(..)) && s.can_send_to_unity() {
+        header = header.child(paper_button("asset-to-unity".to_string(), "To Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
+    }
+    header = header.child(text(crate::stats::size(a.bytes as u64)).font(t.body).color(t.ink_muted));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(body);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
@@ -765,6 +780,22 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                 .child(spacer())
                 .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_document_confirm())),
         ),
+        Prompt::ToUnity(rel) => (
+            "Copy into Unity",
+            format!("Copy {} into {}/ of the Unity project? Nothing is replaced and the file here stays. Unity imports the copy and writes its .meta file when its window is next active.", rel.display(), s.unity_import_dir().unwrap_or_default().display()),
+            row().gap(16.0)
+                .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                .child(spacer())
+                .child(button(t, "prompt-to-unity", "Copy", true, false).on_press(|s: &mut State| s.to_unity_confirm())),
+        ),
+        Prompt::ToBlender(rel) => (
+            "Import into Blender",
+            format!("Import {} into the scene open in Blender? CedarHub starts the Blender MCP server ({}) and runs one import in the running Blender. Blender must be open with the MCP add-on started. The .blend file changes only when you save in Blender.", rel.display(), s.settings.blender_mcp),
+            row().gap(16.0)
+                .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                .child(spacer())
+                .child(button(t, "prompt-to-blender", "Import", true, false).on_press(|s: &mut State| s.to_blender_confirm())),
+        ),
         Prompt::ExportOver(rel) => (
             "Replace the file",
             format!("{} exists already. Replace it with this document?", rel.display()),
@@ -930,7 +961,9 @@ fn sound_key_settings(s: &State, t: &Theme) -> El {
             .child(in_box(t, field).grow(1.0))
             .child(button(t, "sound-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_sound_key()))
             .child(button(t, "sound-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_sound_key())))
-        .child(text("Pictures are generated with the OpenAI key above (Images API), sounds with this key. Both are kept in the macOS Keychain, and a prompt is sent only when you press Send.").font(t.body).color(t.muted).w_full().wrap())
+        .child(row().w_full().gap(11.0).items_center().child(text("Blender MCP server command").font(t.body).color(t.text)).child(spacer())
+            .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w(374.0)))
+        .child(text("Pictures are generated with the OpenAI key above (Images API), sounds with this key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in the macOS Keychain, and a prompt is sent only when you press Send.").font(t.body).color(t.muted).w_full().wrap())
 }
 
 /// The media generation dialog: the prompt and where it goes, then the wait, then the result.
@@ -938,7 +971,7 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
     use crate::app::GenStage;
     use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, What};
     let Some(job) = &s.gen_job else { return el() };
-    let request = job.request();
+    let request = job.request(&s.settings.blender_mcp);
     let line = |name: &str, value: String| row().w_full().gap(11.0).items_start()
         .child(el().w(121.0).child(text(name.to_string()).font(t.body).color(t.muted)))
         .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap()));
@@ -958,6 +991,9 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
                 for (i, size) in IMAGE_SIZES.iter().enumerate() {
                     options = options.child(button(t, &format!("gen-size:{size}"), size, i == job.size, false).on_press(move |s: &mut State| s.gen_set(|j| j.size = i)));
                 }
+            }
+            What::Model => {
+                options = options.child(text("One object per request: describe a single thing, in English. Blender must be open with the MCP add-on started.").font(t.body).color(t.muted).w_full().wrap());
             }
             What::Sound => {
                 options = options.child(el().w(113.0).child(text("Length").font(t.body).color(t.muted)));
@@ -991,7 +1027,10 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
             Some((image, size)) => col().key("gen-picture").w_full().h(330.0).center().fill(t.paper).border(2.0, t.ink)
                 .child(el().role("img").label("The generated picture").w(300.0 * (size[0] as f32 / size[1].max(1) as f32).min(2.0)).h(300.0).pixels_fit(image.pixels(), SurfaceFit::Fit)),
             None => col().key("gen-sound").w_full().padding(22.0).fill(t.paper).border(2.0, t.ink)
-                .child(text(format!("{} of MP3 arrived. Save it to hear it in the player.", crate::stats::size(job.bytes.len() as u64))).font(t.body).color(t.ink).w_full().wrap()),
+                .child(text(match job.what {
+                    What::Model => format!("{} of GLB arrived; the model is also in the Blender scene. Save it to see it in the viewer.", crate::stats::size(job.bytes.len() as u64)),
+                    _ => format!("{} of MP3 arrived. Save it to hear it in the player.", crate::stats::size(job.bytes.len() as u64)),
+                }).font(t.body).color(t.ink).w_full().wrap()),
         };
         inner = inner
             .child(line("Prompt", request.prompt.clone()))
@@ -1752,6 +1791,7 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
             .child(el().grow(1.0).min_w(0.0).child(text(title).key("media-title").font(t.heading).color(t.ink).truncate()))
             .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted))
             .child(chip("media-generate-image".to_string(), "AI image", false).help("Generate a picture from a prompt with OpenAI. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Image)))
+            .child(chip("media-generate-model".to_string(), "AI 3D", false).help("Generate a 3D model from a prompt through the Blender MCP server. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Model)))
             .child(chip("media-generate-sound".to_string(), "AI sound", false).help("Generate a sound from a prompt with ElevenLabs. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Sound))))
         .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
 

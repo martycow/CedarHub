@@ -9,6 +9,9 @@ use crate::workspace::Root;
 /// The walk through `Assets` stops after this many entries.
 pub const MAX_ENTRIES: usize = 50_000;
 
+/// The folder inside `Assets` that CedarHub copies files into, on the user's confirmation.
+pub const IMPORT_DIR: &str = "CedarHub";
+
 /// Folders Unity builds itself. They are not project content, so counts leave them out.
 pub const GENERATED: [&str; 6] = ["Library", "Temp", "Logs", "obj", "UserSettings", "Build"];
 

@@ -12,6 +12,7 @@ pub mod document;
 pub mod generate;
 pub mod markdown;
 pub mod mcp;
+pub mod mcp_client;
 pub mod settings;
 pub mod media;
 pub mod model;
