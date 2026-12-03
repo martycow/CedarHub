@@ -78,12 +78,14 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
 type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
 
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 5] = [
+    let entries: [TabEntry; 7] = [
         ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
         ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
-        ("Assets", icons::ASSETS, (11.0, 8.0), None),
         ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
+        ("Lenses", icons::LENS, (9.0, 9.0), Some(Tab::Lenses)),
+        ("Reviews", icons::CHECK, (8.0, 8.0), Some(Tab::Reviews)),
+        ("Assets", icons::ASSETS, (11.0, 8.0), None),
     ];
     let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
         .border_sides([0.0, 0.0, 2.0, 0.0], t.line);
@@ -114,6 +116,8 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Tasks => ("Tasks", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
         Tab::Blocks => ("Design blocks", icon(icons::BLOCKS, (11.0, 7.0), 3.0, t.title)),
         Tab::Documents => ("Design documents", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
+        Tab::Lenses => ("Lenses", icon(icons::LENS, (9.0, 9.0), 3.0, t.title)),
+        Tab::Reviews => ("Lens reviews", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -443,6 +447,8 @@ fn status_bar(s: &State, t: &Theme) -> El {
     if let Some(kind) = s.tab.kind() {
         let summary = match kind {
             Kind::Task => format!("{} tasks, {} open", s.tasks.len(), s.tasks.iter().filter(|t| t.status != "done").count()),
+            Kind::Lens => format!("{} lenses", s.lenses.len()),
+            Kind::Review => format!("{} reviews", s.reviews.len()),
             _ => format!("{} blocks", s.blocks.len()),
         };
         bar = bar.child(text(summary).key("record-count").font(t.body).color(t.muted));
@@ -530,9 +536,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::AddSection {
         return section_dialog(s, t);
     }
+    if *prompt == Prompt::PickLens {
+        return lens_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::PickLens => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -552,6 +561,8 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::DeleteRecord(kind, id) => {
             let (what, title) = match kind {
                 Kind::Task => ("task", s.tasks.iter().find(|t| &t.id == id).map(|t| t.title.clone())),
+                Kind::Lens => ("lens", s.lenses.iter().find(|n| &n.id == id).map(|n| n.title.clone())),
+                Kind::Review => ("review", s.reviews.iter().find(|n| &n.id == id).map(|n| n.title.clone())),
                 _ => ("block", s.blocks.iter().find(|b| &b.id == id).map(|b| b.title.clone())),
             };
             (
@@ -589,7 +600,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                     if s.doc_dirty() {
                         dirty.push(name.clone());
                     }
-                    dirty.extend([Kind::Task, Kind::Block].into_iter().filter_map(|k| s.draft(k)).filter(|d| d.dirty()).map(|d| format!("\"{}\"", d.title.text)));
+                    dirty.extend(crate::app::RECORD_KINDS.into_iter().filter_map(|k| s.draft(k)).filter(|d| d.dirty()).map(|d| format!("\"{}\"", d.title.text)));
                     format!("Unsaved changes in {}.", dirty.join(", "))
                 }
             },
@@ -666,12 +677,15 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
 
 /// A text field of the open record of `kind`: 0 title, 1 body, 2 due date or category.
 fn draft_field(s: &mut State, kind: Kind, which: usize) -> &mut TextEdit {
-    let draft = if kind == Kind::Task { s.task_draft.as_mut() } else { s.block_draft.as_mut() };
-    match (draft, which) {
-        (Some(d), 0) => &mut d.title,
-        (Some(d), 1) => &mut d.body,
-        (Some(d), _) => &mut d.extra,
-        (None, _) => &mut s.scratch,
+    // The scratch field stands in when no record is open, so the borrow is taken in two steps.
+    if s.draft(kind).is_none() {
+        return &mut s.scratch;
+    }
+    let draft = s.draft_slot(kind).as_mut().expect("checked above");
+    match which {
+        0 => &mut draft.title,
+        1 => &mut draft.body,
+        _ => &mut draft.extra,
     }
 }
 
@@ -692,7 +706,12 @@ fn tag(t: &Theme, label: &str, color: Color) -> El {
 
 /// The list of tasks or blocks, with the field that adds one.
 fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
-    let (heading, hint) = if kind == Kind::Task { ("TASKS", "New task") } else { ("DESIGN BLOCKS", "New block") };
+    let (heading, hint) = match kind {
+        Kind::Task => ("TASKS", "New task"),
+        Kind::Lens => ("LENSES", "New lens"),
+        Kind::Review => ("LENS REVIEWS", "New review"),
+        _ => ("DESIGN BLOCKS", "New block"),
+    };
     let open = s.draft(kind).map(|d| d.id.as_str());
     let field = boxed_input(t, &s.new_title, "record-new", hint, hint)
         .on_edit(|s: &mut State| &mut s.new_title)
@@ -739,6 +758,19 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
             }
             list = list.child(frame(&task.id, row().gap(2.0).child(check).child(body)));
         }
+    } else if matches!(kind, Kind::Lens | Kind::Review) {
+        let notes = if kind == Kind::Lens { &s.lenses } else { &s.reviews };
+        if notes.is_empty() {
+            let hint = if kind == Kind::Lens { "No lenses yet. Add the ones you use, in your own words." } else { "No reviews yet." };
+            list = list.child(text(hint).font(t.body).color(t.muted));
+        }
+        for note in notes {
+            let mut body = main(&note.id, &note.title, false);
+            if !note.tag.is_empty() {
+                body = body.child(text(note.tag.clone()).font(t.body).color(t.muted));
+            }
+            list = list.child(frame(&note.id, row().child(body)));
+        }
     } else {
         if s.blocks.is_empty() {
             list = list.child(text("No design blocks yet.").font(t.body).color(t.muted));
@@ -769,7 +801,12 @@ fn choice(t: &Theme, key: String, label: &str, on: bool) -> El {
 /// The editor of the open task or block.
 fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     let Some(d) = s.draft(kind) else {
-        let hint = if kind == Kind::Task { "Add a task or select one." } else { "Add a design block or select one." };
+        let hint = match kind {
+            Kind::Task => "Add a task or select one.",
+            Kind::Lens => "Add a lens or select one. Lens text is yours to enter: nothing is bundled.",
+            Kind::Review => "Add a lens review or select one.",
+            _ => "Add a design block or select one.",
+        };
         let inner = col().w_full().grow(1.0).center().child(text(hint).font(t.body).color(t.ink_muted));
         return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner));
     };
@@ -786,7 +823,11 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .on_edit(move |s: &mut State| draft_field(s, kind, 0))
         .on_submit(move |s: &mut State, _| { s.save_record(kind); });
     let header = row().mx(22.0).min_h(66.0).py(8.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
-        .child(if kind == Kind::Task { icon(icons::CHECK, (8.0, 8.0), 2.0, t.ink) } else { icon(icons::BLOCKS, (11.0, 7.0), 2.0, t.ink) })
+        .child(match kind {
+            Kind::Task | Kind::Review => icon(icons::CHECK, (8.0, 8.0), 2.0, t.ink),
+            Kind::Lens => icon(icons::LENS, (9.0, 9.0), 2.0, t.ink),
+            _ => icon(icons::BLOCKS, (11.0, 7.0), 2.0, t.ink),
+        })
         .child(el().grow(1.0).min_w(0.0).child(title))
         .child(status)
         .child(history_buttons(s, t))
@@ -804,8 +845,28 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         status_row = status_row.child(choice(t, format!("status:{value}"), name, current.as_deref() == Some(value))
             .on_press(move |s: &mut State| s.set_status(kind, &id, value)));
     }
-    let mut meta = row().w_full().gap(11.0).items_center().flex_wrap().child(label("Status")).child(status_row);
-    if kind == Kind::Task {
+    let paper_button = |key: &str, name: &str| {
+        el().key(key.to_string()).role("button").label(name.to_string()).focusable(true)
+            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(name.to_string()).font(t.body).color(t.ink))
+    };
+    let mut meta = row().w_full().gap(11.0).items_center().flex_wrap();
+    if matches!(kind, Kind::Task | Kind::Block) {
+        meta = meta.child(label("Status")).child(status_row);
+    }
+    if kind == Kind::Lens {
+        let reference = boxed_input(t, &d.extra, "record-extra", "Reference", "e.g. card 12")
+            .on_edit(move |s: &mut State| draft_field(s, kind, 2))
+            .on_submit(move |s: &mut State, _| { s.save_record(kind); });
+        meta = meta.child(row().gap(11.0).items_center().child(label("Reference")).child(in_box(t, reference).w(264.0).min_w(264.0)))
+            .child(label("Your own reference and notes; card text is not bundled."));
+    } else if kind == Kind::Review {
+        meta = meta
+            .child(paper_button("review-lens", "+ Lens").help("Apply a lens: adds its section to the review").on_press(|s: &mut State| s.ask_lens()))
+            .child(paper_button("review-task", "+ Task").help("Add a follow-up task, titled with the selected text").preserve_focus_on_press(true)
+                .on_press(|s: &mut State| s.follow_up_task()))
+            .child(label("Link the blocks or the document under review below."));
+    } else if kind == Kind::Task {
         let priority = s.tasks.iter().find(|x| x.id == id).map_or(0, |x| x.priority);
         let mut row_ = row().role("radiogroup").label("Priority").focus_group().gap(4.0).items_center();
         for (value, name) in store::PRIORITIES {
@@ -836,6 +897,9 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             Kind::Task => "task",
             Kind::Block => "block",
             Kind::File => "file",
+            Kind::Document => "document",
+            Kind::Lens => "lens",
+            Kind::Review => "review",
         });
         links = links.child(row().h(27.0).items_center().border(2.0, t.ink_muted).fill(t.paper_inset)
             .child(row().key(format!("link:{}", link.id)).role("link").label(format!("Open {letter} {}", link.title)).focusable(true)
@@ -848,11 +912,6 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
                 .child(text("x").font(t.body).color(t.ink_muted))
                 .on_press(move |s: &mut State| s.unlink(&cut))));
     }
-    let paper_button = |key: &str, name: &str| {
-        el().key(key.to_string()).role("button").label(name.to_string()).focusable(true)
-            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
-            .child(text(name.to_string()).font(t.body).color(t.ink))
-    };
     links = links.child(paper_button("link-add", "+ Link").on_press(|s: &mut State| s.ask_link()))
         .child(paper_button("link-file", "+ File").help("Attach a file: one in the project is linked, any other is copied into attachments/")
             .on_press_tx(|s: &mut State, tx| s.ask_attach(tx)))
@@ -861,7 +920,12 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).child(links);
 
     let body = text_input(&d.body, t.body).key("record-body").label(if kind == Kind::Task { "Notes" } else { "Body" }).color(t.ink)
-        .placeholder(if kind == Kind::Task { "Notes (Markdown)" } else { "Describe this part of the game (Markdown)" }, t.ink_muted)
+        .placeholder(match kind {
+            Kind::Task => "Notes (Markdown)",
+            Kind::Lens => "Your notes on this lens: what it asks, in your own words (Markdown)",
+            Kind::Review => "Subject, answers, findings, decisions (Markdown)",
+            _ => "Describe this part of the game (Markdown)",
+        }, t.ink_muted)
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(move |s: &mut State| draft_field(s, kind, 1))
         .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"));
@@ -892,7 +956,11 @@ fn link_dialog(s: &State, t: &Theme) -> El {
         list = list.child(pick("pick-file".to_string(), "file", rel.display().to_string()).on_press(move |s: &mut State| s.link_to(None, Some(file.clone()))));
         any = true;
     }
-    for (id, title, kind) in s.blocks.iter().map(|b| (&b.id, &b.title, "block")).chain(s.tasks.iter().map(|x| (&x.id, &x.title, "task"))) {
+    let others = s.blocks.iter().map(|b| (&b.id, &b.title, "block"))
+        .chain(s.documents.iter().map(|d| (&d.id, &d.title, "document")))
+        .chain(s.tasks.iter().map(|x| (&x.id, &x.title, "task")))
+        .chain(s.reviews.iter().map(|r| (&r.id, &r.title, "review")));
+    for (id, title, kind) in others {
         if !taken(id) {
             let other = id.clone();
             list = list.child(pick(format!("pick:{id}"), kind, title.clone()).on_press(move |s: &mut State| s.link_to(Some(other.clone()), None)));
@@ -1008,6 +1076,38 @@ fn document_panel(s: &State, t: &Theme) -> El {
         .child(meta)
         .child(col().key("document-scroll-preview").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(preview));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
+}
+
+/// The pick of a lens to apply to the open review.
+fn lens_dialog(s: &State, t: &Theme) -> El {
+    let used = |id: &str| s.review_draft.as_ref().is_some_and(|d| d.links.iter().any(|l| l.id == id));
+    let mut list = col().w_full().gap(4.0);
+    for lens in &s.lenses {
+        let id = lens.id.clone();
+        let mut item = row().key(format!("pick:{}", lens.id)).role("button").label(format!("Apply the lens {}", lens.title)).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().fill(t.panel).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().grow(1.0).min_w(0.0).child(text(lens.title.clone()).font(t.body).color(t.text).truncate()))
+            .on_press(move |s: &mut State| s.apply_lens(&id));
+        if !lens.tag.is_empty() {
+            item = item.child(text(lens.tag.clone()).font(t.body).color(t.muted));
+        }
+        if used(&lens.id) {
+            item = item.child(tag(t, "used", t.muted));
+        }
+        list = list.child(item);
+    }
+    if s.lenses.is_empty() {
+        list = list.child(text("No lenses yet. Add yours in Lenses first.").font(t.body).color(t.muted));
+    }
+    let inner = col().w_full().padding(22.0).gap(22.0)
+        .child(text("Apply a lens").font(t.heading).color(t.title))
+        .child(text("Adds a section with your lens note to the review.").font(t.body).color(t.muted))
+        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
+    let dialog = col().key("prompt").role("dialog").label("Apply a lens").w(640.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
 /// The pick of a design block to add to the open design document.

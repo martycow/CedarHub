@@ -129,6 +129,35 @@ pub fn build() -> App<State> {
                     s.select_document(&id);
                 }
             }),
+            ("review", |s| {
+                records_scene(s, app::Tab::Blocks);
+                if s.reviews.is_empty() {
+                    // Sample lens notes written for this scene; they quote no card.
+                    if let Some(lens) = s.create_record(store::Kind::Lens, "Lens of the long night") {
+                        s.set_tab(app::Tab::Lenses);
+                        s.open_record(store::Kind::Lens, &lens);
+                        if let Some(d) = s.lens_draft.as_mut() {
+                            d.body.insert("Does the player have something to do while waiting?\nWhat changes between the first hour and the last?");
+                            d.extra.insert("my note 1");
+                        }
+                        s.save_record(store::Kind::Lens);
+                        if let Some(review) = s.create_record(store::Kind::Review, "Night watch, first pass") {
+                            s.set_tab(app::Tab::Reviews);
+                            s.open_record(store::Kind::Review, &review);
+                            s.ask_lens();
+                            s.apply_lens(&lens);
+                            let block = s.blocks.first().map(|b| b.id.clone());
+                            s.ask_link();
+                            s.link_to(block, None);
+                            s.save_record(store::Kind::Review);
+                        }
+                    }
+                }
+                s.set_tab(app::Tab::Reviews);
+                if let Some(id) = s.reviews.first().map(|r| r.id.clone()) {
+                    s.open_record(store::Kind::Review, &id);
+                }
+            }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),
             ("image", |s| {

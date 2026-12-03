@@ -5,7 +5,7 @@ CedarHub is a personal desktop project manager built exclusively for making the 
 ## Current state
 
 - **Stage 1 (first local slice) is implemented:** choose a project folder, browse its file tree, open and edit a UTF-8 text file, save only on an explicit Save.
-- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark. AI providers, lens reviews and the MCP server are not there yet.
+- **Stage 3 has started:** design documents are assembled from selected design blocks, with a trace to each block version and a stale mark, and lens reviews work with lenses the user enters. AI providers and the MCP server are not there yet.
 - **Stage 2 is mostly implemented:** files and folders can be created, renamed and deleted from the project tree; images open in a viewer and show inside Markdown documents; tasks and design blocks live in a project database and can be linked to each other and to files.
 - Everything else under "Desired capabilities" is still a wish, not existing behavior.
 - Markdown files open in a Bear-like live preview: you edit the raw source in place, and headings (33 / 22 pt), dimmed markers, pixel bullets, emphasis, code, quotes and images are drawn over it. Other text files stay plain.
@@ -18,9 +18,9 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window (1280x800) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 60 passed |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 62 passed |
 | `cargo clippy --all-targets` | Lints | no warnings |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history` and `document` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `tasks`, `blocks`, `history`, `document` and `review` write sample records into `<folder>` when it has none) | works |
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
@@ -53,16 +53,24 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 ## Design documents (Stage 3)
 
-- **What it is:** an ordered list of design blocks, each taken at one block version. Documents live in the project database (`document`, `document_section`; schema version 2, older databases are upgraded in place when opened for writing or reading). They are not `entity` rows yet, so they cannot be linked to tasks.
+- **What it is:** an ordered list of design blocks, each taken at one block version. Documents live in the project database (`document`, `document_section`; schema version 2, older databases are upgraded in place when opened for writing or reading). Since schema version 3 a document is an `entity`, so tasks, blocks and reviews can link to it.
 - **Assembly is source-only** (`src/document.rs`): the title, then for each section a trace comment `<!-- cedarhub:block <id> v<version> -->`, the block title as `##` and the block text with its headings moved two levels down. Nothing is reworded and no AI is involved. The assembled text is shown read-only.
 - **Stale:** when a block gets a newer version, the section keeps the old text and is marked STALE until "Update to vN" (or "Update all") takes the new version. Deleting a block removes its sections.
 - **Editing:** "+ Block", move up / down, remove, Rename and Delete are written at once; there is nothing to Save.
 - **Export:** writes `documents/<title>.md` in the project (characters a file name cannot hold become `-`). An existing file is replaced only after a confirmation.
 
+## Lenses and lens reviews (Stage 3)
+
+- **Lenses** (tab Lenses) are the user's own entries: a title, a free reference (for example a card number) and Markdown notes. CedarHub bundles no lens deck and imports none; whatever a lens says was typed by the user.
+- **A review** (tab Reviews) is one Markdown text that starts as `## Subject`, `## Findings`, `## Decisions`. "+ Lens" links a lens to the review and inserts a section for it before Findings: the lens title and reference, the user's lens note as a quote, and an `**Answers**` line to write under. The insert is one undoable edit, saved by Save.
+- **What is under review** is linked with "+ Link": blocks, a design document, tasks, files. "+ Task" creates a follow-up task linked to the review, titled with the text selected in the review (or after the review).
+- Findings are the designer's notes, not scores. AI questions are not there yet.
+- Storage: tables `lens` and `review` (schema version 3), both `entity` rows, so the generic links apply.
+
 ## Code layout
 
 - `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks and Documents screens).
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Tasks, Blocks, Documents, Lenses and Reviews screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.
 
 ## CedarHub ≠ Cedar Station

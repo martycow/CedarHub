@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 1] = ["
+const MIGRATIONS: [&str; 2] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -81,6 +81,30 @@ CREATE TABLE document_section (
     block_id      TEXT NOT NULL REFERENCES block (id) ON DELETE CASCADE,
     block_version INTEGER NOT NULL,
     PRIMARY KEY (document_id, position)
+);
+", "
+-- Version 3: documents, lenses and reviews are entities too, so they can be linked. The kind
+-- check cannot be altered in place, so the table is rebuilt (foreign keys are off meanwhile).
+CREATE TABLE entity_new (
+    id         TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL CHECK (kind IN ('task', 'block', 'file', 'document', 'lens', 'review')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO entity_new (id, kind, created_at, updated_at) SELECT id, kind, created_at, updated_at FROM entity;
+INSERT INTO entity_new (id, kind, created_at, updated_at) SELECT id, 'document', created_at, updated_at FROM document;
+DROP TABLE entity;
+ALTER TABLE entity_new RENAME TO entity;
+CREATE TABLE lens (
+    id      TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    title   TEXT NOT NULL,
+    note_md TEXT NOT NULL DEFAULT '',
+    ref     TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE review (
+    id      TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    title   TEXT NOT NULL,
+    body_md TEXT NOT NULL DEFAULT ''
 );
 "];
 
@@ -131,6 +155,11 @@ pub enum Kind {
     Task,
     Block,
     File,
+    Document,
+    /// A lens: the user's own reference and notes for one way of looking at a design.
+    Lens,
+    /// A lens review: lenses applied to blocks, a mechanic or a document.
+    Review,
 }
 
 impl Kind {
@@ -139,6 +168,9 @@ impl Kind {
             Kind::Task => "task",
             Kind::Block => "block",
             Kind::File => "file",
+            Kind::Document => "document",
+            Kind::Lens => "lens",
+            Kind::Review => "review",
         }
     }
 
@@ -146,6 +178,9 @@ impl Kind {
         match s {
             "task" => Kind::Task,
             "block" => Kind::Block,
+            "document" => Kind::Document,
+            "lens" => Kind::Lens,
+            "review" => Kind::Review,
             _ => Kind::File,
         }
     }
@@ -185,6 +220,16 @@ pub struct BlockVersion {
     pub body_md: String,
     /// UTC, `YYYY-MM-DDTHH:MM:SSZ`.
     pub created_at: String,
+}
+
+/// A lens or a lens review: a title and one Markdown text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub id: String,
+    pub title: String,
+    pub body_md: String,
+    /// Lens: the user's reference to their card or book (a number, a page). Review: empty.
+    pub tag: String,
 }
 
 /// A design document: an ordered selection of design blocks.
@@ -299,9 +344,18 @@ impl Store {
         }
         if version < SCHEMA_VERSION {
             // A new file gets the version 1 schema first; then every later change in order.
+            // Foreign keys are off while tables are rebuilt, and checked before the commit.
             let base = if version == 0 { SCHEMA } else { "" };
             let changes = MIGRATIONS[(version.max(1) - 1) as usize..].concat();
-            conn.execute_batch(&format!("BEGIN; {base} {changes} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+            conn.pragma_update(None, "foreign_keys", false)?;
+            conn.execute_batch(&format!("BEGIN; {base} {changes}"))?;
+            let broken = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
+            if broken {
+                conn.execute_batch("ROLLBACK;")?;
+                return Err(StoreError::Invalid("The project database could not be upgraded: its links are inconsistent".to_string()));
+            }
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+            conn.pragma_update(None, "foreign_keys", true)?;
         }
         Ok(Store { conn })
     }
@@ -422,6 +476,49 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ── Lenses and lens reviews ────────────────────────────────────────────────────────────
+
+    /// Table, text column and tag column of a lens or review.
+    fn note_table(kind: Kind) -> Result<(&'static str, &'static str, &'static str)> {
+        match kind {
+            Kind::Lens => Ok(("lens", "note_md", "ref")),
+            Kind::Review => Ok(("review", "body_md", "''")),
+            _ => Err(StoreError::Invalid("Not a lens or a review".to_string())),
+        }
+    }
+
+    /// All lenses by title, or all reviews, newest first.
+    pub fn notes(&self, kind: Kind) -> Result<Vec<Note>> {
+        let (table, text, tag) = Store::note_table(kind)?;
+        let order = if kind == Kind::Lens { "lower(n.title), n.id" } else { "e.created_at DESC, n.id DESC" };
+        let mut q = self.conn.prepare(&format!("SELECT n.id, n.title, n.{text}, {tag} FROM {table} n JOIN entity e ON e.id = n.id ORDER BY {order}"))?;
+        let rows = q.query_map([], |r| Ok(Note { id: r.get(0)?, title: r.get(1)?, body_md: r.get(2)?, tag: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_note(&self, kind: Kind, title: &str, body_md: &str) -> Result<String> {
+        let (table, text, _) = Store::note_table(kind)?;
+        let title = check_title(title)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(kind)?;
+        self.conn.execute(&format!("INSERT INTO {table} (id, title, {text}) VALUES (?1, ?2, ?3)"), params![id, title, body_md])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn save_note(&self, kind: Kind, note: &Note) -> Result<()> {
+        let (table, text, _) = Store::note_table(kind)?;
+        let title = check_title(&note.title)?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute(&format!("UPDATE {table} SET title = ?2, {text} = ?3 WHERE id = ?1"), params![note.id, title, note.body_md])?;
+        if kind == Kind::Lens {
+            self.conn.execute("UPDATE lens SET ref = ?2 WHERE id = ?1", params![note.id, note.tag.trim()])?;
+        }
+        self.touch(&note.id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ── Design documents ───────────────────────────────────────────────────────────────────
 
     /// All documents by title.
@@ -437,8 +534,10 @@ impl Store {
 
     pub fn add_document(&self, title: &str) -> Result<String> {
         let title = check_title(title)?;
-        let id = uuid::Uuid::now_v7().to_string();
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(Kind::Document)?;
         self.conn.execute(&format!("INSERT INTO document (id, title, created_at, updated_at) VALUES (?1, ?2, {NOW}, {NOW})"), params![id, title])?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -450,7 +549,10 @@ impl Store {
 
     /// Deletes the document and its list of sections; the blocks stay.
     pub fn delete_document(&self, id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute("DELETE FROM document WHERE id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM entity WHERE id = ?1 AND kind = 'document'", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -573,15 +675,16 @@ impl Store {
         Ok(())
     }
 
-    /// Everything linked to `id`: blocks, then tasks, then files, by title.
+    /// Everything linked to `id`, by kind, then title.
     pub fn linked(&self, id: &str) -> Result<Vec<Linked>> {
         let mut q = self.conn.prepare(
-            "SELECT e.id, e.kind, coalesce(b.title, t.title, f.rel_path), l.relation
+            "SELECT e.id, e.kind, coalesce(b.title, t.title, f.rel_path, d.title, n.title, r.title) AS name, l.relation
              FROM link l
              JOIN entity e ON e.id = CASE WHEN l.from_id = ?1 THEN l.to_id ELSE l.from_id END
              LEFT JOIN block b ON b.id = e.id LEFT JOIN task t ON t.id = e.id LEFT JOIN file_ref f ON f.id = e.id
+             LEFT JOIN document d ON d.id = e.id LEFT JOIN lens n ON n.id = e.id LEFT JOIN review r ON r.id = e.id
              WHERE l.from_id = ?1 OR l.to_id = ?1
-             ORDER BY e.kind, lower(coalesce(b.title, t.title, f.rel_path)), e.id",
+             ORDER BY e.kind, lower(name), e.id",
         )?;
         let rows = q.query_map(params![id], |r| Ok(Linked { id: r.get(0)?, kind: Kind::parse(&r.get::<_, String>(1)?), title: r.get(2)?, relation: r.get(3)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -625,16 +728,54 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_database_is_upgraded_in_place() {
+    fn older_databases_are_upgraded_in_place() {
+        // Version 1: tasks, blocks and a link between them.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 1;")).unwrap();
-        conn.execute("INSERT INTO entity (id, kind, created_at, updated_at) VALUES ('t', 'task', '', '')", []).unwrap();
-        conn.execute("INSERT INTO task (id, title) VALUES ('t', 'Kept')", []).unwrap();
+        conn.execute_batch(
+            "INSERT INTO entity (id, kind, created_at, updated_at) VALUES ('t', 'task', '', ''), ('b', 'block', '', '');
+             INSERT INTO task (id, title) VALUES ('t', 'Kept');
+             INSERT INTO block (id, title) VALUES ('b', 'Block');
+             INSERT INTO block_version (block_id, version, title, body_md, created_at) VALUES ('b', 1, 'Block', '', '');
+             INSERT INTO link (from_id, to_id, created_at) VALUES ('t', 'b', '');",
+        ).unwrap();
         let s = Store::init(conn).unwrap();
         assert_eq!(s.tasks().unwrap()[0].title, "Kept");
-        assert!(s.documents().unwrap().is_empty());
+        assert_eq!(s.linked("t").unwrap()[0].title, "Block");
         let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+        // The cascade from the rebuilt entity table still works.
+        s.delete("b").unwrap();
+        assert!(s.blocks().unwrap().is_empty() && s.linked("t").unwrap().is_empty());
+
+        // Version 2: a document becomes an entity and can be linked.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} {} PRAGMA user_version = 2;", MIGRATIONS[0])).unwrap();
+        conn.execute_batch("INSERT INTO document (id, title, created_at, updated_at) VALUES ('d', 'GDD', 'then', 'then');").unwrap();
+        let s = Store::init(conn).unwrap();
+        let review = s.add_note(Kind::Review, "First look", "").unwrap();
+        s.link(&review, "d").unwrap();
+        assert_eq!(s.linked(&review).unwrap()[0], Linked { id: "d".to_string(), kind: Kind::Document, title: "GDD".to_string(), relation: "relates".to_string() });
+        s.delete_document("d").unwrap();
+        assert!(s.linked(&review).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lenses_and_reviews_are_notes_that_link() {
+        let s = Store::in_memory().unwrap();
+        let lens = s.add_note(Kind::Lens, " Surprise ", "").unwrap();
+        let review = s.add_note(Kind::Review, "Night watch", "## Findings\n").unwrap();
+        assert!(s.add_note(Kind::Task, "x", "").is_err() && s.add_note(Kind::Lens, " ", "").is_err());
+        let mut note = s.notes(Kind::Lens).unwrap().remove(0);
+        assert_eq!((note.title.as_str(), note.tag.as_str()), ("Surprise", ""));
+        (note.body_md, note.tag) = ("My own note.".to_string(), " card 4 ".to_string());
+        s.save_note(Kind::Lens, &note).unwrap();
+        assert_eq!(s.notes(Kind::Lens).unwrap()[0], Note { id: lens.clone(), title: "Surprise".to_string(), body_md: "My own note.".to_string(), tag: "card 4".to_string() });
+        s.link(&review, &lens).unwrap();
+        assert_eq!(s.linked(&review).unwrap()[0].kind, Kind::Lens);
+        s.delete(&lens).unwrap();
+        assert!(s.notes(Kind::Lens).unwrap().is_empty() && s.linked(&review).unwrap().is_empty());
+        assert_eq!(s.notes(Kind::Review).unwrap()[0].body_md, "## Findings\n");
     }
 
     #[test]

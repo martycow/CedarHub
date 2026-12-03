@@ -843,6 +843,61 @@ fn a_design_document_is_assembled_from_blocks_goes_stale_and_exports() {
 }
 
 #[test]
+fn a_lens_review_applies_user_lenses_and_makes_follow_up_tasks() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    let block = f.add("Night watch");
+    f.click("tab:Lenses");
+    let lens = f.add("Long night");
+    f.set_field("record-extra", "note 4");
+    f.click("record-body");
+    f.enter("What changes by dawn?\n\nWho waits?");
+    f.cmd('s');
+    assert_eq!(f.db().notes(Kind::Lens).unwrap()[0].tag, "note 4");
+
+    f.click("tab:Reviews");
+    let review = f.add("First pass");
+    let body = |f: &Fixture| f.rt.state.draft(Kind::Review).unwrap().body.text.clone();
+    assert_eq!(body(&f), "## Subject\n\n\n## Findings\n\n\n## Decisions\n\n");
+    f.click("review-lens");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::PickLens));
+    f.click(&format!("pick:{lens}"));
+    assert_eq!(
+        body(&f),
+        "## Subject\n\n\n## Lens: Long night (note 4)\n\n> What changes by dawn?\n>\n> Who waits?\n\n**Answers**\n\n\n## Findings\n\n\n## Decisions\n\n"
+    );
+    assert!(f.rt.state.dirty(), "the lens section is an edit, saved by Save");
+    f.cmd('s');
+    assert_eq!(f.db().notes(Kind::Review).unwrap()[0].body_md, body(&f));
+
+    // The review links to the lens, to the block under review and to a follow-up task.
+    f.click("link-add");
+    f.click(&format!("pick:{block}"));
+    f.rt.update(|s, _| {
+        let d = s.review_draft.as_mut().unwrap();
+        let at = d.body.text.find("What changes").unwrap();
+        d.body.set_selection(at, at + "What changes by dawn?".len());
+    });
+    f.rt.frame(0.0);
+    f.click("review-task");
+    let links = |f: &Fixture| f.rt.state.draft(Kind::Review).unwrap().links.iter().map(|l| (l.kind, l.title.clone())).collect::<Vec<_>>();
+    assert_eq!(links(&f), [(Kind::Block, "Night watch".to_string()), (Kind::Lens, "Long night".to_string()), (Kind::Task, "What changes by dawn?".to_string())]);
+
+    // The lens shows the review back, and closing asks about an unsaved review.
+    f.click(&format!("link:{lens}"));
+    assert_eq!(f.rt.state.tab, Tab::Lenses);
+    assert_eq!(f.rt.state.draft(Kind::Lens).unwrap().links[0].id, review);
+    f.click("tab:Reviews");
+    f.set_field("record-title", "Second pass");
+    f.rt.update(|s, tx| s.request(Intent::Close, tx));
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Unsaved(Intent::Close)));
+    f.click("prompt-cancel");
+    f.cmd('s');
+    assert_eq!(f.db().notes(Kind::Review).unwrap()[0].title, "Second pass");
+}
+
+#[test]
 fn block_history_shows_versions_and_restores_one_into_the_editor() {
     let mut f = fixture();
     f.click("tab:Blocks");

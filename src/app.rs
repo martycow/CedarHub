@@ -10,7 +10,7 @@ use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, TextEdit, Tx};
 use crate::markdown::{self, Format};
 use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::document;
-use crate::store::{Block, BlockVersion, Document, Kind, Linked, Section, Store, Task};
+use crate::store::{Block, BlockVersion, Document, Kind, Linked, Note, Section, Store, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -53,6 +53,8 @@ pub enum Tab {
     Tasks,
     Blocks,
     Documents,
+    Lenses,
+    Reviews,
 }
 
 impl Tab {
@@ -62,6 +64,8 @@ impl Tab {
             Tab::Files | Tab::Documents => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
+            Tab::Lenses => Some(Kind::Lens),
+            Tab::Reviews => Some(Kind::Review),
         }
     }
 }
@@ -135,6 +139,12 @@ pub enum Intent {
     Quit,
 }
 
+/// The kinds of record that open in an editor with Save: one may be open per kind.
+pub const RECORD_KINDS: [Kind; 4] = [Kind::Task, Kind::Block, Kind::Lens, Kind::Review];
+
+/// The text a new lens review starts with.
+pub const REVIEW_TEMPLATE: &str = "## Subject\n\n\n## Findings\n\n\n## Decisions\n\n";
+
 /// The project folder that files attached from outside the project are copied into.
 pub const ATTACHMENTS: &str = "attachments";
 
@@ -156,6 +166,8 @@ pub enum Prompt {
     History,
     /// Waits for a pick of the block to add to the open design document.
     AddSection,
+    /// Waits for a pick of the lens to apply to the open review.
+    PickLens,
     /// Waits for Delete or Cancel before deleting this design document.
     DeleteDocument(String),
     /// The exported file exists already; waits for Replace or Cancel.
@@ -195,6 +207,10 @@ pub struct State {
     pub blocks: Vec<Block>,
     pub task_draft: Option<Draft>,
     pub block_draft: Option<Draft>,
+    pub lenses: Vec<Note>,
+    pub reviews: Vec<Note>,
+    pub lens_draft: Option<Draft>,
+    pub review_draft: Option<Draft>,
     /// The "new task" / "new block" title field.
     pub new_title: TextEdit,
     pub documents: Vec<Document>,
@@ -246,6 +262,10 @@ impl State {
             store: None,
             tasks: Vec::new(),
             blocks: Vec::new(),
+            lenses: Vec::new(),
+            reviews: Vec::new(),
+            lens_draft: None,
+            review_draft: None,
             task_draft: None,
             block_draft: None,
             new_title: TextEdit::new(""),
@@ -268,7 +288,7 @@ impl State {
 
     /// Whether anything has unsaved edits: the document, the open task or the open block.
     pub fn dirty(&self) -> bool {
-        self.doc_dirty() || self.task_draft.as_ref().is_some_and(Draft::dirty) || self.block_draft.as_ref().is_some_and(Draft::dirty)
+        self.doc_dirty() || RECORD_KINDS.into_iter().any(|kind| self.draft(kind).is_some_and(Draft::dirty))
     }
 
     pub fn doc_dirty(&self) -> bool {
@@ -280,12 +300,20 @@ impl State {
         match kind {
             Kind::Task => self.task_draft.as_ref(),
             Kind::Block => self.block_draft.as_ref(),
-            Kind::File => None,
+            Kind::Lens => self.lens_draft.as_ref(),
+            Kind::Review => self.review_draft.as_ref(),
+            Kind::File | Kind::Document => None,
         }
     }
 
-    fn draft_slot(&mut self, kind: Kind) -> &mut Option<Draft> {
-        if kind == Kind::Task { &mut self.task_draft } else { &mut self.block_draft }
+    /// Where the open record of `kind` is kept; `kind` must be one of [`RECORD_KINDS`].
+    pub(crate) fn draft_slot(&mut self, kind: Kind) -> &mut Option<Draft> {
+        match kind {
+            Kind::Task => &mut self.task_draft,
+            Kind::Lens => &mut self.lens_draft,
+            Kind::Review => &mut self.review_draft,
+            _ => &mut self.block_draft,
+        }
     }
 
     /// The Markdown text field of the current section: the document, or the open record's body.
@@ -325,6 +353,8 @@ impl State {
                 self.persist_settings();
                 self.task_draft = None;
                 self.block_draft = None;
+                self.lens_draft = None;
+                self.review_draft = None;
                 self.document = None;
                 self.store = None;
                 if let Some(root) = &self.root {
@@ -549,8 +579,7 @@ impl State {
             // Closing or changing the project: everything must be saved first.
             _ => {
                 (!self.doc_dirty() || self.save_doc())
-                    && (!self.task_draft.as_ref().is_some_and(Draft::dirty) || self.save_record(Kind::Task))
-                    && (!self.block_draft.as_ref().is_some_and(Draft::dirty) || self.save_record(Kind::Block))
+                    && RECORD_KINDS.into_iter().all(|kind| !self.draft(kind).is_some_and(Draft::dirty) || self.save_record(kind))
             }
         };
         if saved {
@@ -861,12 +890,17 @@ impl State {
     /// Re-reads the task and block lists and the links of the open records.
     fn reload_records(&mut self) {
         let (mut tasks, mut blocks, mut failed) = (Vec::new(), Vec::new(), None);
+        (self.lenses, self.reviews) = (Vec::new(), Vec::new());
         if let Some(store) = &self.store {
             match (store.tasks(), store.blocks()) {
                 (Ok(t), Ok(b)) => (tasks, blocks) = (t, b),
                 (Err(e), _) | (_, Err(e)) => failed = Some(e.to_string()),
             }
-            for draft in [&mut self.task_draft, &mut self.block_draft].into_iter().flatten() {
+            match (store.notes(Kind::Lens), store.notes(Kind::Review)) {
+                (Ok(l), Ok(r)) => (self.lenses, self.reviews) = (l, r),
+                (Err(e), _) | (_, Err(e)) => failed = Some(e.to_string()),
+            }
+            for draft in [&mut self.task_draft, &mut self.block_draft, &mut self.lens_draft, &mut self.review_draft].into_iter().flatten() {
                 match store.linked(&draft.id) {
                     Ok(links) => draft.links = links,
                     Err(e) => failed = Some(e.to_string()),
@@ -918,7 +952,12 @@ impl State {
 
     /// Creates a task or block and returns its id; the first one creates the project database.
     pub fn create_record(&mut self, kind: Kind, title: &str) -> Option<String> {
-        let id = self.db(|store| if kind == Kind::Task { store.add_task(title) } else { store.add_block(title) })?;
+        let id = self.db(|store| match kind {
+            Kind::Task => store.add_task(title),
+            Kind::Lens => store.add_note(kind, title, ""),
+            Kind::Review => store.add_note(kind, title, REVIEW_TEMPLATE),
+            _ => store.add_block(title),
+        })?;
         self.notice = None;
         self.reload_records();
         Some(id)
@@ -929,7 +968,9 @@ impl State {
         let draft = match kind {
             Kind::Task => self.tasks.iter().find(|t| t.id == id).map(|t| Draft::new(id, kind, &t.title, &t.notes_md, t.due_date.as_deref().unwrap_or(""))),
             Kind::Block => self.blocks.iter().find(|b| b.id == id).map(|b| Draft::new(id, kind, &b.title, &b.body_md, &b.category)),
-            Kind::File => return,
+            Kind::Lens => self.lenses.iter().find(|n| n.id == id).map(|n| Draft::new(id, kind, &n.title, &n.body_md, &n.tag)),
+            Kind::Review => self.reviews.iter().find(|n| n.id == id).map(|n| Draft::new(id, kind, &n.title, &n.body_md, "")),
+            Kind::File | Kind::Document => return,
         };
         if draft.is_some() {
             *self.draft_slot(kind) = draft;
@@ -951,6 +992,10 @@ impl State {
                 let Some(mut task) = self.tasks.iter().find(|t| t.id == id).cloned() else { return false };
                 (task.title, task.notes_md, task.due_date) = (title, body, Some(extra).filter(|d| !d.trim().is_empty()));
                 self.db(|store| store.save_task(&task)).is_some()
+            }
+            Kind::Lens | Kind::Review => {
+                let note = Note { id: id.clone(), title, body_md: body, tag: extra };
+                self.db(|store| store.save_note(kind, &note)).is_some()
             }
             _ => {
                 let Some(mut block) = self.blocks.iter().find(|b| b.id == id).cloned() else { return false };
@@ -1239,6 +1284,73 @@ impl State {
         }
     }
 
+    /// Asks which lens to apply to the open review.
+    pub fn ask_lens(&mut self) {
+        if self.review_draft.is_some() && self.prompt.is_none() {
+            self.prompt = Some(Prompt::PickLens);
+        }
+    }
+
+    /// Lens prompt: links the lens to the open review and adds a section for it to the review
+    /// text, before "Findings" when that heading is there. The section quotes the user's own
+    /// lens note. The text change is one undoable edit, written on Save.
+    pub fn apply_lens(&mut self, lens: &str) {
+        if self.prompt.take() != Some(Prompt::PickLens) {
+            return;
+        }
+        let (Some(note), Some(id)) = (self.lenses.iter().find(|n| n.id == lens).cloned(), self.review_draft.as_ref().map(|d| d.id.clone())) else { return };
+        if self.db(|store| store.link(&id, &note.id)).is_none() {
+            return;
+        }
+        let mut section = format!("## Lens: {}", note.title);
+        if !note.tag.is_empty() {
+            section.push_str(&format!(" ({})", note.tag));
+        }
+        section.push_str("\n\n");
+        for line in note.body_md.trim().lines() {
+            section.push_str(if line.is_empty() { ">\n" } else { "> " });
+            if !line.is_empty() {
+                section.push_str(line);
+                section.push('\n');
+            }
+        }
+        if !note.body_md.trim().is_empty() {
+            section.push('\n');
+        }
+        section.push_str("**Answers**\n\n\n");
+        if let Some(draft) = self.review_draft.as_mut() {
+            let body = &mut draft.body;
+            let at = if body.text.starts_with("## Findings") { Some(0) } else { body.text.find("\n## Findings").map(|i| i + 1) };
+            let (at, text) = match at {
+                Some(at) => (at, section),
+                None => (body.text.len(), format!("{}{section}", if body.text.is_empty() || body.text.ends_with("\n\n") { "" } else if body.text.ends_with('\n') { "\n" } else { "\n\n" })),
+            };
+            body.undo_group(|e| {
+                e.set_selection(at, at);
+                e.insert(&text);
+            });
+        }
+        self.reload_records();
+    }
+
+    /// Creates a task linked to the open review, titled with the text selected in the review
+    /// (one line of it), or after the review when nothing is selected.
+    pub fn follow_up_task(&mut self) {
+        let Some(draft) = self.review_draft.as_ref() else { return };
+        let (a, b) = draft.body.range();
+        let picked = draft.body.text.get(a..b).unwrap_or("").lines().map(|l| l.trim().trim_start_matches(['-', '*', '#', '>', ' '])).find(|l| !l.is_empty()).unwrap_or("");
+        let title: String = if picked.is_empty() { format!("Follow up: {}", draft.title.text.trim()) } else { picked.chars().take(120).collect() };
+        let id = draft.id.clone();
+        let done = self.db(|store| {
+            let task = store.add_task(&title)?;
+            store.link(&id, &task)
+        });
+        if done.is_some() {
+            self.reload_records();
+            self.notice = Some(Notice::Info(format!("Added the task \"{title}\"")));
+        }
+    }
+
     /// Removes the link between the open record of the current section and `other`.
     pub fn unlink(&mut self, other: &str) {
         let Some(id) = self.tab.kind().and_then(|kind| self.draft(kind)).map(|d| d.id.clone()) else { return };
@@ -1250,9 +1362,18 @@ impl State {
     /// Goes to a linked task, block or file.
     pub fn follow(&mut self, link: &Linked, tx: &mut Tx) {
         match link.kind {
-            Kind::Task | Kind::Block => {
-                self.set_tab(if link.kind == Kind::Task { Tab::Tasks } else { Tab::Blocks });
+            Kind::Task | Kind::Block | Kind::Lens | Kind::Review => {
+                self.set_tab(match link.kind {
+                    Kind::Task => Tab::Tasks,
+                    Kind::Lens => Tab::Lenses,
+                    Kind::Review => Tab::Reviews,
+                    _ => Tab::Blocks,
+                });
                 self.request(Intent::Record(link.kind, link.id.clone()), tx);
+            }
+            Kind::Document => {
+                self.set_tab(Tab::Documents);
+                self.select_document(&link.id);
             }
             Kind::File => {
                 self.set_tab(Tab::Files);

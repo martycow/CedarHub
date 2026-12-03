@@ -30,7 +30,7 @@ Left for later: Markdown markers in a left gutter, custom title bar, the pixel-a
 ## Later stages
 
 - **Stage 2 (mostly implemented):** creating/renaming/deleting files and folders; image viewing and inline images in Markdown; tasks and design blocks (manual create/edit, stable ids) in SQLite with links between tasks, blocks and files. Remaining: other asset kinds (audio, models), finding files moved outside CedarHub.
-- **Stage 3 (in progress):** done: design-document builder with source-only assembly, block version traces, stale marks and Markdown export. Remaining: AI providers (OpenAI API, Claude API, Claude Code CLI, LM Studio; user decision 2026-12-03), AI formatting of documents, lens reviews with user-entered lens references, MCP server read-only first with future writes only through an explicit gate.
+- **Stage 3 (in progress):** done: design-document builder with source-only assembly, block version traces, stale marks and Markdown export; lens reviews with user-entered lenses, links to what is reviewed and follow-up tasks. Remaining: AI providers (OpenAI API, Claude API, Claude Code CLI, LM Studio; user decision 2026-12-03), AI formatting of documents, AI questions in lens reviews, MCP server read-only first with future writes only through an explicit gate.
 - **Stage 4:** statistics; settings and context file management; optional creative AI suggestions for documents and lens reviews (review-gated); stale-document detection.
 - **Stage 5:** Unity/Blender, diagrams, multimodal generation, optional two-person collaboration — after the data and collaboration model is chosen.
 
