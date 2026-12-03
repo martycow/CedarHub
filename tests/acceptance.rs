@@ -1275,7 +1275,9 @@ fn text_wrap_can_be_switched_off_and_long_lines_scroll_sideways() {
     let wrapped = f.rt.presented("editor").unwrap().0;
     assert!(wrapped[2] <= view[2], "wrapped text fits the editor: {wrapped:?} in {view:?}");
 
+    assert!(f.rt.find("scroll-bar-x").is_none(), "wrapped text needs no sideways bar");
     f.click("wrap");
+    assert!(f.rt.find("scroll-bar-x").is_some(), "the sideways scroll bar shows");
     assert!(!f.rt.state.settings.text_wrap);
     assert!(fs::read_to_string(f.settings()).unwrap().contains("text_wrap = \"off\""));
     let wide = f.rt.presented("editor").unwrap().0;

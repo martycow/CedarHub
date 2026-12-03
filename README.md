@@ -38,7 +38,8 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **Formatting toolbar:** Markdown files show a floating bar at the bottom of the editor (H1, H2, bold, italic, code, bullet, quote, link). Each button toggles the Markdown markers around the selection or on its lines as one edit and keeps the editor focused; `markdown::format` computes the change.
 - **Beautify:** the last toolbar button (`Cmd+Shift+F`) tidies the whole Markdown text as one undoable edit (`markdown::beautify`): pipe-table columns are padded to one width so the table reads well as plain text (alignment colons are kept, wide characters count as two columns, no cell is dropped), spaces at line ends go (a two-space hard break stays), runs of blank lines become one, and a heading gets one space after its `#`. Fenced code is not touched. Like typing, it writes nothing before Save. In the live preview table pipes and the delimiter row are dimmed and header cells use the accent colour.
 - **Undo / Redo:** per open document, from the keyboard (with the focus anywhere in the window) or the Undo / Redo buttons in the editor header. A toolbar command is one step. The history starts empty when a file is opened or reloaded and survives Save; undoing back to the saved text makes the document clean.
-- **Text wrap:** the "Wrap: on / off" switch in the editor header (also in Settings) is one setting for the file editor and the notes / body editors of records. On, long lines wrap at the editor width. Off, lines break only at newlines and the editor scrolls sideways (trackpad, Shift + wheel, and the caret stays in view); wide tables read best this way. It only changes how the text is drawn, never the text. No scroll bar is drawn yet, in either direction.
+- **Text wrap:** the "Wrap: on / off" switch in the editor header (also in Settings) is one setting for the file editor and the notes / body editors of records. On, long lines wrap at the editor width. Off, lines break only at newlines and the editor scrolls sideways (trackpad, Shift + wheel, and the caret stays in view); wide tables read best this way. It only changes how the text is drawn, never the text.
+- **Scroll bars:** every scrolling area (editors, lists, previews, dialogs) shows a thin thumb at its edge whenever its content does not fit, and a second one along the bottom when an editor scrolls sideways. The thumb can be dragged, and a press on the track pages. They come from `rune-kit` (same Rune revision, default features off).
 - **Top bar:** starts after the macOS window buttons (`cx.titlebar_inset()`) and drags the window.
 - **Project tree width:** drag the grip between the tree and the editor, 220 to 560 pt.
 - **Limits:** UTF-8 text up to 2 MB; dot-entries are hidden; CRLF files keep CRLF.
@@ -102,7 +103,7 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 ## Confirmed direction
 
-- Stack: **Rust + Rune**. Rune is the Rust UI framework https://github.com/anomalyco/rune (`dev` branch), pinned in `Cargo.toml` to rev `db60aab` with its `[patch.crates-io]` list.
+- Stack: **Rust + Rune**. Rune is the Rust UI framework https://github.com/anomalyco/rune (`dev` branch), pinned in `Cargo.toml` to rev `db60aab` with its `[patch.crates-io]` list. `rune-kit` from the same revision supplies the scroll bars only.
 - UI: a beautiful **16-bit video game** style interface, drawn with Rune and the Departure Mono pixel font.
 
 ## Desired capabilities (scope)

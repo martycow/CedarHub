@@ -566,6 +566,7 @@ name = "cedarhub"
 version = "0.1.0"
 dependencies = [
  "rune",
+ "rune-kit",
  "rusqlite",
  "serde_json",
  "tempfile",
@@ -2961,6 +2962,17 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=db60aabee07a81cf388500394b7ba930c1611ea2#db60aabee07a81cf388500394b7ba930c1611ea2"
+dependencies = [
+ "icu_normalizer",
+ "rune",
+ "rune-motion",
+ "unicode-segmentation",
 ]
 
 [[package]]

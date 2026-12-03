@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use rune::{Color, Cursor, Cx, Drag, El, ImageFilter, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use super::icons::{self, icon, layered};
@@ -219,7 +220,7 @@ fn tree_panel(s: &State, t: &Theme) -> El {
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text("PROJECT TREE").font(t.body).color(t.title))
             .child(tools))
-        .child(col().key("tree-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(body));
+        .child(col().key("tree-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
 
@@ -311,8 +312,8 @@ fn editor_panel(s: &State, t: &Theme) -> El {
     let field = if live_preview(&doc.name, &doc.edit) { decorated(field, &doc.edit, &doc.rel, t, s) } else { field };
     let tools = s.can_format();
     // Room under the last line, so the floating toolbar never hides it.
-    let viewport = scroll_text(s, col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0))
-        .child(col().w_full().padding(22.0).pb(if tools { 88.0 } else { 22.0 }).child(field));
+    let viewport = scroll_text(s, t, col().key(path_key("editor-scroll", &doc.rel)).w_full().grow(1.0).min_h(0.0)
+        .child(col().w_full().padding(22.0).pb(if tools { 88.0 } else { 22.0 }).child(field)));
     let mut inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(viewport);
     if tools {
         inner = inner.child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
@@ -341,10 +342,22 @@ fn unwrapped(s: &State, field: El) -> El {
     if s.settings.text_wrap { field } else { field.nowrap() }
 }
 
-/// The scroll viewport of an editor: down only while lines wrap, both ways when they run on.
-fn scroll_text(s: &State, viewport: El) -> El {
+/// The scroll viewport of an editor, with its scroll bars: down only while lines wrap, both
+/// ways when they run on.
+fn scroll_text(s: &State, t: &Theme, viewport: El) -> El {
     let viewport = viewport.scroll(ScrollSpec { stick_bottom: false });
-    if s.settings.text_wrap { viewport } else { viewport.scroll_xy() }
+    if s.settings.text_wrap {
+        viewport.scroll_bar_styled(bars(t, true))
+    } else {
+        viewport.scroll_xy().scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal())
+    }
+}
+
+/// The look of every scroll bar: a thin thumb over the edge of its viewport, shown whenever
+/// the content does not fit, brighter under the pointer. `on_paper` picks ink or panel colours.
+fn bars(t: &Theme, on_paper: bool) -> ScrollBarStyle {
+    let (thumb, hover) = if on_paper { (t.ink_muted, t.accent) } else { (t.line_dim, t.muted) };
+    ScrollBarStyle::native(thumb, hover).inside().always_visible().webkit_parts(10.0, 2.0, 4.0).min_thumb(33.0)
 }
 
 /// Undo and Redo for the open document, in the editor header. A press keeps the editor focused.
@@ -746,7 +759,8 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
     // Read-only: these fields have no edit handler.
     let boxed = |key: &str, label: &str, edit: &TextEdit| col().key(format!("{key}-scroll")).w_full().h(264.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45)));
+        .child(text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45)))
+        .scroll_bar_styled(bars(t, true));
     let cancel = |label: &str| button(t, "prompt-cancel", label, false, false).on_press(|s: &mut State| s.prompt_cancel());
     let send = |label: &str| button(t, "ai-send", label, true, false).on_press(|s: &mut State| s.ai_send());
     let mut inner = col().w_full().padding(22.0).gap(11.0)
@@ -932,7 +946,7 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text(heading).font(t.body).color(t.title))
             .child(add))
-        .child(col().key("record-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+        .child(col().key("record-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().key("record-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
 
@@ -1085,8 +1099,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"));
     // Pictures are looked up from the project folder.
     let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
-    let viewport = scroll_text(s, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0))
-        .child(col().w_full().padding(22.0).pb(88.0).child(body));
+    let viewport = scroll_text(s, t, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
+        .child(col().w_full().padding(22.0).pb(88.0).child(body)));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(viewport)
         .child(row().pin(Some(0.0), None, Some(0.0), Some(18.0)).justify_center().child(format_bar(t)));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
@@ -1126,7 +1140,7 @@ fn link_dialog(s: &State, t: &Theme) -> El {
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text("Link to").font(t.heading).color(t.title))
         .child(text("Files: open one in the Files section first, then come back.").font(t.body).color(t.muted))
-        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
     let dialog = col().key("prompt").role("dialog").label("Link to").w(640.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
@@ -1165,7 +1179,7 @@ fn document_list(s: &State, t: &Theme) -> El {
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text("DESIGN DOCUMENTS").font(t.body).color(t.title))
             .child(add))
-        .child(col().key("document-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+        .child(col().key("document-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
 
@@ -1223,7 +1237,7 @@ fn document_panel(s: &State, t: &Theme) -> El {
         .child(dim(has_text, paper_button("document-ai-ideas".to_string(), "AI ideas", "Ask the AI provider for suggestions about this document. You confirm before anything is sent."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)));
     let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
-        .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections))
+        .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections).scroll_bar_styled(bars(t, true)))
         .child(tools);
 
     // The assembled text is read-only: it has no edit handler, and changes are made in the blocks.
@@ -1233,7 +1247,7 @@ fn document_panel(s: &State, t: &Theme) -> El {
     let inner = col().w_full().grow(1.0).min_h(0.0)
         .child(header)
         .child(meta)
-        .child(col().key("document-scroll-preview").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(preview));
+        .child(col().key("document-scroll-preview").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(preview).scroll_bar_styled(bars(t, true)));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
 }
 
@@ -1265,7 +1279,7 @@ fn inbox_list(s: &State, t: &Theme) -> El {
             .child(text("PROPOSALS").font(t.body).color(t.title))
             .child(spacer())
             .child(small_button(t, "inbox-refresh".to_string(), "Refresh", "Read the proposals again").on_press(|s: &mut State| s.refresh_inbox())))
-        .child(col().key("inbox-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+        .child(col().key("inbox-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
 
@@ -1316,7 +1330,7 @@ fn inbox_panel(s: &State, t: &Theme) -> El {
         col().grow(1.0).w(0.0).min_w(0.0).h_full().gap(8.0)
             .child(text(title.to_uppercase()).font(t.small).color(t.ink_muted))
             .child(col().key(format!("{key}-scroll")).w_full().grow(1.0).min_h(0.0).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
-                .scroll(ScrollSpec { stick_bottom: false }).child(decorated(field, edit, Path::new(""), t, s)))
+                .scroll(ScrollSpec { stick_bottom: false }).child(decorated(field, edit, Path::new(""), t, s)).scroll_bar_styled(bars(t, true)))
     };
     let mut texts = row().w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).gap(16.0);
     if let (Action::EditBlock, Some(b)) = (p.action, block) {
@@ -1351,7 +1365,7 @@ fn lens_dialog(s: &State, t: &Theme) -> El {
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text("Apply a lens").font(t.heading).color(t.title))
         .child(text("Adds a section with your lens note to the review.").font(t.body).color(t.muted))
-        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
     let dialog = col().key("prompt").role("dialog").label("Apply a lens").w(640.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
@@ -1380,7 +1394,7 @@ fn section_dialog(s: &State, t: &Theme) -> El {
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text("Add a section").font(t.heading).color(t.title))
         .child(text("The block is added at its newest version.").font(t.body).color(t.muted))
-        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
     let dialog = col().key("prompt").role("dialog").label("Add a section").w(640.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
@@ -1416,12 +1430,12 @@ fn history_dialog(s: &State, t: &Theme) -> El {
     let preview = col().grow(1.0).min_w(0.0).gap(11.0)
         .child(text(picked.map(|v| v.title.clone()).unwrap_or_default()).key("version-title").font(t.body).color(t.title).truncate())
         .child(col().key("version-body").w_full().h(297.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
-            .scroll(ScrollSpec { stick_bottom: false }).child(body));
+            .scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, true)));
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text("Version history").font(t.heading).color(t.title))
         .child(text("Restore fills the editor. Nothing is saved until Save. Times are UTC.").font(t.body).color(t.muted))
         .child(row().w_full().gap(22.0).items_start()
-            .child(col().key("version-scroll").max_h(330.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+            .child(col().key("version-scroll").max_h(330.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
             .child(preview))
         .child(row().w_full().gap(11.0)
             .child(button(t, "prompt-cancel", "Close", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
