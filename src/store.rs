@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 4] = ["
+const MIGRATIONS: [&str; 5] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -151,6 +151,17 @@ CREATE TABLE task_tag (
 ALTER TABLE document ADD COLUMN exported_path TEXT;
 ALTER TABLE document ADD COLUMN exported_hash TEXT;
 ALTER TABLE document ADD COLUMN exported_at TEXT;
+", "
+-- Version 6: requests an MCP client leaves for the running app (generate, move a task, export).
+-- A request does nothing until the user confirms it; `state` is waiting, asked or running.
+CREATE TABLE request (
+    id         TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    args       TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT 'waiting'
+);
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -293,6 +304,31 @@ impl Kind {
 
 pub const TASK_STATUSES: [(&str, &str); 4] = [("backlog", "Backlog"), ("todo", "To do"), ("doing", "Doing"), ("done", "Done")];
 pub const BLOCK_STATUSES: [(&str, &str); 3] = [("draft", "Draft"), ("review", "Review"), ("final", "Final")];
+/// The local date (`YYYY-MM-DD`) and hour of the day, from SQLite's clock.
+pub fn local_clock() -> Option<(String, u32)> {
+    let conn = Connection::open_in_memory().ok()?;
+    conn.query_row("SELECT date('now', 'localtime'), CAST(strftime('%H', 'now', 'localtime') AS INTEGER)", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+}
+
+/// At most this many requests wait at once, each with arguments up to this size.
+pub const MAX_REQUESTS: usize = 20;
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Something an MCP client asks the running app to do, once the user confirms it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: String,
+    pub created_at: String,
+    /// The client's own name; not verified.
+    pub source: String,
+    /// What to do; read by `crate::remote`.
+    pub kind: String,
+    /// The arguments as JSON.
+    pub args: String,
+    /// `waiting` (not shown to the user yet), `asked` or `running`.
+    pub state: String,
+}
+
 pub const PRIORITIES: [(i64, &str); 4] = [(0, "None"), (1, "Low"), (2, "Medium"), (3, "High")];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,6 +598,42 @@ impl Store {
         Ok(id)
     }
 
+    /// The requests that wait for the user's word, oldest first.
+    pub fn requests(&self) -> Result<Vec<Request>> {
+        let mut q = self.conn.prepare("SELECT id, created_at, source, kind, args, state FROM request ORDER BY created_at, id")?;
+        let rows = q.query_map([], |r| Ok(Request { id: r.get(0)?, created_at: r.get(1)?, source: r.get(2)?, kind: r.get(3)?, args: r.get(4)?, state: r.get(5)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores a request for the running app. Nothing else changes: the app asks the user
+    /// before it does anything. Requests older than a day are dropped first.
+    pub fn add_request(&self, source: &str, kind: &str, args: &str) -> Result<String> {
+        if args.len() > MAX_REQUEST_BYTES {
+            return Err(StoreError::Invalid("The text is too long for a request".to_string()));
+        }
+        self.conn.execute("DELETE FROM request WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')", [])?;
+        let waiting: i64 = self.conn.query_row("SELECT count(*) FROM request", [], |r| r.get(0))?;
+        if waiting as usize >= MAX_REQUESTS {
+            return Err(StoreError::Invalid(format!("{MAX_REQUESTS} requests are waiting already; the user has to answer some first")));
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let source: String = source.chars().filter(|c| !c.is_control()).take(80).collect();
+        self.conn.execute(&format!("INSERT INTO request (id, created_at, source, kind, args) VALUES (?1, {NOW}, ?2, ?3, ?4)"), params![id, source.trim(), kind, args])?;
+        Ok(id)
+    }
+
+    /// Marks a request as asked or running, so it is not asked twice.
+    pub fn set_request_state(&self, id: &str, state: &str) -> Result<()> {
+        self.conn.execute("UPDATE request SET state = ?2 WHERE id = ?1", params![id, state])?;
+        Ok(())
+    }
+
+    /// Removes a request: done, refused or failed.
+    pub fn drop_request(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM request WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Removes a proposal without doing what it asks.
     pub fn reject_proposal(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM proposal WHERE id = ?1", params![id])?;
@@ -629,6 +701,16 @@ impl Store {
     /// Today's date where the user is, `YYYY-MM-DD`, for telling overdue tasks.
     pub fn today(&self) -> Result<String> {
         Ok(self.conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
+    }
+
+    /// The local date of a stored UTC time, `YYYY-MM-DD`.
+    pub fn local_date(&self, stamp: &str) -> Result<String> {
+        Ok(self.conn.query_row("SELECT coalesce(date(?1, 'localtime'), '')", [stamp], |r| r.get(0))?)
+    }
+
+    /// The local date `days` days from today, `YYYY-MM-DD`.
+    pub fn date_after(&self, days: i64) -> Result<String> {
+        Ok(self.conn.query_row("SELECT date('now', 'localtime', ?1)", [format!("{days:+} days")], |r| r.get(0))?)
     }
 
     /// All tags in use, by name, with the number of tasks that carry each.

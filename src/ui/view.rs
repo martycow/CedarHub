@@ -181,7 +181,7 @@ fn move_dialog(s: &State, t: &Theme, rel: &std::path::Path) -> El {
         .child(text("Pick the folder it goes into. Nothing is replaced; links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(col().key("move-scroll").w_full().max_h(396.0).padding(4.0).border(2.0, t.line_dim).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
-    let dialog = col().key("prompt").role("dialog").label("Move file").w(660.0)
+    let dialog = col().key("prompt").role("dialog").label("Move file").w(660.0).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -842,7 +842,7 @@ fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
         .child(button(t, "prompt-cancel", "Cancel", false, false).on_press(|s: &mut State| s.prompt_cancel()))
         .child(spacer())
         .child(button(t, "name-ok", action, true, false).on_press_tx(|s: &mut State, tx| s.name_submit(tx))));
-    let dialog = col().key("prompt").role("dialog").label(title).w(560.0)
+    let dialog = col().key("prompt").role("dialog").label(title).w(560.0).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -990,7 +990,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
         .child(text(title).font(t.heading).color(t.title))
         .child(text(body).key("prompt-body").font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(buttons.w_full());
-    let dialog = col().key("prompt").role("alertdialog").label(title).w(560.0)
+    let dialog = col().key("prompt").role("alertdialog").label(title).w(560.0).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1130,7 +1130,7 @@ fn batch_dialog(s: &State, t: &Theme, count: usize) -> El {
             .child(button(t, "prompt-cancel", "Cancel", false, false).on_press(|s: &mut State| s.prompt_cancel()))
             .child(spacer())
             .child(button(t, "batch-ok", "Rename", true, false).disabled(preview.is_err()).opacity(if preview.is_err() { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.batch_rename_confirm())));
-    let dialog = col().key("prompt").role("dialog").label("Rename files").w(660.0)
+    let dialog = col().key("prompt").role("dialog").label("Rename files").w(660.0).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1157,6 +1157,44 @@ fn media_key_row(s: &State, t: &Theme, key: crate::app::MediaKey) -> El {
             .child(in_box(t, field).grow(1.0))
             .child(button(t, &format!("{id}-save"), "Save key", false, false).on_press(move |s: &mut State| s.save_media_key(key)))
             .child(button(t, &format!("{id}-remove"), "Remove", false, false).on_press(move |s: &mut State| s.remove_media_key(key))))
+}
+
+/// Settings: the Telegram bot's switch, token, state and the chat it is tied to.
+fn telegram_settings(s: &State, t: &Theme) -> El {
+    use crate::app::BotState;
+    let on = s.settings.telegram;
+    let (state, color) = match &s.tg_state {
+        BotState::Off => ("Off. Nothing is read or sent.".to_string(), t.muted),
+        BotState::Connecting => ("Asking Telegram who the bot is...".to_string(), t.muted),
+        BotState::On(name) => (format!("On: reading messages to @{name} while CedarHub runs."), t.title),
+        BotState::Failed(e) => (e.clone(), t.accent),
+    };
+    let mut out = col().w_full().gap(16.0)
+        .child(row().w_full().gap(11.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text("Bot").font(t.body).color(t.text)))
+            .child(el().key("telegram-toggle").role("switch").label("Telegram bot").checked(on).focusable(true)
+                .h(33.0).px(11.0).center().border(2.0, if on { t.muted } else { t.line_dim }).fill(if on { t.selected } else { t.bar })
+                .focus_ring(2.0, 2.0, t.focus)
+                .child(text(if on { "On" } else { "Off" }).font(t.body).color(if on { t.text } else { t.muted }))
+                .on_press(|s: &mut State| s.toggle_telegram())))
+        .child(media_key_row(s, t, crate::app::MediaKey::Telegram))
+        .child(text(state).key("telegram-state").font(t.body).color(color).w_full().wrap_anywhere());
+    if s.settings.telegram_chat != 0 {
+        out = out.child(row().w_full().gap(11.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text(format!("Tied to chat {}", s.settings.telegram_chat)).key("telegram-chat").font(t.body).color(t.text).truncate()))
+            .child(button(t, "telegram-unpair", "Untie", false, false).on_press(|s: &mut State| s.tg_unpair())));
+    } else if let BotState::On(name) = &s.tg_state {
+        out = out.child(text(format!("No chat is tied yet. Open @{name} in Telegram and send it this code: {}", s.tg_code)).key("telegram-code").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
+    }
+    let summary = s.settings.telegram_summary;
+    out.child(row().w_full().gap(11.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text(format!("Day's summary after {}:00", State::SUMMARY_HOUR)).font(t.body).color(t.text).truncate()))
+            .child(el().key("telegram-summary").role("switch").label("Evening summary").checked(summary).focusable(true)
+                .h(33.0).px(11.0).center().border(2.0, if summary { t.muted } else { t.line_dim }).fill(if summary { t.selected } else { t.bar })
+                .focus_ring(2.0, 2.0, t.focus)
+                .child(text(if summary { "On" } else { "Off" }).font(t.body).color(if summary { t.text } else { t.muted }))
+                .on_press(|s: &mut State| s.toggle_tg_summary())))
+        .child(text(format!("The bot answers one chat only. A message to it waits in the Inbox as a proposal (/block Title for a design block). It tells that chat when a generation finishes and when an MCP client leaves something in the Inbox. A request from an MCP client (generate, move a task, export to Unity) is asked there with buttons and done only after Do it; a generated picture or sound is sent to that chat with Save, Retry and Discard. The summary holds task titles. The token is kept in {}.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap_anywhere())
 }
 
 /// Settings: the keys of the media providers and the commands of the Blender and Unity servers.
@@ -1516,7 +1554,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                     .child(button(t, "ai-keep", keep, true, false).on_press(|s: &mut State| s.ai_keep())))
         }
     };
-    let dialog = col().key("prompt").role("dialog").label(job.ask.mode.title()).w(770.0)
+    let dialog = col().key("prompt").role("dialog").label(job.ask.mode.title()).w(770.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1553,11 +1591,14 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(wrap_toggle(s, t, false)))
         .child(stepper(t, "h1", "Heading 1 size", s.settings.h1_steps, H1_STEPS, 1))
         .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2));
-    let body = row().w_full().gap(22.0).pr(16.0).items_start()
-        .child(col().w(520.0).gap(22.0)
+    // Two columns, or one under the other when the window is narrow.
+    let narrow = t.window.0 < 1150.0;
+    let body = if narrow { col() } else { row().items_start() }.w_full().gap(22.0).pr(16.0)
+        .child(if narrow { col().w_full() } else { col().w(520.0) }.gap(22.0)
             .child(card("settings-appearance", "Appearance", "How the window looks", appearance))
-            .child(card("settings-editor", "Editor", "Texts and Markdown", editor)))
-        .child(col().grow(1.0).min_w(0.0).gap(22.0)
+            .child(card("settings-editor", "Editor", "Texts and Markdown", editor))
+            .child(card("settings-telegram", "Telegram bot", "Notes and news", telegram_settings(s, t))))
+        .child(if narrow { col().w_full() } else { col().grow(1.0).min_w(0.0) }.gap(22.0)
             .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
             .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t))));
     // The cards can grow past the window, so they scroll between the title and Close.
@@ -1569,7 +1610,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .child(col().key("settings-scroll").w_full().max_h(704.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(spacer())
             .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
-    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(1320.0)
+    let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(1320.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1666,7 +1707,7 @@ fn unity_dialog(s: &State, t: &Theme) -> El {
                     .child(button(t, "unity-back", "Back to the tools", true, false).autofocus().on_press(|s: &mut State| s.unity_back())));
         }
     }
-    let dialog = col().key("prompt").role("dialog").label("Unity editor").w(1100.0)
+    let dialog = col().key("prompt").role("dialog").label("Unity editor").w(1100.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1725,7 +1766,7 @@ fn presets_dialog(s: &State, t: &Theme) -> El {
     let label = if new == 0 { "Nothing to add".to_string() } else { format!("Add {new} blocks") };
     inner = inner.child(buttons.child(spacer())
         .child(button(t, "preset-add", &label, true, false).disabled(new == 0).opacity(if new == 0 { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.preset_apply())));
-    let dialog = col().key("prompt").role("dialog").label("Block presets").w(990.0)
+    let dialog = col().key("prompt").role("dialog").label("Block presets").w(990.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -2128,7 +2169,7 @@ fn link_dialog(s: &State, t: &Theme) -> El {
         .child(text("Files: open one in the Files section first, then come back.").font(t.body).color(t.muted))
         .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
-    let dialog = col().key("prompt").role("dialog").label("Link to").w(640.0)
+    let dialog = col().key("prompt").role("dialog").label("Link to").w(640.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -2732,7 +2773,7 @@ fn section_dialog(s: &State, t: &Theme) -> El {
         .child(text("The block is added at its newest version.").font(t.body).color(t.muted).w_full().wrap_anywhere())
         .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
-    let dialog = col().key("prompt").role("dialog").label("Add a section").w(640.0)
+    let dialog = col().key("prompt").role("dialog").label("Add a section").w(640.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -2777,7 +2818,7 @@ fn history_dialog(s: &State, t: &Theme) -> El {
             .child(button(t, "prompt-cancel", "Close", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
             .child(spacer())
             .child(button(t, "version-restore", "Restore", true, false).disabled(current).opacity(if current { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.restore_version())));
-    let dialog = col().key("prompt").role("dialog").label("Version history").w(924.0)
+    let dialog = col().key("prompt").role("dialog").label("Version history").w(924.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)

@@ -22,6 +22,8 @@ pub mod presets;
 pub mod stats;
 pub mod unity;
 pub mod store;
+pub mod remote;
+pub mod telegram;
 pub mod ui;
 pub mod workspace;
 
@@ -31,6 +33,42 @@ use app::{Intent, State};
 
 /// Logical window size; the OS window scale (1 or 2 on macOS) maps it to device pixels.
 pub const WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
+
+/// The window, the corner it moves to and the width it is growing to.
+type Placing = (rune::WindowHandle, (f64, f64), u32);
+
+thread_local! {
+    /// Set from the first frame until the system reports the new width.
+    static HALF_SCREEN: std::cell::RefCell<Option<Placing>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sizes the window to the left half of the work area of its display (the screen without the
+/// menu bar and the Dock). Where the system does not say where the display is, the window
+/// keeps [`WINDOW_SIZE`]. The move to the corner follows in [`half_screen_placed`]: a move
+/// asked for together with the resize is undone by it.
+fn half_screen(window: &rune::WindowHandle) {
+    let Some(display) = window.display() else { return };
+    let ((x, y), (w, h)) = display.work_area();
+    let scale = display.scale.max(1.0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let width = (f64::from(w) / scale / 2.0).floor();
+    HALF_SCREEN.with(|slot| *slot.borrow_mut() = Some((window.clone(), (f64::from(x) / scale, f64::from(y) / scale), (width * scale) as u32)));
+    window.resize_instant((width as f32, (f64::from(h) / scale).floor() as f32));
+}
+
+/// Moves the window into the corner once it has its half-screen width. Runs once.
+fn half_screen_placed(placement: &rune::WindowPlacement) {
+    HALF_SCREEN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(_, _, width)| placement.content_size.0.abs_diff(*width) <= 2)
+            && let Some((window, corner, _)) = slot.take()
+        {
+            window.set_logical_position(corner);
+        }
+    });
+}
 
 /// The version and the commit this build was made from, such as `0.1.0 (54b7f44 2026-12-04)`.
 /// A `+` after the commit marks a build with uncommitted changes.
@@ -251,9 +289,13 @@ pub fn build() -> App<State> {
         poll: Some(|s, _, _| s.poll()),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
-    // The window opens filling the screen; WINDOW_SIZE is what un-maximizing returns to.
+    // The window opens on the left half of its screen (user request 2026-12-04).
     App::new(spec)
-        .maximized(true)
+        .on_ready(half_screen)
+        .on_placement(|_, placement, _| {
+            half_screen_placed(&placement);
+            false
+        })
         .on_key_capture(ui::view::on_key_capture)
         .on_close_request(|s, tx| {
             if s.dirty() {

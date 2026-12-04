@@ -1,7 +1,7 @@
 //! Application state and actions. Views only read this state and call these actions.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use crate::settings::{H1_STEPS, H2_STEPS, Settings, Smoothing, TREE_WIDTH};
 use crate::document;
 use crate::media;
 use crate::model::{self, Mesh};
+use crate::telegram::{self, Call};
 use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Tag, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, MAX_MODEL_BYTES, Root};
 
@@ -395,15 +396,40 @@ impl GenJob {
     }
 }
 
+/// A confirmed MCP request on its way: first the prompt is written (pictures), then generated.
+#[derive(Clone, Debug)]
+struct RemoteJob {
+    id: String,
+    job: crate::remote::Job,
+    /// The prompt and the "leave out" text, once written; a retry starts with them.
+    prompt: Option<(String, String)>,
+    /// One more result of a job done before: a single file, with the prompt it had.
+    retry: bool,
+}
+
+/// What a finished request made, shown in the chat with Save, Retry and Discard.
+#[derive(Clone, Debug)]
+pub struct RemoteResult {
+    pub id: String,
+    job: crate::remote::Job,
+    prompt: (String, String),
+    /// One entry per file sent; `None` once it is saved or discarded.
+    pub files: Vec<Option<Vec<u8>>>,
+}
+
 /// A key of a media provider, kept in the credential store and set in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKey {
     Sound,
     Leonardo,
+    /// The token of the Telegram bot; shown in its own Settings card.
+    Telegram,
 }
 
 impl MediaKey {
+    /// The keys of the generation providers.
     pub const ALL: [MediaKey; 2] = [MediaKey::Sound, MediaKey::Leonardo];
+    const EVERY: [MediaKey; 3] = [MediaKey::Sound, MediaKey::Leonardo, MediaKey::Telegram];
 
     pub fn index(self) -> usize {
         self as usize
@@ -413,6 +439,7 @@ impl MediaKey {
         match self {
             MediaKey::Sound => crate::generate::ELEVENLABS_SERVICE,
             MediaKey::Leonardo => crate::leonardo::SERVICE,
+            MediaKey::Telegram => telegram::SERVICE,
         }
     }
 
@@ -421,6 +448,7 @@ impl MediaKey {
         match self {
             MediaKey::Sound => "sound-key",
             MediaKey::Leonardo => "leonardo-key",
+            MediaKey::Telegram => "telegram-token",
         }
     }
 
@@ -428,8 +456,19 @@ impl MediaKey {
         match self {
             MediaKey::Sound => "Sound generation key (ElevenLabs)",
             MediaKey::Leonardo => "Concept art key (Leonardo API)",
+            MediaKey::Telegram => "Bot token (from @BotFather)",
         }
     }
+}
+
+/// Where the Telegram bot stands, as Settings shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotState {
+    Off,
+    Connecting,
+    /// Reading messages; the bot's user name.
+    On(String),
+    Failed(String),
 }
 
 /// One [`MediaKey`] as Settings shows it.
@@ -646,7 +685,35 @@ pub struct State {
     /// Imports a model into the running Blender; tests put a stand-in here.
     pub to_blender_runner: fn(&str, &Path) -> Result<String, String>,
     /// The media provider keys, by [`MediaKey::index`].
-    pub media_keys: [MediaKeySlot; 2],
+    pub media_keys: [MediaKeySlot; 3],
+    /// Reaches Telegram; tests put a stand-in here.
+    pub tg_runner: telegram::Runner,
+    pub tg_state: BotState,
+    /// The code that ties the bot to a chat, shown in Settings while no chat is tied. New for
+    /// every run, and never stored.
+    pub tg_code: String,
+    tg_me: Latest<Result<telegram::Reply, String>>,
+    tg_poll: Latest<Result<telegram::Reply, String>>,
+    tg_send: Latest<Result<telegram::Reply, String>>,
+    /// Messages waiting to go out, one request at a time.
+    tg_outbox: VecDeque<Call>,
+    tg_sending: bool,
+    tg_offset: i64,
+    tg_fails: u64,
+    /// Wrong codes since the code was made; after a few the code is replaced.
+    tg_wrong: u8,
+    /// The proposals the bot has seen, so that only new ones are announced.
+    tg_known: BTreeSet<String>,
+    /// The local date and hour; tests put a clock of their own here.
+    pub clock: fn() -> Option<(String, u32)>,
+    /// MCP requests the user confirmed in Telegram: the one being done, and those after it.
+    remote_job: Option<RemoteJob>,
+    remote_queue: VecDeque<RemoteJob>,
+    remote_ai: Latest<Result<String, String>>,
+    remote_gen: Latest<Result<Vec<Vec<u8>>, String>>,
+    /// Results sent to the chat that wait for Save or Discard. In memory only: closing
+    /// CedarHub discards them.
+    pub remote_results: Vec<RemoteResult>,
     /// The Blender command, when one is installed. Tests put a stand-in here.
     pub blender: Option<PathBuf>,
     /// The model Blender is converting for the viewer now.
@@ -774,7 +841,25 @@ impl State {
             to_blender_busy: None,
             to_blender_reply: Latest::default(),
             to_blender_runner: crate::blender::import_into_scene,
-            media_keys: [MediaKeySlot::new(), MediaKeySlot::new()],
+            media_keys: [MediaKeySlot::new(), MediaKeySlot::new(), MediaKeySlot::new()],
+            tg_runner: telegram::run,
+            tg_state: BotState::Off,
+            tg_code: telegram::pairing_code(),
+            tg_me: Latest::default(),
+            tg_poll: Latest::default(),
+            tg_send: Latest::default(),
+            tg_outbox: VecDeque::new(),
+            tg_sending: false,
+            tg_offset: 0,
+            tg_fails: 0,
+            tg_wrong: 0,
+            tg_known: BTreeSet::new(),
+            clock: crate::store::local_clock,
+            remote_job: None,
+            remote_queue: VecDeque::new(),
+            remote_ai: Latest::default(),
+            remote_gen: Latest::default(),
+            remote_results: Vec::new(),
             blender: crate::blender::find(),
             blender_busy: None,
             blender_reply: Latest::default(),
@@ -2673,7 +2758,12 @@ impl State {
         self.models_reply.set_waker(waker.clone());
         self.unity_tools_reply.set_waker(waker.clone());
         self.unity_call_reply.set_waker(waker.clone());
+        self.tg_me.set_waker(waker.clone());
+        self.tg_poll.set_waker(waker.clone());
+        self.tg_send.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
+        // The bot starts with the app when it was left on.
+        self.tg_sync();
     }
 
     /// Lands the answers of background work; true when one arrived.
@@ -2747,12 +2837,20 @@ impl State {
             }
             changed = true;
         }
-        for slot in &mut self.media_keys {
+        let mut token_changed = false;
+        for (i, slot) in self.media_keys.iter_mut().enumerate() {
             if let Some(state) = slot.reply.take() {
+                // A token saved or removed while the bot is not reading: try again with it.
+                token_changed |= i == MediaKey::Telegram.index() && state != slot.state;
                 slot.state = state;
                 changed = true;
             }
         }
+        if token_changed && !matches!(self.tg_state, BotState::On(_)) {
+            self.tg_restart();
+        }
+        changed |= self.tg_poll_replies();
+        changed |= self.remote_replies();
         if let Some(reply) = self.gen_reply.take() {
             let pictures = self.gen_job.as_ref().is_some_and(|j| j.what == crate::generate::What::Image);
             // Every picture is decoded before any is shown: a reply that is not a picture fails whole.
@@ -2770,14 +2868,21 @@ impl State {
                 }).collect()
             });
             if let Some(job) = self.gen_job.as_mut().filter(|j| j.stage == GenStage::Waiting) {
-                match results {
-                    Err(e) => job.stage = GenStage::Failed(e),
+                let what = job.what.label().to_lowercase();
+                let said = match results {
+                    Err(e) => {
+                        let said = format!("CedarHub: the {what} generation failed. {e}");
+                        job.stage = GenStage::Failed(e);
+                        said
+                    }
                     Ok(results) => {
                         job.results = results;
                         job.shown = 0;
                         job.stage = GenStage::Done;
+                        format!("CedarHub: the {what} is ready ({} result(s)). Look at it in the Generate tab; nothing is saved yet.", job.results.len())
                     }
-                }
+                };
+                self.tg_notify(said);
             }
             changed = true;
         }
@@ -2878,7 +2983,7 @@ impl State {
     pub fn open_settings(&mut self) {
         self.settings_open = true;
         self.load_ai_fields();
-        for key in MediaKey::ALL {
+        for key in MediaKey::EVERY {
             self.media_keys[key.index()].edit = TextEdit::new("").secure();
             self.media_key_request(key, KeyOp::Check);
         }
@@ -3353,6 +3458,551 @@ impl State {
             self.open_media(&first, tx);
             self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {GENERATED_DIR}", saved.len()) }));
         }
+    }
+
+    // ── Telegram bot: notifications out, quick capture in ──────────────────────────────────
+
+    /// Settings: switches the bot on or off. Off stops reading at once.
+    pub fn toggle_telegram(&mut self) {
+        self.settings.telegram = !self.settings.telegram;
+        self.persist_settings();
+        self.tg_restart();
+    }
+
+    /// Settings: forgets the chat the bot is tied to. A new code is needed to tie one again.
+    pub fn tg_unpair(&mut self) {
+        self.settings.telegram_chat = 0;
+        self.tg_code = telegram::pairing_code();
+        self.persist_settings();
+    }
+
+    fn tg_restart(&mut self) {
+        self.tg_me.cancel();
+        self.tg_poll.cancel();
+        self.tg_state = BotState::Off;
+        self.tg_sync();
+    }
+
+    /// Starts the bot when it is switched on and not running: first asks Telegram who the bot
+    /// is (which checks the token), then reads messages for as long as CedarHub runs.
+    fn tg_sync(&mut self) {
+        if !self.settings.telegram || self.tg_state != BotState::Off {
+            return;
+        }
+        self.tg_state = BotState::Connecting;
+        self.tg_fails = 0;
+        let runner = self.tg_runner;
+        self.tg_me.request(self.keys.clone(), move |keys| runner(&Call::Me, &keys));
+    }
+
+    fn tg_next_poll(&mut self) {
+        let runner = self.tg_runner;
+        // After a failure the next try waits, longer each time, up to a minute.
+        let call = Call::Updates { offset: self.tg_offset, wait: (self.tg_fails * 5).min(60) };
+        self.tg_poll.request((call, self.keys.clone()), move |(call, keys)| runner(&call, &keys));
+    }
+
+    /// Takes what came back from Telegram. Returns whether anything changed on screen.
+    fn tg_poll_replies(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(reply) = self.tg_me.take() {
+            changed = true;
+            match reply {
+                Ok(telegram::Reply::Me(name)) if self.settings.telegram => {
+                    self.tg_state = BotState::On(name);
+                    // What waits in the Inbox now is not news.
+                    self.tg_known = self.tg_proposal_ids().unwrap_or_default();
+                    self.tg_next_poll();
+                }
+                Ok(_) => {}
+                Err(e) => self.tg_state = BotState::Failed(e),
+            }
+        }
+        if let Some(reply) = self.tg_poll.take() {
+            changed = true;
+            if !self.settings.telegram {
+                return changed;
+            }
+            match reply {
+                Ok(telegram::Reply::Updates(updates)) => {
+                    self.tg_fails = 0;
+                    if let BotState::Failed(_) = self.tg_state {
+                        self.tg_state = BotState::Connecting;
+                        let runner = self.tg_runner;
+                        self.tg_me.request(self.keys.clone(), move |keys| runner(&Call::Me, &keys));
+                        return changed;
+                    }
+                    for update in updates {
+                        self.tg_offset = self.tg_offset.max(update.id + 1);
+                        self.tg_message(update);
+                    }
+                    self.tg_announce_inbox();
+                    self.tg_requests();
+                    self.tg_evening();
+                    self.tg_next_poll();
+                }
+                Ok(_) => self.tg_next_poll(),
+                Err(e) => {
+                    // A token Telegram refuses is not tried again until it is changed.
+                    let stop = e.starts_with("No bot token") || e.contains("does not accept the bot token");
+                    self.tg_state = BotState::Failed(e);
+                    if !stop {
+                        self.tg_fails += 1;
+                        self.tg_next_poll();
+                    }
+                }
+            }
+        }
+        if let Some(reply) = self.tg_send.take() {
+            self.tg_sending = false;
+            if let Err(e) = reply {
+                self.error(format!("Telegram: {e}"));
+                changed = true;
+            }
+            self.tg_pump();
+        }
+        changed
+    }
+
+    /// One message that came to the bot. Only the tied chat is listened to; before one is
+    /// tied, only the code from Settings is, and anything else gets no answer at all.
+    fn tg_message(&mut self, update: telegram::Update) {
+        if !update.private || update.chat == 0 {
+            return;
+        }
+        if let Some(press) = update.pressed.clone() {
+            // A button exists only in the tied chat; a press from anywhere else is passed over.
+            if self.settings.telegram_chat != 0 && update.chat == self.settings.telegram_chat {
+                self.tg_send_call(Call::Pressed { press });
+                self.remote_press(&update.text);
+            }
+            return;
+        }
+        let incoming = telegram::read(&update.text);
+        if self.settings.telegram_chat == 0 {
+            let code = match &incoming {
+                telegram::Incoming::Help(code) => code.as_str(),
+                _ => update.text.trim(),
+            };
+            if code == self.tg_code {
+                self.settings.telegram_chat = update.chat;
+                self.persist_settings();
+                self.tg_say(update.chat, format!("This chat is tied to CedarHub now.\n\n{}", telegram::HELP));
+                self.notice = Some(Notice::Info("The Telegram bot is tied to your chat".to_string()));
+            } else {
+                // A stranger guessing gets a few tries per code, and no answer.
+                self.tg_wrong += 1;
+                if self.tg_wrong >= 5 {
+                    (self.tg_code, self.tg_wrong) = (telegram::pairing_code(), 0);
+                }
+            }
+            return;
+        }
+        if update.chat != self.settings.telegram_chat {
+            return;
+        }
+        let (action, title, body) = match incoming {
+            telegram::Incoming::Help(_) => return self.tg_say(update.chat, telegram::HELP.to_string()),
+            telegram::Incoming::Nothing => return self.tg_say(update.chat, "Nothing to keep: send a text, or /help.".to_string()),
+            telegram::Incoming::Task { title, body } => (Action::NewTask, title, body),
+            telegram::Incoming::Block { title, body } => (Action::NewBlock, title, body),
+        };
+        if self.root.is_none() {
+            return self.tg_say(update.chat, "CedarHub has no project folder open, so there is no Inbox to put this in.".to_string());
+        }
+        let source = if update.from.is_empty() { "Telegram".to_string() } else { format!("Telegram ({})", update.from) };
+        // A proposal only: it is a task or a block once it is applied in the Inbox.
+        let Some(store) = self.store_for_write() else {
+            return self.tg_say(update.chat, "CedarHub could not open the project database.".to_string());
+        };
+        let said = match store.add_proposal(&source, action, None, &title, &body, "Sent to the CedarHub bot.") {
+            Ok(id) => {
+                self.tg_known.insert(id);
+                format!("In the Inbox as a {} proposal: {title}", if action == Action::NewTask { "task" } else { "block" })
+            }
+            Err(e) => format!("Not kept: {e}"),
+        };
+        self.reload_records();
+        self.tg_say(update.chat, said);
+    }
+
+    fn tg_proposal_ids(&self) -> Option<BTreeSet<String>> {
+        let store = Store::open_existing(self.root.as_ref()?).ok()??;
+        Some(store.proposals().ok()?.into_iter().map(|p| p.id).collect())
+    }
+
+    /// Tells the tied chat about proposals that reached the Inbox from outside (an MCP client)
+    /// since the last look, and shows them in the Inbox count.
+    fn tg_announce_inbox(&mut self) {
+        let Some(ids) = self.tg_proposal_ids() else { return };
+        if ids.iter().all(|id| self.tg_known.contains(id)) {
+            self.tg_known = ids;
+            return;
+        }
+        self.reload_records();
+        let fresh: Vec<String> = self.proposals.iter().filter(|p| !self.tg_known.contains(&p.id))
+            // What the user asked for inside CedarHub is not news to them.
+            .filter(|p| !p.source.starts_with("CedarHub AI") && !p.source.starts_with("Telegram"))
+            .map(|p| format!("{}: {}", p.source, p.title)).collect();
+        self.tg_known = ids;
+        if !fresh.is_empty() {
+            self.tg_notify(format!("CedarHub: new in the Inbox\n{}", fresh.join("\n")));
+        }
+    }
+
+    /// Sends `text` to the tied chat, when the bot is on and a chat is tied.
+    pub fn tg_notify(&mut self, text: String) {
+        if self.settings.telegram && self.settings.telegram_chat != 0 && matches!(self.tg_state, BotState::On(_)) {
+            self.tg_say(self.settings.telegram_chat, text);
+        }
+    }
+
+    fn tg_say(&mut self, chat: i64, text: String) {
+        self.tg_send_call(Call::Send { chat, text });
+    }
+
+    fn tg_send_call(&mut self, call: Call) {
+        self.tg_outbox.push_back(call);
+        self.tg_pump();
+    }
+
+    /// Settings: the evening summary on or off.
+    pub fn toggle_tg_summary(&mut self) {
+        self.settings.telegram_summary = !self.settings.telegram_summary;
+        self.persist_settings();
+    }
+
+    /// The hour of the day from which the summary goes out.
+    pub const SUMMARY_HOUR: u32 = 20;
+
+    /// Sends the day's summary to the tied chat, once a day after [`Self::SUMMARY_HOUR`],
+    /// when it is switched on and CedarHub is running then.
+    fn tg_evening(&mut self) {
+        if !self.settings.telegram_summary || self.settings.telegram_chat == 0 {
+            return;
+        }
+        let Some((day, hour)) = (self.clock)() else { return };
+        if hour < Self::SUMMARY_HOUR || self.settings.telegram_summary_day == day {
+            return;
+        }
+        let Some(summary) = self.root.as_ref().and_then(|root| crate::mcp::daily_summary(root).ok()) else { return };
+        self.settings.telegram_summary_day = day;
+        self.persist_settings();
+        self.tg_notify(summary);
+    }
+
+    // ── Requests from MCP clients, confirmed in Telegram ───────────────────────────────────
+
+    /// Who is reached, and what it costs, when a spending job is done: shown in the question.
+    fn remote_costs(&self, job: &crate::remote::Job) -> String {
+        use crate::remote::Job;
+        let provider = self.settings.ai_provider;
+        let writer = format!("{} ({})", provider.label(), self.remote_ask(String::new(), Vec::new()).destination());
+        let painter = crate::leonardo::MODELS[crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0)].label;
+        match job {
+            Job::Sound { .. } => "The description goes to ElevenLabs and costs credits of your key.".to_string(),
+            Job::Concept { refs, .. } => format!(
+                "The prompt is written by {writer}{}. The picture is drawn by Leonardo ({painter}) and costs credits of your key.",
+                match (refs.is_empty(), provider) {
+                    (true, _) => "",
+                    (false, Provider::ClaudeCode) => "; the reference pictures are not sent, the claude command takes none",
+                    (false, _) => ", which gets the reference pictures too",
+                },
+            ),
+            Job::Variations { .. } => format!("The picture goes to {writer}, which describes it as a prompt. Leonardo ({painter}) draws {} pictures and takes credits of your key.", crate::remote::VARIATIONS),
+            _ => String::new(),
+        }
+    }
+
+    /// The request to the AI provider of Settings that writes a picture prompt.
+    fn remote_ask(&self, text: String, images: Vec<ai::Picture>) -> Ask {
+        let provider = self.settings.ai_provider;
+        Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Prompt, text, images }
+    }
+
+    /// Puts the requests MCP clients left since the last look to the user, in the tied chat.
+    /// A request stays untouched while the bot is off or no chat is tied.
+    fn tg_requests(&mut self) {
+        let chat = self.settings.telegram_chat;
+        if !self.settings.telegram || chat == 0 || !matches!(self.tg_state, BotState::On(_)) {
+            return;
+        }
+        let Some(store) = self.root.as_ref().and_then(|root| Store::open_existing(root).ok().flatten()) else { return };
+        for request in store.requests().unwrap_or_default() {
+            let job = crate::remote::Job::parse(&request.kind, &request.args);
+            match (request.state.as_str(), job) {
+                ("waiting", Some(job)) => {
+                    let press = |yes| crate::remote::Press::Request { id: request.id.clone(), yes }.data();
+                    let buttons = vec![("Do it".to_string(), press(true)), ("Drop".to_string(), press(false))];
+                    if store.set_request_state(&request.id, "asked").is_ok() {
+                        self.tg_send_call(Call::Ask { chat, text: job.question(&request.source, &self.remote_costs(&job)), buttons });
+                    }
+                }
+                // Confirmed in an earlier run and never finished: not picked up again unasked.
+                ("running", _) if self.remote_job.as_ref().is_none_or(|j| j.id != request.id) && self.remote_queue.iter().all(|j| j.id != request.id) => {
+                    let _ = store.drop_request(&request.id);
+                }
+                (_, None) => {
+                    let _ = store.drop_request(&request.id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A button under a bot message was pressed in the tied chat.
+    fn remote_press(&mut self, data: &str) {
+        use crate::remote::{Job, Press, Verb};
+        let chat = self.settings.telegram_chat;
+        match Press::parse(data) {
+            Some(Press::Request { id, yes }) => {
+                let Some(store) = self.root.as_ref().and_then(|root| Store::open_existing(root).ok().flatten()) else {
+                    return self.tg_say(chat, "CedarHub could not open the project database.".to_string());
+                };
+                let found = store.requests().unwrap_or_default().into_iter().find(|r| r.id == id && r.state == "asked");
+                let Some((request, job)) = found.and_then(|r| Job::parse(&r.kind, &r.args).map(|job| (r, job))) else {
+                    return self.tg_say(chat, "That request is gone: it was answered already, or is over a day old.".to_string());
+                };
+                if !yes {
+                    let _ = store.drop_request(&request.id);
+                    return self.tg_say(chat, "Dropped. Nothing was done.".to_string());
+                }
+                if job.spends() {
+                    let _ = store.set_request_state(&request.id, "running");
+                    self.tg_say(chat, if self.remote_job.is_some() { "Queued after the one in work.".to_string() } else { "Working on it.".to_string() });
+                    self.remote_queue.push_back(RemoteJob { id: request.id, job, prompt: None, retry: false });
+                    return self.remote_next();
+                }
+                let _ = store.drop_request(&request.id);
+                drop(store);
+                let said = self.remote_do(&job);
+                self.tg_say(chat, said);
+            }
+            Some(Press::Result { id, index, verb }) => {
+                let Some(at) = self.remote_results.iter().position(|r| r.id == id) else {
+                    return self.tg_say(chat, "That result is gone: CedarHub was closed since, or it was answered already.".to_string());
+                };
+                let Some(bytes) = self.remote_results[at].files.get_mut(index).and_then(Option::take) else {
+                    return self.tg_say(chat, "That one was answered already.".to_string());
+                };
+                let result = self.remote_results[at].clone();
+                if result.files.iter().all(Option::is_none) {
+                    self.remote_results.remove(at);
+                }
+                match verb {
+                    Verb::Discard => self.tg_say(chat, "Discarded.".to_string()),
+                    Verb::Save => {
+                        let said = self.remote_save(&result, &bytes);
+                        self.tg_say(chat, said);
+                    }
+                    Verb::Retry => {
+                        // One more of the same; the press is the user's word for the cost.
+                        self.tg_say(chat, "Trying once more with the same prompt.".to_string());
+                        self.remote_queue.push_back(RemoteJob { id: uuid::Uuid::now_v7().to_string(), job: result.job, prompt: Some(result.prompt), retry: true });
+                        self.remote_next();
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Does a confirmed request that changes the project and costs nothing. Returns what to
+    /// tell the user.
+    fn remote_do(&mut self, job: &crate::remote::Job) -> String {
+        use crate::remote::Job;
+        match job {
+            Job::MoveTask { task, title, status } => {
+                // The request came out of the project database, so there is one to open.
+                self.store_for_write();
+                self.reload_records();
+                if self.task_draft.as_ref().is_some_and(|d| &d.id == task && d.dirty()) {
+                    return format!("Not moved: \"{title}\" is open in CedarHub with unsaved edits.");
+                }
+                if !self.tasks.iter().any(|t| &t.id == task) {
+                    return format!("Not moved: the task \"{title}\" is gone.");
+                }
+                self.set_status(Kind::Task, task, status);
+                match self.tasks.iter().find(|t| &t.id == task) {
+                    Some(t) if &t.status == status => format!("Moved \"{}\" to {status}.", t.title),
+                    _ => format!("Not moved: CedarHub could not save \"{title}\"."),
+                }
+            }
+            Job::Export { path } => {
+                let (Some(root), Some(dir)) = (self.root.clone(), self.unity_import_dir()) else { return "Not copied: the project holds no Unity project.".to_string() };
+                match root.file_path(Path::new(path)).and_then(|src| root.import(&src, &dir)) {
+                    Ok(copy) => {
+                        self.rebuild_rows();
+                        self.scan_files();
+                        format!("Copied to {}. Unity imports it when its window is active.", crate::workspace::slashed(&copy))
+                    }
+                    Err(e) => format!("Not copied: {e}"),
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Writes a kept result into `generated/`, as "Save to project" does. Nothing is replaced.
+    fn remote_save(&mut self, result: &RemoteResult, bytes: &[u8]) -> String {
+        let Some(root) = self.root.clone() else { return "Not saved: no project is open.".to_string() };
+        match root.create_bytes(Path::new(GENERATED_DIR), &Self::remote_name(result.job.clone(), &result.prompt.0, bytes), bytes) {
+            Ok(rel) => {
+                self.rebuild_rows();
+                self.refresh_media();
+                self.refresh_generated();
+                format!("Saved {}", crate::workspace::slashed(&rel))
+            }
+            Err(e) => format!("Not saved: {e}"),
+        }
+    }
+
+    fn remote_name(job: crate::remote::Job, prompt: &str, bytes: &[u8]) -> String {
+        let extension = if matches!(job, crate::remote::Job::Sound { .. }) { crate::generate::What::Sound.extension() } else { crate::generate::image_extension(bytes) };
+        format!("{}.{extension}", crate::generate::file_stem(prompt))
+    }
+
+    /// Starts the next confirmed job when none is in work.
+    fn remote_next(&mut self) {
+        use crate::remote::Job;
+        if self.remote_job.is_some() {
+            return;
+        }
+        let Some(next) = self.remote_queue.pop_front() else { return };
+        self.remote_job = Some(next.clone());
+        if next.prompt.is_some() || matches!(next.job, Job::Sound { .. }) {
+            return self.remote_generate();
+        }
+        // Pictures: the AI provider of Settings writes the prompt first.
+        let painter = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        let request = crate::generate::Request { what: crate::generate::What::Image, prompt: String::new(), model: String::new(), size: String::new(), seconds: 0, command: String::new(), via: crate::generate::Via::Leonardo, leonardo: painter };
+        let target = crate::generate::prompt_target(&request);
+        let (brief, paths) = match &next.job {
+            Job::Concept { description, refs } => (description.clone(), refs.clone()),
+            Job::Variations { file } => ("Describe the attached picture as a prompt, so that the model draws new pictures in the same manner: the same subject, style, palette, light and mood.".to_string(), vec![file.clone()]),
+            _ => return,
+        };
+        let takes_pictures = self.settings.ai_provider != Provider::ClaudeCode;
+        let mut images = Vec::new();
+        if takes_pictures {
+            for path in &paths {
+                let picture = self.root.as_ref().and_then(|root| root.read_bytes(Path::new(path), ai::MAX_PICTURE_BYTES).ok()).and_then(|bytes| ai::Picture::new(&bytes));
+                match picture {
+                    Some(picture) => images.push(picture),
+                    None => return self.remote_failed(format!("{path} cannot go as a reference: it has to be a PNG, JPEG, WebP or GIF of up to 3 MB.")),
+                }
+            }
+        } else if matches!(next.job, Job::Variations { .. }) {
+            return self.remote_failed("The claude command takes no pictures, so it cannot describe one. Pick another AI provider in Settings.".to_string());
+        }
+        let text = format!(
+            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {}\n\nBrief:\n{brief}\n",
+            target.name, target.how,
+            if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
+            target.settings,
+            if images.is_empty() { "none".to_string() } else { format!("{} attached", images.len()) },
+        );
+        let (ask, runner) = (self.remote_ask(text, images), self.ai_runner);
+        self.remote_ai.request((ask, self.keys.clone()), move |(ask, keys)| runner(&ask, &keys));
+    }
+
+    /// Sends the job in work to its generator.
+    fn remote_generate(&mut self) {
+        use crate::remote::Job;
+        let Some(job) = self.remote_job.clone() else { return };
+        // `count` is an index into `leonardo::COUNTS`: four pictures for fresh variations.
+        let (what, prompt, negative, count) = match (&job.job, job.prompt.clone()) {
+            (Job::Sound { description }, _) => (crate::generate::What::Sound, description.clone(), String::new(), 0),
+            (Job::Variations { .. }, Some((prompt, negative))) if !job.retry => (crate::generate::What::Image, prompt, negative, crate::leonardo::COUNTS.len() - 1),
+            (_, Some((prompt, negative))) => (crate::generate::What::Image, prompt, negative, 0),
+            _ => return,
+        };
+        let mut leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), count, negative: negative.chars().take(1000).collect(), ..Default::default() };
+        leonardo.fit();
+        let request = crate::generate::Request {
+            what,
+            prompt: prompt.trim().chars().take(crate::generate::MAX_PROMPT_CHARS).collect(),
+            model: String::new(),
+            size: crate::generate::IMAGE_SIZES[0].to_string(),
+            seconds: 0,
+            command: String::new(),
+            via: crate::generate::Via::Leonardo,
+            leonardo,
+        };
+        let runner = self.gen_runner;
+        self.remote_gen.request((request, self.keys.clone()), move |(request, keys)| runner(&request, &keys));
+    }
+
+    /// The job in work failed: the user is told, and the next one starts.
+    fn remote_failed(&mut self, why: String) {
+        if let Some(job) = self.remote_job.take()
+            && let Some(store) = self.root.as_ref().and_then(|root| Store::open_existing(root).ok().flatten())
+        {
+            let _ = store.drop_request(&job.id);
+        }
+        self.tg_notify(format!("Failed: {why}"));
+        self.remote_next();
+    }
+
+    /// Takes what the prompt writer and the generators sent back for confirmed requests.
+    fn remote_replies(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(reply) = self.remote_ai.take() {
+            changed = true;
+            match reply.map(|text| ai::parse_prompt(&text)) {
+                Ok((prompt, negative)) if !prompt.trim().is_empty() => {
+                    if let Some(job) = self.remote_job.as_mut() {
+                        job.prompt = Some((prompt, negative));
+                    }
+                    self.remote_generate();
+                }
+                Ok(_) => self.remote_failed("the AI provider wrote no prompt.".to_string()),
+                Err(e) => self.remote_failed(e),
+            }
+        }
+        if let Some(reply) = self.remote_gen.take() {
+            changed = true;
+            match reply {
+                Ok(files) if !files.is_empty() => {
+                    let Some(job) = self.remote_job.take() else { return changed };
+                    if let Some(store) = self.root.as_ref().and_then(|root| Store::open_existing(root).ok().flatten()) {
+                        let _ = store.drop_request(&job.id);
+                    }
+                    let prompt = job.prompt.clone().unwrap_or_else(|| match &job.job {
+                        crate::remote::Job::Sound { description } => (description.clone(), String::new()),
+                        _ => Default::default(),
+                    });
+                    let chat = self.settings.telegram_chat;
+                    let sendable = self.settings.telegram && chat != 0 && matches!(self.tg_state, BotState::On(_));
+                    for (index, bytes) in files.iter().enumerate() {
+                        let press = |verb| crate::remote::Press::Result { id: job.id.clone(), index, verb }.data();
+                        let buttons = vec![("Save".to_string(), press(crate::remote::Verb::Save)), ("Retry".to_string(), press(crate::remote::Verb::Retry)), ("Discard".to_string(), press(crate::remote::Verb::Discard))];
+                        if sendable {
+                            self.tg_send_call(Call::File { chat, name: Self::remote_name(job.job.clone(), &prompt.0, bytes), bytes: bytes.clone(), caption: prompt.0.clone(), buttons });
+                        }
+                    }
+                    self.remote_results.push(RemoteResult { id: job.id, job: job.job, prompt, files: files.into_iter().map(Some).collect() });
+                    // What nobody answered is not kept for ever.
+                    if self.remote_results.len() > 8 {
+                        self.remote_results.remove(0);
+                    }
+                    self.remote_next();
+                }
+                Ok(_) => self.remote_failed("the provider sent nothing back.".to_string()),
+                Err(e) => self.remote_failed(e),
+            }
+        }
+        changed
+    }
+
+    fn tg_pump(&mut self) {
+        if self.tg_sending {
+            return;
+        }
+        let Some(call) = self.tg_outbox.pop_front() else { return };
+        self.tg_sending = true;
+        let runner = self.tg_runner;
+        self.tg_send.request((call, self.keys.clone()), move |(call, keys)| runner(&call, &keys));
     }
 
     /// Settings: checks, stores or removes a media provider key in the credential store, off

@@ -94,6 +94,8 @@ fn fixture() -> Fixture {
     // Nor the real Unity relay.
     rt.state.unity_lister = |_, _| Err("no Unity in tests".to_string());
     rt.state.unity_caller = |_, _, _, _| Err("no Unity in tests".to_string());
+    // Nor Telegram.
+    rt.state.tg_runner = |_, _| Err("no Telegram in tests".to_string());
     rt.frame(0.0);
     Fixture { tmp, rt }
 }
@@ -2355,6 +2357,225 @@ fn a_long_confirmation_text_stays_inside_its_dialog() {
     assert!(y >= dy && y + h <= dy + dh && h > 100.0, "the text wraps onto several lines");
     let (_, wh) = cedarhub::WINDOW_SIZE;
     assert!(dy >= 0.0 && dy + dh <= wh, "the dialog is inside the window");
+}
+
+#[test]
+fn the_telegram_bot_is_tied_by_a_code_and_a_message_waits_in_the_inbox() {
+    use cedarhub::app::BotState;
+    use cedarhub::store::Action;
+    use cedarhub::telegram::{Call, Reply, SERVICE, Update};
+    use rune::credentials::Credentials;
+    use std::sync::Mutex;
+    // What the stand-in Telegram hands out next, and what CedarHub sent to it.
+    static INBOX: Mutex<Vec<Update>> = Mutex::new(Vec::new());
+    static SENT: Mutex<Vec<(i64, String)>> = Mutex::new(Vec::new());
+    static POLLS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+    fn fake(call: &Call, keys: &Credentials) -> Result<Reply, String> {
+        if !matches!(keys.read(SERVICE), Ok(Some(_))) {
+            return Err("No bot token. Add one in Settings.".to_string());
+        }
+        match call {
+            Call::Me => Ok(Reply::Me("cedar_test_bot".to_string())),
+            Call::Updates { offset, .. } => {
+                POLLS.lock().unwrap().push(*offset);
+                // A real poll waits; the stand-in hands out what is queued, a little later.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(Reply::Updates(std::mem::take(&mut *INBOX.lock().unwrap())))
+            }
+            Call::Send { chat, text } => {
+                SENT.lock().unwrap().push((*chat, text.clone()));
+                Ok(Reply::Sent)
+            }
+            _ => Ok(Reply::Sent),
+        }
+    }
+    let message = |id: i64, chat: i64, text: &str| Update { id, chat, private: true, from: "Marty".to_string(), text: text.to_string(), pressed: None };
+    let sent = || SENT.lock().unwrap().clone();
+    let mut f = fixture();
+    f.rt.state.tg_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+
+    // Off by default; switched on with no token it says so and reads nothing.
+    f.click("settings");
+    assert_eq!(f.rt.state.tg_state, BotState::Off);
+    f.click("telegram-toggle");
+    f.settle("the refusal", |s| matches!(s.tg_state, BotState::Failed(_)));
+    assert!(POLLS.lock().unwrap().is_empty());
+
+    // The token goes to the credential store only, and the bot starts.
+    f.click("telegram-token");
+    for c in "123:secret-token".chars() {
+        f.rt.key(KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() });
+    }
+    f.click("telegram-token-save");
+    f.settle("the bot", |s| s.tg_state == BotState::On("cedar_test_bot".to_string()));
+    let settings = f.disk("../config/settings.toml");
+    assert!(settings.contains("telegram = \"on\"") && !settings.contains("secret-token"));
+    assert!(f.rt.find("telegram-code").is_some());
+
+    // A stranger and a wrong code get no answer; the code from Settings ties the chat.
+    let code = f.rt.state.tg_code.clone();
+    INBOX.lock().unwrap().extend([message(1, 666, "Fix the gate"), message(2, 666, "/start 000000x")]);
+    f.settle("the strangers", |s| s.settings.telegram_chat == 0 && POLLS.lock().unwrap().last().is_some_and(|o| *o == 3));
+    assert!(sent().is_empty() && f.rt.state.proposals.is_empty());
+    INBOX.lock().unwrap().push(message(3, 42, &format!("/start {code}")));
+    f.settle("the tie", |s| s.settings.telegram_chat == 42);
+    f.settle("the greeting", |_| SENT.lock().unwrap().len() == 1);
+    assert!(sent()[0].0 == 42 && sent()[0].1.starts_with("This chat is tied"));
+    assert!(f.disk("../config/settings.toml").contains("telegram_chat = \"42\""));
+
+    // A message is a task proposal, /block a block proposal; another chat is still passed over.
+    INBOX.lock().unwrap().extend([message(4, 42, "Fix the gate\nIt sticks at night."), message(5, 666, "Delete everything"), message(6, 42, "/block Night watch\nThe lamp burns oil.")]);
+    f.settle("the proposals", |s| s.proposals.len() == 2);
+    f.settle("the answers", |_| SENT.lock().unwrap().len() == 3);
+    let proposals: Vec<_> = f.rt.state.proposals.iter().map(|p| (p.action, p.source.clone(), p.title.clone(), p.body_md.clone())).collect();
+    assert_eq!(proposals, [
+        (Action::NewTask, "Telegram (Marty)".to_string(), "Fix the gate".to_string(), "It sticks at night.".to_string()),
+        (Action::NewBlock, "Telegram (Marty)".to_string(), "Night watch".to_string(), "The lamp burns oil.".to_string()),
+    ]);
+    assert!(sent()[1].1.contains("task proposal: Fix the gate") && sent().iter().all(|(chat, _)| *chat == 42));
+    assert!(f.rt.state.tasks.is_empty() && f.rt.state.blocks.is_empty(), "nothing is a task or a block before the Inbox");
+
+    // A proposal from outside (an MCP client) is announced once, by its source and title.
+    let store = Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
+    store.add_proposal("Claude Code", Action::NewTask, None, "Record wind", "", "").unwrap();
+    f.settle("the news", |_| SENT.lock().unwrap().len() == 4);
+    assert_eq!(sent()[3], (42, "CedarHub: new in the Inbox\nClaude Code: Record wind".to_string()));
+
+    // Untie forgets the chat; off stops the reading.
+    let pick = |f: &mut Fixture, key: &str| {
+        let ((cx, cy), (_, y)) = (f.rt.find("settings-scroll").unwrap(), f.rt.find(key).unwrap());
+        f.rt.wheel_xy(cx, cy, 0.0, cy - y);
+        f.rt.frame(0.5);
+        f.click(key);
+    };
+    pick(&mut f, "telegram-unpair");
+    assert_eq!(f.rt.state.settings.telegram_chat, 0);
+    assert_ne!(f.rt.state.tg_code, code);
+    pick(&mut f, "telegram-toggle");
+    assert_eq!(f.rt.state.tg_state, BotState::Off);
+    let polls = POLLS.lock().unwrap().len();
+    INBOX.lock().unwrap().push(message(7, 42, "Late"));
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        f.rt.frame(0.02);
+    }
+    assert!(POLLS.lock().unwrap().len() <= polls + 1 && f.rt.state.proposals.len() == 3 && sent().len() == 4);
+}
+
+#[test]
+fn an_mcp_request_is_asked_in_telegram_and_done_only_after_do_it() {
+    use cedarhub::ai::{Ask, KeyOp, Mode};
+    use cedarhub::app::BotState;
+    use cedarhub::remote::{Job, Press, Verb};
+    use cedarhub::telegram::{Call, Reply, SERVICE, Update};
+    use rune::credentials::Credentials;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static INBOX: Mutex<Vec<Update>> = Mutex::new(Vec::new());
+    // What went to the chat: the text or caption, the buttons' data, and a file's name.
+    static SENT: Mutex<Vec<(String, Vec<String>, String)>> = Mutex::new(Vec::new());
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    static DRAWN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+    fn telegram(call: &Call, _: &Credentials) -> Result<Reply, String> {
+        let data = |buttons: &[(String, String)]| buttons.iter().map(|(_, data)| data.clone()).collect::<Vec<_>>();
+        match call {
+            Call::Me => return Ok(Reply::Me("cedar_test_bot".to_string())),
+            Call::Updates { .. } => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                return Ok(Reply::Updates(std::mem::take(&mut *INBOX.lock().unwrap())));
+            }
+            Call::Send { text, .. } => SENT.lock().unwrap().push((text.clone(), Vec::new(), String::new())),
+            Call::Ask { text, buttons, .. } => SENT.lock().unwrap().push((text.clone(), data(buttons), String::new())),
+            Call::File { name, caption, buttons, bytes, .. } => {
+                assert_eq!(bytes[..], TINY_PNG);
+                SENT.lock().unwrap().push((caption.clone(), data(buttons), name.clone()));
+            }
+            Call::Pressed { .. } => {}
+        }
+        Ok(Reply::Sent)
+    }
+    fn writer(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert!(ask.mode == Mode::Prompt && ask.text.contains("A gate at night") && ask.images.len() == 1, "{}", ask.text);
+        WRITTEN.fetch_add(1, Ordering::SeqCst);
+        Ok("A stone gate under lamps\nNegative: fog".to_string())
+    }
+    fn painter(request: &cedarhub::generate::Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        DRAWN.lock().unwrap().push((request.prompt.clone(), cedarhub::leonardo::COUNTS[request.leonardo.count]));
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let sent = || SENT.lock().unwrap().clone();
+    let press = |id: i64, chat: i64, data: String| Update { id, chat, private: true, from: "Marty".to_string(), text: data, pressed: Some(format!("cb{id}")) };
+
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("art")).unwrap();
+    fs::write(f.root().join("art/gate.png"), TINY_PNG).unwrap();
+    let root = cedarhub::workspace::Root::open(&f.root()).unwrap();
+    let store = Store::create(&root).unwrap();
+    let task = store.add_task("Fix the gate").unwrap();
+    f.rt.state.keys = Credentials::memory();
+    cedarhub::ai::service_key_op(SERVICE, KeyOp::Save("123:token".to_string()), &f.rt.state.keys);
+    (f.rt.state.tg_runner, f.rt.state.ai_runner, f.rt.state.gen_runner) = (telegram, writer, painter);
+    f.rt.state.clock = || Some(("2026-12-04".to_string(), 21));
+    f.rt.update(|s, _| {
+        s.settings.telegram_chat = 42;
+        s.toggle_telegram();
+    });
+    f.settle("the bot", |s| matches!(s.tg_state, BotState::On(_)));
+
+    // A request is put to the chat with two buttons; nothing has happened yet.
+    let ask = |job: Job| store.add_request("Dictator", job.kind(), &job.args()).unwrap();
+    let moving = ask(Job::MoveTask { task: task.clone(), title: "Fix the gate".to_string(), status: "doing".to_string() });
+    f.settle("the question", |_| SENT.lock().unwrap().len() == 1);
+    assert_eq!(sent()[0], ("Dictator asks:\nMove the task \"Fix the gate\" to Doing?".to_string(), vec![format!("req:{moving}:yes"), format!("req:{moving}:no")], String::new()));
+    assert_eq!(store.tasks().unwrap()[0].status, "todo");
+    // A press from another chat does nothing; the tied chat's "Do it" moves the task.
+    INBOX.lock().unwrap().push(press(1, 666, Press::Request { id: moving.clone(), yes: true }.data()));
+    INBOX.lock().unwrap().push(press(2, 42, Press::Request { id: moving.clone(), yes: true }.data()));
+    f.settle("the move", |_| SENT.lock().unwrap().len() == 2);
+    assert_eq!((sent()[1].0.as_str(), store.tasks().unwrap()[0].status.as_str()), ("Moved \"Fix the gate\" to doing.", "doing"));
+    assert!(store.requests().unwrap().is_empty());
+
+    // A sound costs credits: the question says where the text goes, and Drop spends nothing.
+    let sound = ask(Job::Sound { description: "Wind in a pipe".to_string() });
+    f.settle("the second question", |_| SENT.lock().unwrap().len() == 3);
+    assert!(sent()[2].0.contains("Generate a sound?\nWind in a pipe") && sent()[2].0.contains("ElevenLabs"), "{}", sent()[2].0);
+    INBOX.lock().unwrap().push(press(3, 42, Press::Request { id: sound, yes: false }.data()));
+    f.settle("the drop", |_| SENT.lock().unwrap().len() == 4);
+    assert!(sent()[3].0.starts_with("Dropped") && DRAWN.lock().unwrap().is_empty() && store.requests().unwrap().is_empty());
+
+    // Concept art: the question names who writes and who draws; after Do it the prompt is
+    // written, one picture is drawn and sent with three buttons, and nothing is saved.
+    let concept = ask(Job::Concept { description: "A gate at night".to_string(), refs: vec!["art/gate.png".to_string()] });
+    f.settle("the third question", |_| SENT.lock().unwrap().len() == 5);
+    assert!(sent()[4].0.contains("LM Studio") && sent()[4].0.contains("Leonardo") && sent()[4].0.contains("art/gate.png"), "{}", sent()[4].0);
+    assert_eq!((WRITTEN.load(Ordering::SeqCst), DRAWN.lock().unwrap().len()), (0, 0));
+    INBOX.lock().unwrap().push(press(4, 42, Press::Request { id: concept.clone(), yes: true }.data()));
+    f.settle("the picture", |_| SENT.lock().unwrap().len() == 7);
+    assert_eq!(*DRAWN.lock().unwrap(), [("A stone gate under lamps".to_string(), 1)]);
+    let picture = sent()[6].clone();
+    assert_eq!((picture.0.as_str(), picture.2.as_str()), ("A stone gate under lamps", "a-stone-gate-under-lamps.png"));
+    assert_eq!(picture.1, [Verb::Save, Verb::Retry, Verb::Discard].map(|verb| Press::Result { id: concept.clone(), index: 0, verb }.data()));
+    assert!(!f.root().join("generated").exists());
+    // Save writes the file into generated/; a second press finds nothing left.
+    INBOX.lock().unwrap().push(press(5, 42, picture.1[0].clone()));
+    f.settle("the save", |_| SENT.lock().unwrap().len() == 8);
+    assert_eq!(sent()[7].0, "Saved generated/a-stone-gate-under-lamps.png");
+    assert_eq!(fs::read(f.root().join("generated/a-stone-gate-under-lamps.png")).unwrap(), TINY_PNG);
+    INBOX.lock().unwrap().push(press(6, 42, picture.1[0].clone()));
+    f.settle("the second press", |_| SENT.lock().unwrap().len() == 9);
+    assert!(sent()[8].0.starts_with("That result is gone") && WRITTEN.load(Ordering::SeqCst) == 1);
+
+    // The evening summary goes out once the clock is past the hour, once a day.
+    f.rt.update(|s, _| s.toggle_tg_summary());
+    f.settle("the summary", |_| SENT.lock().unwrap().len() == 10);
+    assert!(sent()[9].0.contains("Open tasks: 1 (doing 1)") && sent()[9].0.contains("Next:\n1. Fix the gate"), "{}", sent()[9].0);
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        f.rt.frame(0.02);
+    }
+    assert_eq!(sent().len(), 10);
+    assert!(fs::read_to_string(f.settings()).unwrap().contains("telegram_summary_day = \"2026-12-04\""));
 }
 
 #[test]
