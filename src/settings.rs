@@ -95,7 +95,7 @@ pub struct Settings {
     pub blender_mcp: String,
     /// The command that starts the Unity MCP relay; empty means the relay Unity installed.
     pub unity_mcp: String,
-    /// Where the picture dialog starts: `openai`, `leonardo` or `figma`.
+    /// Where the picture dialog starts: `openai` or `leonardo`.
     pub image_via: String,
     /// The Leonardo model picked last, by its id; empty means the first one.
     pub leonardo_model: String,

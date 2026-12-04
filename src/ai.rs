@@ -76,12 +76,12 @@ impl Provider {
         }
     }
 
-    /// The credential store service of this provider's API key; `None` when it needs no key.
     /// Whether the provider can be asked which models it offers.
     pub fn lists_models(self) -> bool {
         self != Provider::ClaudeCode
     }
 
+    /// The credential store service of this provider's API key; `None` when it needs no key.
     pub fn service(self) -> Option<&'static str> {
         match self {
             Provider::OpenAi => Some("app.cedarhub.openai.api-key"),
@@ -471,6 +471,10 @@ pub fn parse_models(provider: Provider, status: u16, body: &str) -> Result<Vec<S
 
 /// How the app asks for a model list; tests put a function of their own here.
 pub type ModelsRunner = fn(Provider, &str, &Credentials) -> Result<Vec<String>, String>;
+
+/// The model names the `claude` command takes for its latest models (`claude --help`, 2.1).
+/// It has no way to list models, so Settings offers these.
+pub const CLAUDE_CODE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
 /// Asks `provider` which models it offers. Blocks; call it off the UI thread.
 pub fn models(provider: Provider, lm_url: &str, keys: &Credentials) -> Result<Vec<String>, String> {

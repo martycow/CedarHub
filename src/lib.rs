@@ -9,7 +9,6 @@ pub mod ai;
 pub mod app;
 pub mod blender;
 pub mod document;
-pub mod figma;
 pub mod generate;
 pub mod leonardo;
 pub mod markdown;
@@ -203,11 +202,6 @@ pub fn build() -> App<State> {
                     job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
                 });
             }),
-            ("figma", |s| {
-                s.set_tab(app::Tab::Media);
-                s.ask_generate(generate::What::Image);
-                s.gen_via(generate::Via::Figma);
-            }),
             ("stats", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);
@@ -251,7 +245,9 @@ pub fn build() -> App<State> {
         poll: Some(|s, _, _| s.poll()),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
+    // The window opens filling the screen; WINDOW_SIZE is what un-maximizing returns to.
     App::new(spec)
+        .maximized(true)
         .on_key_capture(ui::view::on_key_capture)
         .on_close_request(|s, tx| {
             if s.dirty() {

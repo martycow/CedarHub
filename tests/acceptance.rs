@@ -1413,15 +1413,19 @@ fn settings_show_sections_and_a_stored_key_loads_the_model_list() {
     assert_eq!(f.rt.state.settings.ai_models[Provider::Claude.index()], "claude-b");
     assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).ai_models[Provider::Claude.index()], "claude-b");
 
-    // The list is kept for the session; Refresh asks again. Claude Code has no list.
+    // The list is kept for the session; Refresh asks again.
     f.click("settings-close");
     f.click("settings");
     f.settle("the key lookup", |s| s.key_state == KeyState::Stored);
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     f.click("ai-models-load");
     f.settle("the refresh", |_| CALLS.load(Ordering::SeqCst) == 2);
+    // The claude command cannot be asked, so its known model names are offered as they are.
     f.click("provider:claude_code");
     assert!(f.rt.find("ai-models-load").is_none());
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    f.click("ai-model-pick:opus");
+    assert_eq!(f.rt.state.settings.ai_models[Provider::ClaudeCode.index()], "opus");
 }
 
 #[test]
@@ -2096,6 +2100,83 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
 }
 
 #[test]
+fn the_tree_has_a_context_menu_and_files_move_between_folders() {
+    use cedarhub::app::Prompt;
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("art")).unwrap();
+    fs::write(f.root().join("art/other.txt"), "taken").unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+
+    // A right click opens the menu for that row; a press outside closes it and changes nothing.
+    let (x, y) = f.rt.find(&path_key("tree", Path::new("win.txt"))).unwrap();
+    f.rt.secondary_down(x, y);
+    f.rt.secondary_up(x, y);
+    f.rt.frame(0.5);
+    assert!(f.rt.find("tree-menu").is_some());
+    assert_eq!(f.rt.state.selected.as_deref(), Some(Path::new("win.txt")));
+    f.rt.pointer_down(900.0, 500.0);
+    f.rt.pointer_up(900.0, 500.0);
+    f.rt.frame(0.5);
+    assert!(f.rt.state.tree_menu.is_none() && f.rt.state.prompt.is_none());
+
+    // Rename and Delete are the same dialogs the buttons open.
+    let menu = |f: &mut Fixture, rel: &str, item: &str| {
+        let (x, y) = f.rt.find(&path_key("tree", Path::new(rel))).unwrap();
+        f.rt.secondary_down(x, y);
+        f.rt.secondary_up(x, y);
+        f.rt.frame(0.5);
+        f.click(&format!("tree-menu:{item}"));
+    };
+    menu(&mut f, "win.txt", "rename");
+    assert!(matches!(f.rt.state.prompt, Some(Prompt::Name(_))));
+    f.click("prompt-cancel");
+    menu(&mut f, "win.txt", "delete");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Delete(PathBuf::from("win.txt"))));
+    f.click("prompt-cancel");
+    assert!(f.root().join("win.txt").is_file());
+
+    // Move to: the folder list; the file's own folder cannot be picked.
+    menu(&mut f, "win.txt", "move");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::MoveTo(PathBuf::from("win.txt"))));
+    f.click(&path_key("move-to", Path::new("")));
+    assert!(f.rt.state.prompt.is_some(), "it is there already");
+    f.click(&path_key("move-to", Path::new("notes")));
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("notes/win.txt").is_file() && !f.root().join("win.txt").exists());
+
+    // A name taken in the target folder is refused and the file stays.
+    menu(&mut f, "other.txt", "move");
+    f.click(&path_key("move-to", Path::new("art")));
+    assert!(f.error().is_some());
+    assert_eq!(f.disk("other.txt"), "other");
+    assert_eq!(f.disk("art/other.txt"), "taken");
+
+    // Dragging a file row onto a folder row moves it too.
+    let from = f.rt.find(&path_key("tree", Path::new("blob.bin"))).unwrap();
+    let to = f.rt.find(&path_key("tree", Path::new("art"))).unwrap();
+    f.rt.pointer_move(from.0, from.1);
+    f.rt.pointer_down(from.0, from.1);
+    f.rt.pointer_move(from.0 + 40.0, from.1);
+    f.rt.frame(0.1);
+    f.rt.pointer_move(to.0, to.1);
+    f.rt.frame(0.1);
+    assert_eq!(f.rt.state.tree_drop.as_deref(), Some(Path::new("art")));
+    f.rt.pointer_up(to.0, to.1);
+    f.rt.frame(0.5);
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("art/blob.bin").is_file() && !f.root().join("blob.bin").exists());
+    assert!(f.rt.state.tree_drop.is_none());
+
+    // A folder has no "Move to".
+    let (x, y) = f.rt.find(&path_key("tree", Path::new("art"))).unwrap();
+    f.rt.secondary_down(x, y);
+    f.rt.secondary_up(x, y);
+    f.rt.frame(0.5);
+    assert!(f.rt.find("tree-menu:move").is_none() && f.rt.find("tree-menu:new-file").is_some());
+}
+
+#[test]
 fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_picked() {
     use cedarhub::app::GenStage;
     use cedarhub::generate::{Request, Via, What};
@@ -2175,50 +2256,12 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
 }
 
 #[test]
-fn a_figma_frame_comes_in_by_its_link_and_only_a_figma_link_is_sent() {
-    use cedarhub::app::GenStage;
-    use cedarhub::generate::{Request, Via};
-    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
-    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
-        SENT.lock().unwrap().push(request.clone());
-        Ok(vec![TINY_PNG.to_vec()])
-    }
-    let mut f = fixture();
-    f.rt.state.gen_runner = fake;
-    f.rt.state.keys = Credentials::memory();
-    f.click("tab:Media");
-    f.click("media-generate-image");
-    f.click("gen-prompt");
-    f.enter("A lamp in fog");
-    f.click("gen-via:figma");
-    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().prompt.text, "", "a prompt is not a link");
-
-    // Text that is not a link to a Figma frame goes nowhere.
-    f.click("gen-prompt");
-    f.enter("https://www.figma.com.evil.example/design/AbCdEf0123456789abcdEF/Art?node-id=1-2");
-    f.click("gen-send");
-    assert!(matches!(&f.rt.state.gen_job.as_ref().unwrap().stage, GenStage::Failed(e) if e.starts_with("Paste a link")));
-    assert!(SENT.lock().unwrap().is_empty());
-
-    f.rt.update(|s, _| s.gen_set(|j| j.prompt = rune::TextEdit::new("https://www.figma.com/design/AbCdEf0123456789abcdEF/Cedar-Station?node-id=12-345&t=abc")));
-    f.click("gen-scale:4");
-    f.click("gen-send");
-    f.settle("the frame", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
-    let sent = SENT.lock().unwrap().clone();
-    assert_eq!((sent.len(), sent[0].via, sent[0].scale, sent[0].provider()), (1, Via::Figma, 4, "Figma"));
-    assert!(f.rt.find("gen-keep-all").is_none());
-    f.click("gen-keep");
-    assert_eq!(f.error(), None);
-    assert!(f.root().join("generated/figma-cedar-station-12-345.png").is_file());
-}
-
-#[test]
-fn the_leonardo_and_figma_keys_are_kept_in_the_credential_store_only() {
+fn the_leonardo_key_is_kept_in_the_credential_store_only() {
     let mut f = fixture();
     f.rt.state.keys = Credentials::memory();
     f.click("settings");
     f.settle("the key states", |s| s.media_keys.iter().all(|k| k.state == cedarhub::ai::KeyState::Missing));
-    for (id, service, secret) in [("leonardo-key", cedarhub::leonardo::SERVICE, "leo-secret-1"), ("figma-key", cedarhub::figma::SERVICE, "figd_secret-2")] {
+    for (id, service, secret) in [("leonardo-key", cedarhub::leonardo::SERVICE, "leo-secret-1")] {
         f.click(id);
         for c in secret.chars() {
             f.rt.key(KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() });
@@ -2235,7 +2278,6 @@ fn the_leonardo_and_figma_keys_are_kept_in_the_credential_store_only() {
     f.click("leonardo-key-remove");
     f.settle("the key is gone", |s| s.media_keys[1].state == cedarhub::ai::KeyState::Missing);
     assert!(f.rt.state.keys.read(cedarhub::leonardo::SERVICE).unwrap().is_none());
-    assert!(f.rt.state.keys.read(cedarhub::figma::SERVICE).unwrap().is_some());
 }
 
 #[test]

@@ -267,6 +267,19 @@ pub enum Prompt {
     ToBlender(PathBuf),
     /// The media generation in [`State::gen_job`]: write the prompt, wait, then look at the result.
     Generate,
+    /// Waits for a pick of the folder this file moves into.
+    MoveTo(PathBuf),
+}
+
+/// A command of the project tree's context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeCmd {
+    Open,
+    Rename,
+    MoveTo,
+    Delete,
+    NewFile,
+    NewDir,
 }
 
 /// Where an AI request stands.
@@ -337,7 +350,6 @@ pub struct GenResult {
 /// One media generation, from the prompt to the file.
 pub struct GenJob {
     pub what: crate::generate::What,
-    /// What to generate; with [`crate::generate::Via::Figma`], the link to a frame.
     pub prompt: TextEdit,
     /// Images from OpenAI: an index into [`crate::generate::IMAGE_SIZES`].
     pub size: usize,
@@ -348,8 +360,6 @@ pub struct GenJob {
     /// Images from Leonardo: the model and its settings (the negative prompt is in `negative`).
     pub leonardo: crate::leonardo::Options,
     pub negative: TextEdit,
-    /// Images from Figma: an index into [`crate::figma::SCALES`].
-    pub scale: usize,
     pub stage: GenStage,
     pub results: Vec<GenResult>,
     /// The result on show, when several pictures came back.
@@ -370,7 +380,6 @@ impl GenJob {
             command: command.to_string(),
             via: self.via,
             leonardo,
-            scale: crate::figma::SCALES[self.scale.min(crate::figma::SCALES.len() - 1)],
         }
     }
 }
@@ -380,11 +389,10 @@ impl GenJob {
 pub enum MediaKey {
     Sound,
     Leonardo,
-    Figma,
 }
 
 impl MediaKey {
-    pub const ALL: [MediaKey; 3] = [MediaKey::Sound, MediaKey::Leonardo, MediaKey::Figma];
+    pub const ALL: [MediaKey; 2] = [MediaKey::Sound, MediaKey::Leonardo];
 
     pub fn index(self) -> usize {
         self as usize
@@ -394,7 +402,6 @@ impl MediaKey {
         match self {
             MediaKey::Sound => crate::generate::ELEVENLABS_SERVICE,
             MediaKey::Leonardo => crate::leonardo::SERVICE,
-            MediaKey::Figma => crate::figma::SERVICE,
         }
     }
 
@@ -403,7 +410,6 @@ impl MediaKey {
         match self {
             MediaKey::Sound => "sound-key",
             MediaKey::Leonardo => "leonardo-key",
-            MediaKey::Figma => "figma-key",
         }
     }
 
@@ -411,7 +417,6 @@ impl MediaKey {
         match self {
             MediaKey::Sound => "Sound generation key (ElevenLabs)",
             MediaKey::Leonardo => "Concept art key (Leonardo API)",
-            MediaKey::Figma => "Figma personal access token",
         }
     }
 }
@@ -554,6 +559,10 @@ pub struct State {
     pub media_shown: usize,
     pub media_drag: Option<PathBuf>,
     pub media_drop: Option<PathBuf>,
+    /// The project tree's context menu: the row it is for and where it opens, in window points.
+    pub tree_menu: Option<(PathBuf, [f32; 2])>,
+    /// The folder row a dragged file is over.
+    pub tree_drop: Option<PathBuf>,
     /// Thumbnails of the shown folder, decoded small and off the UI thread.
     thumbs: RefCell<HashMap<PathBuf, Option<Image>>>,
     /// Board: the task being dragged and the status column under it.
@@ -624,7 +633,7 @@ pub struct State {
     /// Imports a model into the running Blender; tests put a stand-in here.
     pub to_blender_runner: fn(&str, &Path) -> Result<String, String>,
     /// The media provider keys, by [`MediaKey::index`].
-    pub media_keys: [MediaKeySlot; 3],
+    pub media_keys: [MediaKeySlot; 2],
     /// The Blender command, when one is installed. Tests put a stand-in here.
     pub blender: Option<PathBuf>,
     /// The model Blender is converting for the viewer now.
@@ -705,6 +714,8 @@ impl State {
             media_shown: MEDIA_PAGE,
             media_drag: None,
             media_drop: None,
+            tree_menu: None,
+            tree_drop: None,
             thumbs: RefCell::new(HashMap::new()),
             dragging: None,
             drop_status: None,
@@ -749,7 +760,7 @@ impl State {
             to_blender_busy: None,
             to_blender_reply: Latest::default(),
             to_blender_runner: crate::blender::import_into_scene,
-            media_keys: [MediaKeySlot::new(), MediaKeySlot::new(), MediaKeySlot::new()],
+            media_keys: [MediaKeySlot::new(), MediaKeySlot::new()],
             blender: crate::blender::find(),
             blender_busy: None,
             blender_reply: Latest::default(),
@@ -1364,6 +1375,51 @@ impl State {
         self.prompt = Some(Prompt::Name(op));
     }
 
+    /// Opens the context menu of the tree row `rel` at a point of the window.
+    pub fn open_tree_menu(&mut self, rel: &Path, x: f32, y: f32) {
+        if self.prompt.is_none() && !self.settings_open {
+            self.selected = Some(rel.to_path_buf());
+            self.tree_menu = Some((rel.to_path_buf(), [x, y]));
+        }
+    }
+
+    /// Runs a command of the tree's context menu on the row it was opened for.
+    pub fn tree_menu_run(&mut self, cmd: TreeCmd, tx: &mut Tx) {
+        let Some((rel, _)) = self.tree_menu.take() else { return };
+        self.selected = Some(rel.clone());
+        match cmd {
+            TreeCmd::Open if self.rows.iter().any(|r| r.rel == rel && r.is_dir) => self.toggle_dir(&rel),
+            TreeCmd::Open => self.request(Intent::Open(rel), tx),
+            TreeCmd::Rename => self.ask_rename(),
+            TreeCmd::MoveTo => self.ask_move(),
+            TreeCmd::Delete => self.ask_delete(),
+            TreeCmd::NewFile => self.ask_new_file(),
+            TreeCmd::NewDir => self.ask_new_dir(),
+        }
+    }
+
+    /// Asks which folder the selected file moves into.
+    pub fn ask_move(&mut self) {
+        let (Some(rel), None) = (self.selected.clone(), &self.prompt) else { return };
+        if self.rows.iter().any(|r| r.rel == rel && r.is_dir) {
+            self.error("Only files can be moved; a folder stays where it is.");
+            return;
+        }
+        if !self.refuse_locked(&rel) {
+            // The folder list is the one the gallery keeps.
+            self.refresh_media();
+            self.prompt = Some(Prompt::MoveTo(rel));
+        }
+    }
+
+    /// Move dialog: moves the file into the picked folder. Nothing is replaced.
+    pub fn move_confirm(&mut self, dir: &Path) {
+        if let Some(Prompt::MoveTo(rel)) = self.prompt.clone() {
+            self.prompt = None;
+            self.move_media(&rel, dir);
+        }
+    }
+
     pub fn ask_new_file(&mut self) {
         self.ask_name(NameOp::NewFile(self.target_dir()), "untitled.md");
     }
@@ -1710,7 +1766,7 @@ impl State {
     /// Gallery: moves the file `rel` into the folder `dir`. Nothing is replaced, and what names
     /// the file (links, the open document) follows it.
     pub fn move_media(&mut self, rel: &Path, dir: &Path) {
-        (self.media_drag, self.media_drop) = (None, None);
+        (self.media_drag, self.media_drop, self.tree_drop) = (None, None, None);
         let Some(root) = self.root.clone() else { return };
         if rel.parent().unwrap_or(Path::new("")) == dir || self.refuse_locked(rel) || self.refuse_locked(dir) {
             return;
@@ -3085,21 +3141,16 @@ impl State {
         let via = crate::generate::Via::from_id(&self.settings.image_via).unwrap_or_default();
         let leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
         self.gen_job = Some(GenJob {
-            what, prompt: TextEdit::new(""), size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""), scale: 1,
+            what, prompt: TextEdit::new(""), size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""),
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
         self.prompt = Some(Prompt::Generate);
     }
 
-    /// Generation dialog: picks where a picture comes from. What was typed is kept, except
-    /// that a prompt is not a Figma link and a link is not a prompt.
+    /// Generation dialog: picks where a picture comes from. What was typed is kept.
     pub fn gen_via(&mut self, via: crate::generate::Via) {
-        use crate::generate::Via;
         self.gen_set(|job| {
-            if job.what == crate::generate::What::Image && job.via != via {
-                if (job.via == Via::Figma) != (via == Via::Figma) {
-                    job.prompt = TextEdit::new("");
-                }
+            if job.what == crate::generate::What::Image {
                 job.via = via;
             }
         });
@@ -3124,14 +3175,8 @@ impl State {
     /// Generation dialog: the user pressed Send, so the prompt goes out, off the UI thread.
     pub fn gen_send(&mut self) {
         let Some(job) = self.gen_job.as_mut().filter(|j| matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
-        let figma = job.what == crate::generate::What::Image && job.via == crate::generate::Via::Figma;
         if job.prompt.text.trim().is_empty() {
-            job.stage = GenStage::Failed(if figma { "Paste the link to a Figma frame first." } else { "Write what to generate first." }.to_string());
-            return;
-        }
-        // A link that is not a Figma frame is refused here, before anything is sent.
-        if figma && let Err(e) = crate::figma::parse_link(&job.prompt.text) {
-            job.stage = GenStage::Failed(e);
+            job.stage = GenStage::Failed("Write what to generate first.".to_string());
             return;
         }
         job.stage = GenStage::Waiting;
@@ -3160,10 +3205,7 @@ impl State {
         self.prompt = None;
         let Some(root) = self.root.clone() else { return };
         let image = job.what == crate::generate::What::Image;
-        let stem = match crate::figma::parse_link(&job.prompt.text) {
-            Ok(frame) if image && job.via == crate::generate::Via::Figma => frame.stem(),
-            _ => crate::generate::file_stem(&job.prompt.text),
-        };
+        let stem = crate::generate::file_stem(&job.prompt.text);
         let mut saved: Vec<PathBuf> = Vec::new();
         for (_, result) in job.results.iter().enumerate().filter(|(i, _)| all || *i == job.shown) {
             let extension = if image { crate::generate::image_extension(&result.bytes) } else { job.what.extension() };

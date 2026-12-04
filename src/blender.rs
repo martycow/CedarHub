@@ -29,7 +29,9 @@ else:
         bpy.ops.import_scene.fbx(filepath=src)
     else:
         bpy.ops.wm.usd_import(filepath=src)
-bpy.ops.export_scene.gltf(filepath=out, export_format="GLB", export_apply=True, export_animations=False, export_image_format="NONE")
+# Only what is shown: a hidden floor, rig control shapes and spare outfits stay out, so the
+# picture is of the model and not of the largest hidden thing in the file.
+bpy.ops.export_scene.gltf(filepath=out, export_format="GLB", export_apply=True, export_animations=False, export_image_format="NONE", use_visible=True)
 "#;
 
 /// Formats Blender is asked to convert. Collada and 3DS are not: Blender 5 reads neither
