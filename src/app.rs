@@ -64,18 +64,20 @@ pub enum Tab {
     Stats,
     /// The gallery: pictures, sounds, videos and models by folder.
     Media,
+    /// Everything that generates media with AI: pictures, 3D models, sounds.
+    Generate,
 }
 
 impl Tab {
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate)
     }
 
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media => None,
+            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -265,8 +267,6 @@ pub enum Prompt {
     ToUnity(PathBuf),
     /// Waits for Import or Cancel before the open model is imported into the running Blender.
     ToBlender(PathBuf),
-    /// The media generation in [`State::gen_job`]: write the prompt, wait, then look at the result.
-    Generate,
     /// Waits for a pick of the folder this file moves into.
     MoveTo(PathBuf),
 }
@@ -347,6 +347,13 @@ pub struct GenResult {
     pub image: Option<(Image, [u32; 2])>,
 }
 
+/// A reference picture of the prompt writer. Read once; nothing is copied into the project.
+pub struct GenRef {
+    pub name: String,
+    pub picture: ai::Picture,
+    pub bytes: u64,
+}
+
 /// One media generation, from the prompt to the file.
 pub struct GenJob {
     pub what: crate::generate::What,
@@ -360,6 +367,10 @@ pub struct GenJob {
     /// Images from Leonardo: the model and its settings (the negative prompt is in `negative`).
     pub leonardo: crate::leonardo::Options,
     pub negative: TextEdit,
+    /// The prompt writer (pictures only): a few words on what is wanted, and reference pictures
+    /// held in memory. They go to the AI provider only through its own confirmed request.
+    pub brief: TextEdit,
+    pub refs: Vec<GenRef>,
     pub stage: GenStage,
     pub results: Vec<GenResult>,
     /// The result on show, when several pictures came back.
@@ -594,8 +605,10 @@ pub struct State {
     /// The credential store API keys live in: the Keychain in the app, memory in headless runs.
     pub keys: Credentials,
     ai_reply: Latest<Result<String, String>>,
-    /// The media generation the [`Prompt::Generate`] dialog shows.
+    /// The media generation the Generate tab shows.
     pub gen_job: Option<GenJob>,
+    /// The media files of `generated/`, newest first, read when the Generate tab opens.
+    pub generated: Vec<media::Item>,
     /// Sends media generations; tests put a stand-in here.
     pub gen_runner: crate::generate::Runner,
     gen_reply: Latest<Result<Vec<Vec<u8>>, String>>,
@@ -744,6 +757,7 @@ impl State {
             gen_job: None,
             gen_runner: crate::generate::run,
             gen_reply: Latest::default(),
+            generated: Vec::new(),
             game_dirs: Vec::new(),
             media_view: false,
             media_collapsed: Default::default(),
@@ -1223,11 +1237,6 @@ impl State {
             self.unity_call_reply.cancel();
             self.unity_editor = None;
         }
-        if self.prompt == Some(Prompt::Generate) {
-            // The same for a generation; what came back and was not saved is dropped.
-            self.gen_reply.cancel();
-            self.gen_job = None;
-        }
         self.prompt = None;
     }
 
@@ -1697,6 +1706,15 @@ impl State {
         if tab == Tab::Media {
             self.refresh_media();
         }
+        if tab == Tab::Generate {
+            self.refresh_generated();
+        }
+    }
+
+    /// Reads the files of `generated/` again, newest first.
+    pub fn refresh_generated(&mut self) {
+        self.generated = self.root.as_ref().map(|root| media::items(root, Path::new(GENERATED_DIR))).unwrap_or_default();
+        self.generated.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
     }
 
     // ── Gallery ─────────────────────────────────────────────────────────────────────────────
@@ -2816,7 +2834,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Inbox | Tab::Stats | Tab::Media => None,
+            Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
@@ -2833,7 +2851,7 @@ impl State {
         let text = ai::chat_text(&turns, attached.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &message);
         let provider = self.settings.ai_provider;
         let with: Vec<String> = attached.into_iter().map(|(name, _)| name).collect();
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Chat, text };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Chat, text, images: Vec::new() };
         self.chat.push(ChatTurn { user: true, text: message, note: if with.is_empty() { String::new() } else { format!("with {}", with.join(", ")) } });
         self.chat_edit = TextEdit::new("");
         self.chat_error = None;
@@ -2964,8 +2982,9 @@ impl State {
             return;
         }
         let (subject, target, text) = match mode {
-            // The chat has its own panel and its own Send.
-            Mode::Chat => return,
+            // The chat has its own panel and its own Send; a picture prompt starts from the
+            // generation form ([`State::ask_prompt`]).
+            Mode::Chat | Mode::Prompt => return,
             Mode::Tasks | Mode::Generate(_) if self.tab != Tab::Blocks => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
@@ -2988,7 +3007,7 @@ impl State {
             return;
         }
         let provider = self.settings.ai_provider;
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text, images: Vec::new() };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
         self.prompt = Some(Prompt::Ai);
     }
@@ -3132,19 +3151,129 @@ impl State {
 
     // ── Media generation: a picture or a sound from a prompt ────────────────────────────────
 
-    /// Opens the generation dialog. Nothing is sent before [`State::gen_send`].
+    /// Opens the generation form in the Generate tab. Nothing is sent before
+    /// [`State::gen_send`]. What was typed stays when the kind changes.
     pub fn ask_generate(&mut self, what: crate::generate::What) {
-        if self.prompt.is_some() || self.root.is_none() {
-            return;
+        if self.root.is_none() {
+            return self.error("Choose a project folder first.");
+        }
+        match &self.gen_job {
+            Some(job) if job.what == what => return,
+            Some(job) if matches!(job.stage, GenStage::Waiting | GenStage::Done) => return self.error("Finish or discard the generation on screen first."),
+            _ => {}
         }
         // A picture starts where the last one was asked for.
         let via = crate::generate::Via::from_id(&self.settings.image_via).unwrap_or_default();
         let leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        let prompt = self.gen_job.take().map_or_else(|| TextEdit::new(""), |job| job.prompt);
         self.gen_job = Some(GenJob {
-            what, prompt: TextEdit::new(""), size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""),
+            what, prompt, size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""),
+            brief: TextEdit::new(""), refs: Vec::new(),
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
-        self.prompt = Some(Prompt::Generate);
+    }
+
+    /// Generation form: Cancel while waiting and Discard after the result return to the
+    /// form with the prompt kept (a reply on its way never lands, and what came back and was
+    /// not saved is dropped); Close on the form itself puts it away.
+    pub fn gen_cancel(&mut self) {
+        self.gen_reply.cancel();
+        match self.gen_job.as_mut() {
+            Some(job) if matches!(job.stage, GenStage::Waiting | GenStage::Done) => {
+                job.results.clear();
+                job.shown = 0;
+                job.stage = GenStage::Edit;
+            }
+            _ => self.gen_job = None,
+        }
+    }
+
+    /// Prompt writer: shows the file dialog for a reference picture.
+    pub fn gen_ask_ref(&mut self, tx: &mut Tx) {
+        if self.prompt.is_some() || self.gen_job.is_none() {
+            return;
+        }
+        let options = FileDialogOptions {
+            title: "Add a reference picture".into(),
+            directory: self.root.as_ref().map(|r| r.path().to_path_buf()),
+            ..Default::default()
+        };
+        tx.open_file(options, |s: &mut State, result, _| match result {
+            Ok(Some(path)) => s.gen_ref_path(&path),
+            Ok(None) => {}
+            Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
+        });
+    }
+
+    /// Prompt writer: takes the picture at `path` as a reference. The file is only read, into
+    /// memory; it leaves the Mac only with a prompt request the user confirms.
+    pub fn gen_ref_path(&mut self, path: &Path) {
+        let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
+        if job.refs.len() >= ai::MAX_PICTURES {
+            return self.error(format!("At most {} reference pictures go with one request.", ai::MAX_PICTURES));
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let read = std::fs::metadata(path).map_err(|e| format!("Cannot read {name}: {e}")).and_then(|meta| {
+            if !meta.is_file() {
+                return Err(format!("{name} is not a file."));
+            }
+            if meta.len() > ai::MAX_PICTURE_BYTES {
+                return Err(format!("{name} is {}; a reference picture can be up to {}.", crate::stats::size(meta.len()), crate::stats::size(ai::MAX_PICTURE_BYTES)));
+            }
+            std::fs::read(path).map_err(|e| format!("Cannot read {name}: {e}"))
+        });
+        let picture = read.and_then(|bytes| ai::Picture::new(&bytes).map(|p| (p, bytes.len() as u64)).ok_or_else(|| format!("{name} is not a PNG, JPEG, WebP or GIF picture.")));
+        match picture {
+            Ok((picture, bytes)) => {
+                if let Some(job) = self.gen_job.as_mut() {
+                    job.refs.push(GenRef { name, picture, bytes });
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Prompt writer: drops a reference picture from the form.
+    pub fn gen_drop_ref(&mut self, index: usize) {
+        if let Some(job) = self.gen_job.as_mut().filter(|j| index < j.refs.len()) {
+            job.refs.remove(index);
+        }
+    }
+
+    /// Prompt writer: opens the confirmation of an AI request that writes a prompt for the
+    /// picked picture model from the brief and the reference pictures. Nothing is sent before
+    /// [`State::ai_send`], and the reply only fills the prompt field after a review.
+    pub fn ask_prompt(&mut self) {
+        if self.prompt.is_some() {
+            return;
+        }
+        let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
+        let brief = job.brief.text.trim().to_string();
+        if brief.is_empty() && job.refs.is_empty() {
+            return self.error("Write a few words on what you want, or add a reference picture, first.");
+        }
+        let request = job.request(&self.settings.blender_mcp);
+        let target = crate::generate::prompt_target(&request);
+        let provider = self.settings.ai_provider;
+        let names = job.refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
+        // The claude command reads text only, so the pictures stay here and the dialog says so.
+        let sent = provider != Provider::ClaudeCode;
+        let (pictures, subject) = match (job.refs.len(), sent) {
+            (0, _) => ("none".to_string(), "the brief for a picture prompt".to_string()),
+            (n, true) => (format!("{n} attached ({names})"), format!("the brief and {n} reference picture(s) ({names})")),
+            (n, false) => (format!("{n} picked but not attached"), format!("the brief only; the {n} reference picture(s) are not sent, because the claude command takes no pictures")),
+        };
+        let text = format!(
+            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {pictures}\n\nBrief:\n{}\n",
+            target.name, target.how,
+            if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
+            target.settings,
+            if brief.is_empty() { "(none; work from the reference pictures)" } else { &brief },
+        );
+        let images = if sent { job.refs.iter().map(|r| r.picture.clone()).collect() } else { Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Prompt, text, images };
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new() });
+        self.prompt = Some(Prompt::Ai);
     }
 
     /// Generation dialog: picks where a picture comes from. What was typed is kept.
@@ -3198,17 +3327,16 @@ impl State {
     /// Generation dialog: saves what came back as new files in `generated/` and opens the
     /// first one. With `all` unset only the picture on show is saved. Nothing is replaced.
     pub fn gen_keep(&mut self, all: bool, tx: &mut Tx) {
-        if self.prompt != Some(Prompt::Generate) {
-            return;
-        }
-        let Some(job) = self.gen_job.take().filter(|j| j.stage == GenStage::Done) else { return };
-        self.prompt = None;
         let Some(root) = self.root.clone() else { return };
-        let image = job.what == crate::generate::What::Image;
-        let stem = crate::generate::file_stem(&job.prompt.text);
+        let Some(form) = self.gen_job.as_mut().filter(|j| j.stage == GenStage::Done) else { return };
+        // The form stays, with its prompt, for the next try.
+        let (results, shown, what) = (std::mem::take(&mut form.results), form.shown, form.what);
+        (form.stage, form.shown) = (GenStage::Edit, 0);
+        let image = what == crate::generate::What::Image;
+        let stem = crate::generate::file_stem(&form.prompt.text);
         let mut saved: Vec<PathBuf> = Vec::new();
-        for (_, result) in job.results.iter().enumerate().filter(|(i, _)| all || *i == job.shown) {
-            let extension = if image { crate::generate::image_extension(&result.bytes) } else { job.what.extension() };
+        for (_, result) in results.iter().enumerate().filter(|(i, _)| all || *i == shown) {
+            let extension = if image { crate::generate::image_extension(&result.bytes) } else { what.extension() };
             // A taken name becomes `name 2.ext`, so several pictures get numbers.
             match root.create_bytes(Path::new(GENERATED_DIR), &format!("{stem}.{extension}"), &result.bytes) {
                 Ok(rel) => saved.push(rel),
@@ -3221,6 +3349,7 @@ impl State {
         if let Some(first) = saved.first().cloned() {
             self.rebuild_rows();
             self.refresh_media();
+            self.refresh_generated();
             self.open_media(&first, tx);
             self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {GENERATED_DIR}", saved.len()) }));
         }
@@ -3305,6 +3434,27 @@ impl State {
             if self.db(|store| store.add_proposal(&source, crate::store::Action::NewBlock, None, &title, &body, &note)).is_some() {
                 self.reload_records();
                 self.notice = Some(Notice::Info("The generated text waits in the Inbox as a block proposal".to_string()));
+            }
+            return;
+        }
+        if job.ask.mode == Mode::Prompt {
+            // The reply only fills the prompt field of the form, as an edit Undo takes back.
+            // Nothing is generated before Send there.
+            let (prompt, negative) = ai::parse_prompt(reply);
+            match self.gen_job.as_mut().filter(|j| j.what == crate::generate::What::Image && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) {
+                Some(form) => {
+                    let replace = |edit: &mut TextEdit, text: &str| edit.undo_group(|e| {
+                        e.set_selection(0, e.text.len());
+                        e.insert(text);
+                    });
+                    replace(&mut form.prompt, &prompt);
+                    if !negative.is_empty() && form.via == crate::generate::Via::Leonardo && form.leonardo.model().negative {
+                        replace(&mut form.negative, &negative);
+                    }
+                    form.stage = GenStage::Edit;
+                    self.notice = Some(Notice::Info("The prompt is in the form. Nothing is generated before Send.".to_string()));
+                }
+                None => self.error("The picture form is no longer open."),
             }
             return;
         }

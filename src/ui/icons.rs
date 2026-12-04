@@ -15,6 +15,8 @@ pub const CHECK: &str = "M0 0h8v1h-8zM0 1h1v6h-1zM7 1h1v6h-1zM0 7h8v1h-8zM2 4h1v
 pub const PLUS: &str = "M2 0h1v5h-1zM0 2h5v1h-5z";
 pub const PENCIL: &str = "M5 0h2v2h-2zM4 1h2v2h-2zM3 2h2v2h-2zM2 3h2v2h-2zM1 4h2v2h-2zM0 6h2v1h-2z";
 pub const TRASH: &str = "M2 0h3v1h-3zM0 1h7v1h-7zM1 3h1v5h-1zM3 3h1v4h-1zM5 3h1v5h-1zM2 7h3v1h-3z";
+/// The mark of an AI operation: a four-point spark with a small one beside it.
+pub const SPARK: &str = "M3 0h1v7h-1zM0 3h7v1h-7zM2 2h3v3h-3zM7 6h1v3h-1zM6 7h3v1h-3z";
 pub const CHEVRON_RIGHT: &str = "M0 0h1v5h-1zM1 1h1v3h-1zM2 2h1v1h-1z";
 
 fn rects(path: &str) -> impl Iterator<Item = [f32; 4]> + '_ {

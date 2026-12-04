@@ -1,7 +1,8 @@
 //! Theme tokens: palette, pixel-grid text styles and the double-line frame.
 //! Values follow the "Rune theme tokens" style guide of the design reference.
 
-use rune::{Color, El, Family, TextStyle, col, el};
+use rune::{Color, El, Family, ScrollSpec, TextStyle, col, el};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 
 pub const FONT: &[u8] = include_bytes!("../../assets/fonts/DepartureMono-Regular.otf");
 pub const FAMILY: &str = "Departure Mono";
@@ -57,6 +58,8 @@ pub struct Theme {
     pub heading: TextStyle,
     /// 33 pt: page title.
     pub display: TextStyle,
+    /// The window's size in points; dialogs are kept inside it.
+    pub window: (f32, f32),
 }
 
 impl Theme {
@@ -93,6 +96,7 @@ impl Theme {
             body: style(16.5, 22.0),
             heading: style(22.0, 33.0),
             display: style(33.0, 44.0),
+            window: (1440.0, 900.0),
         }
     }
 
@@ -103,10 +107,15 @@ impl Theme {
             .child(col().border(2.0, line).fill(fill).grow(1.0).w_full().min_h(0.0).child(inner))
     }
 
-    /// [`Theme::frame`] as tall as `inner`.
+    /// [`Theme::frame`] as tall as `inner`, for dialogs and menus. It never grows past the
+    /// window: what does not fit scrolls inside the frame, so a long text or list can always
+    /// be read and the buttons below it reached.
     pub fn frame_fit(&self, line: Color, fill: Color, inner: El) -> El {
+        let room = (self.window.1 - 66.0).max(220.0);
+        let bar = ScrollBarStyle::native(self.line_dim, self.muted).inside().webkit_parts(10.0, 2.0, 4.0).min_thumb(33.0);
         col().w_full().border(2.0, line).padding(4.0).fill(self.bg)
-            .child(col().w_full().border(2.0, line).fill(fill).child(inner))
+            .child(col().w_full().border(2.0, line).fill(fill)
+                .child(col().key("dialog-scroll").w_full().max_h(room).scroll(ScrollSpec { stick_bottom: false }).child(inner).scroll_bar_styled(bar)))
     }
 }
 

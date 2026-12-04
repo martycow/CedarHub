@@ -192,8 +192,10 @@ pub fn build() -> App<State> {
                 }
             }),
             ("media", |s| s.set_tab(app::Tab::Media)),
+            // A confirmation with a long text and a long path, to check that it stays in its frame.
+            ("confirm", |s| s.prompt = Some(app::Prompt::ToBlender(std::path::PathBuf::from("art/characters/russell/exports/a_very_long_folder_name_without_any_spaces/Russell_v0004_final_final_for_review_really.glb")))),
             ("generate", |s| {
-                s.set_tab(app::Tab::Media);
+                s.set_tab(app::Tab::Generate);
                 s.ask_generate(generate::What::Image);
                 s.gen_via(generate::Via::Leonardo);
                 s.gen_set(|job| {

@@ -2048,7 +2048,7 @@ fn ai_generated_material_waits_in_the_inbox_as_a_block_proposal() {
 
 #[test]
 fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
-    use cedarhub::app::{GenStage, Prompt};
+    use cedarhub::app::GenStage;
     use cedarhub::generate::{Request, What};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
@@ -2063,9 +2063,13 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     let mut f = fixture();
     f.rt.state.gen_runner = fake;
     f.rt.state.keys = Credentials::memory();
+    f.click("tab:Generate");
+    assert!(f.rt.find("gen-empty").is_some() && f.rt.state.gen_job.is_none());
+    f.click("gen-start:image");
+    assert!(f.rt.state.prompt.is_none(), "the form is part of the tab, not a dialog");
     f.click("tab:Media");
-    f.click("media-generate-image");
-    assert_eq!(f.rt.state.prompt, Some(Prompt::Generate));
+    assert!(f.rt.find("media-generate-image").is_none(), "generation lives in its own tab");
+    f.click("tab:Generate");
 
     // An empty prompt sends nothing.
     f.click("gen-send");
@@ -2087,15 +2091,21 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     assert!(f.rt.find("asset-image").is_some(), "the saved picture is open");
 
     // A second one with the same prompt gets its own name; Discard writes nothing.
+    // The form kept the prompt and the size, and the saved file is listed in the tab.
     f.click("asset-close");
-    f.click("media-generate-image");
-    f.click("gen-size:1536x1024");
-    f.click("gen-prompt");
-    f.enter("A lamp in fog");
+    f.click("tab:Generate");
+    assert!(f.rt.find(&path_key("generated", Path::new("generated/a-lamp-in-fog.png"))).is_some());
     f.click("gen-send");
     f.settle("the second picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
-    f.click("prompt-cancel");
+    // Another kind cannot take the form's place while a result waits.
+    f.click("gen-start:sound");
+    assert!(f.error().is_some() && f.rt.state.gen_job.as_ref().unwrap().what == What::Image);
+    f.click("gen-cancel");
     assert_eq!(fs::read_dir(f.root().join("generated")).unwrap().count(), 1);
+    let job = f.rt.state.gen_job.as_ref().unwrap();
+    assert!(job.stage == GenStage::Edit && job.results.is_empty() && job.prompt.text == "A lamp in fog");
+    // Close puts the form away.
+    f.click("gen-cancel");
     assert!(f.rt.state.gen_job.is_none());
 }
 
@@ -2190,27 +2200,30 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     let mut f = fixture();
     f.rt.state.gen_runner = fake;
     f.rt.state.keys = Credentials::memory();
-    f.click("tab:Media");
-    f.click("media-generate-image");
+    f.click("tab:Generate");
+    f.click("gen-start:image");
     assert!(f.rt.find("gen-via:openai").is_some() && f.rt.find("gen-models").is_none(), "OpenAI is where it starts");
     f.click("gen-via:leonardo");
     assert!(f.rt.find("gen-level:ULTRA").is_some(), "Phoenix has three modes");
 
+    // The settings scroll on their own, so each one is brought into sight before the press.
+    let pick = |f: &mut Fixture, key: &str| {
+        let ((cx, cy), (_, y)) = (f.rt.find("gen-options-scroll").unwrap(), f.rt.find(key).unwrap());
+        f.rt.wheel_xy(cx, cy, 0.0, cy - y);
+        f.rt.frame(0.5);
+        f.click(key);
+    };
     // Picks a model does not take go away with the model.
-    f.click("gen-level:ULTRA");
-    f.click("gen-model:concept-art");
+    pick(&mut f, "gen-level:ULTRA");
+    pick(&mut f, "gen-model:concept-art");
     assert!(f.rt.find("gen-level:ULTRA").is_none());
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.level, None);
-    f.click("gen-level:QUALITY");
-    f.click("gen-style:Game Concept");
-    f.click("gen-contrast:HIGH");
-    // The rest of the choices are further down the list.
-    let (x, y) = f.rt.find("gen-contrast:HIGH").unwrap();
-    f.rt.wheel_xy(x, y, 0.0, -400.0);
-    f.rt.frame(0.5);
-    f.click("gen-size:1344x768");
-    f.click("gen-count:2");
-    f.click("gen-negative");
+    pick(&mut f, "gen-level:QUALITY");
+    pick(&mut f, "gen-style:Game Concept");
+    pick(&mut f, "gen-contrast:HIGH");
+    pick(&mut f, "gen-size:1344x768");
+    pick(&mut f, "gen-count:2");
+    pick(&mut f, "gen-negative");
     f.enter("text, logo");
     f.click("gen-prompt");
     f.enter("The gate of the station at night");
@@ -2244,7 +2257,9 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     assert_eq!((f.rt.state.settings.image_via.as_str(), f.rt.state.settings.leonardo_model.as_str()), ("leonardo", "concept-art"));
     assert!(f.disk("../config/settings.toml").contains("leonardo_model = \"concept-art\""));
     f.click("asset-close");
-    f.click("media-generate-image");
+    f.click("tab:Generate");
+    f.click("gen-cancel");
+    f.click("gen-start:image");
     assert!(f.rt.find("gen-style:Game Concept").is_some(), "Concept Art is still picked");
     f.click("gen-prompt");
     f.enter("Fog");
@@ -2253,6 +2268,93 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     f.click("gen-keep");
     assert!(f.root().join("generated/fog.png").is_file());
     assert_eq!(fs::read_dir(f.root().join("generated")).unwrap().count(), 3);
+}
+
+#[test]
+fn the_prompt_writer_asks_ai_for_a_prompt_for_the_picked_model_and_only_fills_the_form() {
+    use cedarhub::ai::{Ask, Mode, Provider};
+    use cedarhub::app::{AiStage, GenStage};
+    use cedarhub::generate::Request;
+    use rune::credentials::Credentials;
+    use std::sync::Mutex;
+    static ASKS: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
+    fn writer(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        ASKS.lock().unwrap().push(ask.clone());
+        Ok("```\nA station gate at night in thick fog, one lamp, wide shot.\nNegative: text, logo\n```\n".to_string())
+    }
+    fn never(_: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        panic!("the prompt writer generates nothing");
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = writer;
+    f.rt.state.gen_runner = never;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Generate");
+    f.click("gen-start:image");
+    f.click("gen-via:leonardo");
+
+    // With no brief and no reference there is nothing to ask about.
+    f.click("gen-write");
+    assert!(f.error().is_some() && f.rt.state.prompt.is_none());
+
+    // A reference is only read into memory; a file that is not a picture is refused.
+    fs::write(f.root().join("ref.png"), TINY_PNG).unwrap();
+    fs::write(f.root().join("fake.png"), "not a picture").unwrap();
+    let (good, bad) = (f.root().join("ref.png"), f.root().join("fake.png"));
+    f.rt.update(|s, _| s.gen_ref_path(&bad));
+    assert!(f.error().is_some_and(|e| e.contains("not a PNG")));
+    f.rt.update(|s, _| s.gen_ref_path(&good));
+    f.rt.frame(0.5);
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().refs.len(), 1);
+    assert!(f.rt.find("gen-ref:1").is_some() && !f.root().join("attachments").exists());
+    f.click("gen-brief");
+    f.enter("the gate at night");
+
+    // The first press only shows what would go, and where.
+    f.click("gen-write");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Ai));
+    assert!(ASKS.lock().unwrap().is_empty(), "nothing is sent before Send");
+    let ask = f.rt.state.ai_job.as_ref().unwrap().ask.clone();
+    assert_eq!((ask.mode, ask.provider, ask.images.len()), (Mode::Prompt, Provider::LmStudio, 1));
+    assert!(ask.text.contains("Target model: Leonardo Phoenix 1.0 (phoenix-v1.0)") && ask.text.contains("Brief:\nthe gate at night"));
+    assert!(ask.text.contains("Negative prompt: taken") && ask.text.contains("1 attached (ref.png)"));
+    assert!(f.rt.state.ai_job.as_ref().unwrap().subject.contains("1 reference picture(s) (ref.png)"));
+    f.click("ai-send");
+    f.settle("the prompt", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done));
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().prompt.text, "", "the reply is reviewed first");
+
+    // Kept, it fills the prompt and the "leave out" field, and that is all.
+    f.click("ai-keep");
+    let job = f.rt.state.gen_job.as_ref().unwrap();
+    assert_eq!((job.prompt.text.as_str(), job.negative.text.as_str()), ("A station gate at night in thick fog, one lamp, wide shot.", "text, logo"));
+    assert!(job.stage == GenStage::Edit && f.rt.state.prompt.is_none() && !f.root().join("generated").exists());
+    assert_eq!(ASKS.lock().unwrap().len(), 1);
+
+    // A model with no negative prompt is told so, and the claude command gets no pictures.
+    f.click("gen-model:flux-dev");
+    f.rt.update(|s, _| s.settings.ai_provider = Provider::ClaudeCode);
+    f.rt.frame(0.5);
+    f.click("gen-write");
+    let job = f.rt.state.ai_job.as_ref().unwrap();
+    assert!(job.ask.images.is_empty() && job.subject.contains("not sent"));
+    assert!(job.ask.text.contains("Negative prompt: not taken") && job.ask.text.contains("picked but not attached"));
+    f.click("prompt-cancel");
+    f.click("gen-ref-drop:1");
+    assert!(f.rt.state.gen_job.as_ref().unwrap().refs.is_empty());
+}
+
+#[test]
+fn a_long_confirmation_text_stays_inside_its_dialog() {
+    let mut f = fixture();
+    let long = PathBuf::from("art/a_very_long_folder_name_without_any_spaces_in_it_at_all/and_a_file_name_that_goes_on_and_on_for_review.glb");
+    f.rt.update(|s, _| s.prompt = Some(Prompt::ToBlender(long)));
+    f.rt.frame(0.5);
+    let ([dx, dy, dw, dh], _) = f.rt.presented("prompt").unwrap();
+    let ([x, y, w, h], _) = f.rt.presented("prompt-body").unwrap();
+    assert!(x >= dx && x + w <= dx + dw, "the text is {w} wide in a dialog {dw} wide");
+    assert!(y >= dy && y + h <= dy + dh && h > 100.0, "the text wraps onto several lines");
+    let (_, wh) = cedarhub::WINDOW_SIZE;
+    assert!(dy >= 0.0 && dy + dh <= wh, "the dialog is inside the window");
 }
 
 #[test]
@@ -2290,8 +2392,8 @@ fn a_generated_sound_needs_its_own_key_and_opens_in_the_player() {
     }
     let mut f = fixture();
     f.rt.state.keys = Credentials::memory();
-    f.click("tab:Media");
-    f.click("media-generate-sound");
+    f.click("tab:Generate");
+    f.click("gen-start:sound");
     f.click("gen-seconds:5");
     f.click("gen-prompt");
     f.enter("Wind in the wires");
@@ -2353,8 +2455,8 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     let mut f = fixture();
     f.rt.state.gen_runner = generate;
     f.rt.state.to_blender_runner = import;
-    f.click("tab:Media");
-    f.click("media-generate-model");
+    f.click("tab:Generate");
+    f.click("gen-start:model");
     f.click("gen-prompt");
     f.enter("a rusty lamp");
     f.click("gen-send");

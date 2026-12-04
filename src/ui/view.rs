@@ -95,9 +95,10 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
 type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
 
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 7] = [
+    let entries: [TabEntry; 8] = [
         ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
         ("Media", icons::ASSETS, (11.0, 8.0), Some(Tab::Media)),
+        ("Generate", icons::SPARK, (9.0, 9.0), Some(Tab::Generate)),
         ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
@@ -140,6 +141,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Stats => ("Statistics", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Media => ("Media", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
+        Tab::Generate => ("Generate with AI", icon(icons::SPARK, (9.0, 9.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -176,7 +178,7 @@ fn move_dialog(s: &State, t: &Theme, rel: &std::path::Path) -> El {
     }
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text(format!("Move {}", rel.file_name().unwrap_or_default().to_string_lossy())).font(t.heading).color(t.title))
-        .child(text("Pick the folder it goes into. Nothing is replaced; links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap())
+        .child(text("Pick the folder it goes into. Nothing is replaced; links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(col().key("move-scroll").w_full().max_h(396.0).padding(4.0).border(2.0, t.line_dim).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
     let dialog = col().key("prompt").role("dialog").label("Move file").w(660.0)
@@ -465,15 +467,15 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
         }
         AssetKind::Foreign => {
             let mut note = col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center()
-                .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap());
+                .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere());
             if s.blender_busy.is_some() {
-                note = note.child(text("Blender is converting a copy for the viewer...").key("asset-blender-busy").font(t.body).color(t.ink).w_full().wrap());
+                note = note.child(text("Blender is converting a copy for the viewer...").key("asset-blender-busy").font(t.body).color(t.ink).w_full().wrap_anywhere());
             } else if s.can_preview_with_blender() {
                 note = note
-                    .child(text("Blender on this computer can convert it for the viewer. It runs without a window, runs no scripts from the file and does not change the file.").font(t.body).color(t.ink_muted).w_full().wrap())
+                    .child(text("Blender on this computer can convert it for the viewer. It runs without a window, runs no scripts from the file and does not change the file.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere())
                     .child(paper_button("asset-blender".to_string(), "Preview with Blender", "Run Blender without a window to show this model here").on_press(|s: &mut State| s.preview_with_blender()));
             } else if crate::blender::converts(&a.name) {
-                note = note.child(text("With Blender installed, CedarHub could show it here.").font(t.body).color(t.ink_muted).w_full().wrap());
+                note = note.child(text("With Blender installed, CedarHub could show it here.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere());
             }
             note.child(outside())
         }
@@ -506,7 +508,7 @@ fn diagram_pane(doc: &crate::app::Doc, t: &Theme) -> Option<El> {
         list = list.child(match rune_mermaid::try_render(src, &style) {
             Ok(drawn) => col().key(format!("diagram:{i}")).role("img").label(format!("Diagram {}", i + 1)).w_full().child(drawn),
             Err(e) => col().key(format!("diagram-error:{i}")).w_full().padding(11.0).border(2.0, t.accent)
-                .child(text(format!("Diagram {}: {e}", i + 1)).font(t.body).color(t.accent).w_full().wrap()),
+                .child(text(format!("Diagram {}: {e}", i + 1)).font(t.body).color(t.accent).w_full().wrap_anywhere()),
         });
     }
     Some(col().key("diagram-pane").w(0.0).grow(1.0).min_w(0.0).h_full().border_sides([0.0, 0.0, 0.0, 2.0], t.ink_muted)
@@ -831,10 +833,10 @@ fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
         .on_submit(|s: &mut State, tx| s.name_submit(tx));
     let mut inner = col().w_full().padding(22.0).gap(22.0)
         .child(text(title).font(t.heading).color(t.title))
-        .child(text(body).font(t.body).color(t.text))
+        .child(text(body).font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(el().w_full().px(11.0).py(8.0).fill(t.paper).border(2.0, t.muted).child(field));
     if let Some(why) = &s.name_error {
-        inner = inner.child(text(why.clone()).key("name-error").role("alert").font(t.body).color(t.accent_hi));
+        inner = inner.child(text(why.clone()).key("name-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
     }
     let inner = inner.child(row().w_full().gap(16.0)
         .child(button(t, "prompt-cancel", "Cancel", false, false).on_press(|s: &mut State| s.prompt_cancel()))
@@ -862,9 +864,6 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Ai {
         return ai_dialog(s, t);
     }
-    if *prompt == Prompt::Generate {
-        return generate_dialog(s, t);
-    }
     if let Prompt::MoveTo(rel) = prompt {
         return move_dialog(s, t, rel);
     }
@@ -879,7 +878,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Generate | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -989,7 +988,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     };
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text(title).font(t.heading).color(t.title))
-        .child(text(body).font(t.body).color(t.text))
+        .child(text(body).key("prompt-body").font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(buttons.w_full());
     let dialog = col().key("prompt").role("alertdialog").label(title).w(560.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
@@ -1054,7 +1053,7 @@ fn ai_settings(s: &State, t: &Theme) -> El {
     } else {
         out = out.child(row().w_full().gap(11.0).items_center()
             .child(name("Models"))
-            .child(el().grow(1.0).min_w(0.0).child(text("the names the claude command takes for its latest models; press one, or type a full model name").key("ai-models-state").font(t.body).color(t.muted).w_full().wrap())));
+            .child(el().grow(1.0).min_w(0.0).child(text("the names the claude command takes for its latest models; press one, or type a full model name").key("ai-models-state").font(t.body).color(t.muted).w_full().wrap_anywhere())));
     }
     if !list.is_empty() {
         let current = s.model_edit.text.trim();
@@ -1097,7 +1096,7 @@ fn ai_settings(s: &State, t: &Theme) -> El {
     } else {
         "A local server: the text stays on this computer. Start the server in LM Studio first.".to_string()
     };
-    out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap())
+    out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap_anywhere())
 }
 
 /// The batch rename dialog: a rule, and the names it gives before anything is renamed.
@@ -1120,11 +1119,11 @@ fn batch_dialog(s: &State, t: &Theme, count: usize) -> El {
                 list = list.child(text(format!("and {} more", names.len() - 8)).font(t.body).color(t.muted));
             }
         }
-        Err(e) => list = list.child(text(e.clone()).key("batch-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap()),
+        Err(e) => list = list.child(text(e.clone()).key("batch-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap_anywhere()),
     }
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text(format!("Rename {count} files")).font(t.heading).color(t.title))
-        .child(text("{name} is the old name, {n} a number from 1 ({n:03} gives 001). Each file keeps its extension. Links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap())
+        .child(text("{name} is the old name, {n} a number from 1 ({n:03} gives 001). Each file keeps its extension. Links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(el().w_full().px(11.0).py(8.0).fill(t.paper).border(2.0, t.muted).child(field))
         .child(list)
         .child(row().w_full().gap(16.0)
@@ -1171,21 +1170,27 @@ fn generation_settings(s: &State, t: &Theme) -> El {
             .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
         .child(col().w_full().gap(8.0).child(text("Unity MCP relay command").font(t.body).color(t.text))
             .child(in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
-        .child(text(format!("Pictures are generated with the OpenAI key above (Images API) or the Leonardo key, sounds with the ElevenLabs key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap())
+        .child(text(format!("Pictures are generated with the OpenAI key above (Images API) or the Leonardo key, sounds with the ElevenLabs key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap_anywhere())
 }
 
 /// The media generation dialog: the prompt and where it goes, then the wait, then the result.
-fn generate_dialog(s: &State, t: &Theme) -> El {
+fn generate_panel(s: &State, t: &Theme) -> El {
     use crate::app::GenStage;
     use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, Via, What};
     use crate::leonardo;
-    let Some(job) = &s.gen_job else { return el() };
+    let Some(job) = &s.gen_job else {
+        let about = "Pick what to generate at the left. You write the prompt (or have AI write one from a brief and reference pictures), look at the settings, and press Send; only then does anything leave this computer. The result is shown first and becomes a file in the project only when you save it.";
+        let inner = col().w_full().padding(22.0).gap(11.0)
+            .child(row().gap(11.0).items_center().child(icon(icons::SPARK, (9.0, 9.0), 3.0, t.accent_hi)).child(text("Nothing is being generated").key("gen-empty").font(t.heading).color(t.title)))
+            .child(el().w_full().max_w(770.0).child(text(about).font(t.body).color(t.muted).w_full().wrap_anywhere()));
+        return col().grow(1.0).min_w(0.0).h_full().child(t.frame(t.line, t.panel, inner));
+    };
     let request = job.request(&s.settings.blender_mcp);
     let via = (job.what == What::Image).then_some(job.via);
     let line = |name: &str, value: String| row().w_full().gap(11.0).items_start()
         .child(el().w(121.0).child(text(name.to_string()).font(t.body).color(t.muted)))
-        .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap()));
-    let cancel = |label: &str| button(t, "prompt-cancel", label, false, false).on_press(|s: &mut State| s.prompt_cancel());
+        .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap_anywhere()));
+    let cancel = |label: &str| button(t, "gen-cancel", label, false, false).on_press(|s: &mut State| s.gen_cancel());
     let send = |label: &str| button(t, "gen-send", label, true, false).on_press(|s: &mut State| s.gen_send());
     // A compact choice button; the picked one is filled.
     let pick = |key: String, label: &str, picked: bool| {
@@ -1200,11 +1205,12 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
         .child(choices.grow(1.0).min_w(0.0));
     let choices = |key: &str, label: &str| row().key(key.to_string()).role("radiogroup").label(label.to_string()).gap(8.0).items_center().flex_wrap();
     let title = format!("Generate: {}", job.what.label().to_lowercase());
-    let mut inner = col().w_full().padding(22.0).gap(11.0)
-        .child(el().pb(11.0).child(text(title).font(t.heading).color(t.title)))
-        .child(line("Provider", request.provider().to_string()))
-        .child(line("Model", request.model().to_string()))
-        .child(line("Goes to", request.destination().to_string()));
+    let head = row().w_full().pb(11.0).gap(11.0).items_center()
+        .child(icon(icons::SPARK, (9.0, 9.0), 3.0, t.accent_hi))
+        .child(text(title).key("gen-title").font(t.heading).color(t.title))
+        .child(el().grow(1.0).min_w(0.0).pl(11.0).child(text(format!("{}, {}", request.provider(), request.model())).key("gen-provider").font(t.body).color(t.text).truncate()));
+    let about = line("Goes to", request.destination().to_string());
+    let mut inner = col().w_full().gap(11.0);
     let editing = matches!(job.stage, GenStage::Edit | GenStage::Failed(_));
     if editing {
         let mut options = col().key("gen-options").w_full().gap(8.0);
@@ -1274,14 +1280,14 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
                         options = options.child(group("Pictures", counts));
                         if model.negative {
                             let field = boxed_input(t, &job.negative, "gen-negative", "What to leave out", "what the picture must not have (optional)")
-                                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the dialog is open").negative);
+                                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").negative);
                             options = options.child(group("Leave out", in_box(t, field)));
                         }
                     }
                 }
             }
             What::Model => {
-                options = options.child(text("One object per request: describe a single thing, in English. Blender must be open with the MCP add-on started.").font(t.body).color(t.muted).w_full().wrap());
+                options = options.child(text("One object per request: describe a single thing, in English. Blender must be open with the MCP add-on started.").font(t.body).color(t.muted).w_full().wrap_anywhere());
             }
             What::Sound => {
                 let mut lengths = choices("gen-lengths", "Length");
@@ -1293,24 +1299,34 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
             }
         }
         let (label, hint) = ("What to generate", "Describe it. Only this text is sent.");
-        let field = col().key("gen-prompt-scroll").w_full().h(110.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+        let field = col().key("gen-prompt-scroll").w_full().grow(1.0).min_h(66.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(text_input(&job.prompt, t.body).key("gen-prompt").label(label.to_string()).color(t.ink)
-                .placeholder(hint.to_string(), t.ink_muted).w_full().autofocus()
+                .placeholder(hint.to_string(), t.ink_muted).w_full()
                 .caret(t.accent_hi, t.focus.alpha(0.45))
-                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the dialog is open").prompt))
+                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").prompt))
             .scroll_bar_styled(bars(t, true));
-        // The choices of a Leonardo model can be taller than the window, so they scroll.
-        inner = inner
-            .child(col().key("gen-options-scroll").w_full().max_h(374.0).scroll(ScrollSpec { stick_bottom: false }).child(options.pr(16.0)).scroll_bar_styled(bars(t, false)))
-            .child(field);
-        if let GenStage::Failed(e) = &job.stage {
-            inner = inner.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap()));
+        // The settings at the left scroll on their own; the prompt and Send stay in sight.
+        let left = col().key("gen-options-scroll").grow(1.0).min_w(0.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(options.pr(16.0)).scroll_bar_styled(bars(t, false));
+        let mut right = col().w(418.0).h_full().gap(11.0);
+        if job.what == What::Image {
+            right = right.child(prompt_writer(s, t, job));
         }
-        let note = "Nothing has been sent yet. Send costs money on the provider's account. Do not ask for a copy of someone else's work.";
-        inner = inner
-            .child(text(note).key("gen-before").font(t.body).color(t.muted).w_full().wrap())
-            .child(row().w_full().pt(11.0).child(cancel("Cancel")).child(spacer()).child(send(if matches!(job.stage, GenStage::Failed(_)) { "Try again" } else { "Send" })));
+        right = right.child(text("PROMPT").font(t.body).color(t.title)).child(field);
+        if let GenStage::Failed(e) = &job.stage {
+            right = right.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap_anywhere()));
+        }
+        let note = "Nothing is sent before Send. Send costs money on the provider's account. Do not ask for a copy of someone else's work.";
+        let foot = row().w_full().pt(16.0).gap(22.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text(note).key("gen-before").font(t.body).color(t.muted).w_full().wrap_anywhere()))
+            .child(cancel("Close"))
+            .child(send(if matches!(job.stage, GenStage::Failed(_)) { "Try again" } else { "Send" }));
+        let form = col().key("gen-form").role("group").label("Generate media").w_full().grow(1.0).min_h(0.0).padding(22.0)
+            .child(head)
+            .child(about)
+            .child(row().w_full().grow(1.0).min_h(0.0).pt(16.0).gap(22.0).child(left).child(right))
+            .child(foot);
+        return col().grow(1.0).min_w(0.0).h_full().child(t.frame(t.line, t.panel, form));
     } else if job.stage == GenStage::Waiting {
         if via == Some(Via::Leonardo) {
             inner = inner.child(line("Settings", request.leonardo.summary()));
@@ -1321,7 +1337,7 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
         inner = inner
             .child(line("Prompt", request.prompt.clone()))
             .child(el().py(22.0).child(text("Sent. Waiting for the result; this can take a minute.").key("gen-waiting").font(t.body).color(t.title)))
-            .child(row().w_full().child(cancel("Cancel").autofocus()));
+            .child(row().w_full().child(cancel("Cancel")));
     } else {
         let result = job.results.get(job.shown);
         let bytes = result.map_or(0, |r| r.bytes.len() as u64);
@@ -1332,7 +1348,7 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
                 .child(text(match job.what {
                     What::Model => format!("{} of GLB arrived; the model is also in the Blender scene. Save it to see it in the viewer.", crate::stats::size(bytes)),
                     _ => format!("{} of MP3 arrived. Save it to hear it in the player.", crate::stats::size(bytes)),
-                }).font(t.body).color(t.ink).w_full().wrap()),
+                }).font(t.body).color(t.ink).w_full().wrap_anywhere()),
         };
         inner = inner
             .child(line("Prompt", request.prompt.clone()))
@@ -1347,18 +1363,104 @@ fn generate_dialog(s: &State, t: &Theme) -> El {
             inner = inner.child(row().w_full().gap(11.0).items_center().child(shots).child(text(size).font(t.body).color(t.muted)));
         }
         let note = format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::app::GENERATED_DIR);
-        let mut buttons = row().w_full().pt(11.0).gap(11.0).child(cancel("Discard").autofocus()).child(spacer());
+        let mut buttons = row().w_full().pt(11.0).gap(11.0).child(cancel("Discard")).child(spacer());
         if several {
             buttons = buttons.child(button(t, "gen-keep-all", &format!("Save all {}", job.results.len()), false, false).on_press_tx(|s: &mut State, tx| s.gen_keep(true, tx)));
         }
         inner = inner
-            .child(el().w_full().child(text(note).key("gen-note").font(t.body).color(t.accent).w_full().wrap()))
+            .child(el().w_full().child(text(note).key("gen-note").font(t.body).color(t.accent).w_full().wrap_anywhere()))
             .child(buttons.child(button(t, "gen-keep", if several { "Save this one" } else { "Save to project" }, true, false).on_press_tx(|s: &mut State, tx| s.gen_keep(false, tx))));
     }
-    let dialog = col().key("prompt").role("dialog").label("Generate media").w(if job.what == What::Image { 990.0 } else { 770.0 })
-        .modal(true, |s: &mut State| s.prompt_cancel())
-        .child(t.frame_fit(t.focus, t.panel, inner));
-    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+    // Waiting and the result: one column that scrolls when the window is short.
+    let page = col().w_full().max_w(990.0).padding(22.0).gap(11.0).child(head).child(about).child(inner);
+    let scroll = col().key("gen-scroll").role("group").label("Generate media").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(page).scroll_bar_styled(bars(t, false));
+    col().grow(1.0).min_w(0.0).h_full().child(t.frame(t.line, t.panel, scroll))
+}
+
+/// A button that starts an AI request: the spark marks it apart from the plain commands.
+fn ai_button(t: &Theme, key: &str, label: &str, help: &str) -> El {
+    row().key(key.to_string()).role("button").label(label.to_string()).help(help.to_string()).focusable(true)
+        .h(38.0).px(16.0).gap(11.0).items_center().border(2.0, t.accent_hi).fill(t.bar).hover_fill(t.selected)
+        .focus_ring(2.0, 2.0, t.focus)
+        .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.accent_hi))
+        .child(text(label.to_string()).font(t.body).color(t.text))
+}
+
+/// The prompt writer of the picture form: a brief, reference pictures, and a request to the
+/// AI provider that writes a prompt for the model picked at the left.
+fn prompt_writer(s: &State, t: &Theme, job: &crate::app::GenJob) -> El {
+    let brief = col().key("gen-brief-scroll").w_full().h(60.0).padding(8.0).fill(t.paper).border(2.0, t.ink)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(text_input(&job.brief, t.body).key("gen-brief").label("In a few words, what you want".to_string()).color(t.ink)
+            .placeholder("In a few words: what should be in the picture?".to_string(), t.ink_muted).w_full()
+            .caret(t.accent_hi, t.focus.alpha(0.45))
+            .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").brief))
+        .scroll_bar_styled(bars(t, true));
+    let mut refs = row().key("gen-refs").role("list").label("Reference pictures").w_full().gap(8.0).items_center().flex_wrap();
+    for (i, r) in job.refs.iter().enumerate() {
+        refs = refs.child(row().key(format!("gen-ref:{}", i + 1)).h(33.0).pl(8.0).gap(8.0).items_center().border(2.0, t.line_dim).max_w(220.0)
+            .child(el().min_w(0.0).child(text(format!("{} ({})", r.name, crate::stats::size(r.bytes))).font(t.body).color(t.text).truncate()))
+            .child(el().key(format!("gen-ref-drop:{}", i + 1)).role("button").label(format!("Remove the reference {}", r.name)).focusable(true)
+                .size(29.0, 29.0).center().hover_fill(t.selected).focus_ring(2.0, 0.0, t.focus)
+                .child(text("x").font(t.body).color(t.muted))
+                .on_press(move |s: &mut State| s.gen_drop_ref(i))));
+    }
+    if job.refs.len() < crate::ai::MAX_PICTURES {
+        refs = refs.child(small_button(t, "gen-ref-add".to_string(), "+ Reference", "Add a reference picture (PNG, JPEG, WebP or GIF, up to 3 MB). It is only read; it goes to the AI provider with the request you confirm.")
+            .on_press_tx(|s: &mut State, tx| s.gen_ask_ref(tx)));
+    }
+    let provider = s.settings.ai_provider.label();
+    col().key("gen-writer").role("group").label("Prompt writer").w_full().padding(11.0).gap(8.0).border(2.0, t.line_dim)
+        .child(row().w_full().gap(8.0).items_center()
+            .child(text("PROMPT WRITER").font(t.body).color(t.title))
+            .child(el().grow(1.0).min_w(0.0).child(text(format!("by {provider}")).font(t.body).color(t.muted).truncate())))
+        .child(brief)
+        .child(refs)
+        .child(row().w_full().child(spacer()).child(ai_button(t, "gen-write", "Write prompt", "Ask the AI provider of Settings to write a prompt for the picked model from the brief and the references. You see what is sent and confirm first; the reply only fills the prompt field.")
+            .on_press(|s: &mut State| s.ask_prompt())))
+}
+
+/// The Generate tab's side: what can be generated, and the files generated so far.
+fn generate_list(s: &State, t: &Theme) -> El {
+    use crate::generate::What;
+    let kinds: [(What, &str, &str, &str, usize); 3] = [
+        (What::Image, "image", "AI image", "OpenAI, Leonardo", 4),
+        (What::Model, "model", "AI 3D", "Blender MCP", 2),
+        (What::Sound, "sound", "AI sound", "ElevenLabs", 6),
+    ];
+    let mut starts = col().key("gen-kinds").role("radiogroup").label("What to generate").w_full().gap(8.0);
+    for (what, id, name, about, tint) in kinds {
+        let on = s.gen_job.as_ref().is_some_and(|j| j.what == what);
+        let tint = t.tags[tint % t.tags.len()];
+        starts = starts.child(row().key(format!("gen-start:{id}")).role("radio").label(format!("{name}. {about}")).checked(on).focusable(true)
+            .help("Opens the form. Nothing is sent before Send, and the result is saved only if you keep it.")
+            .w_full().h(60.0).gap(11.0).items_center().border(2.0, if on { t.accent_hi } else { t.line })
+            .fill(if on { t.selected } else { t.bar }).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .child(el().w(8.0).h_full().fill(tint))
+            .child(icon(icons::SPARK, (9.0, 9.0), 3.0, if on { t.accent_hi } else { tint }))
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(text(name).font(t.body).color(if on { t.title } else { t.text }))
+                .child(text(about).font(t.body).color(t.muted).truncate()))
+            .on_press(move |s: &mut State| s.ask_generate(what)));
+    }
+    let mut list = col().key("generated").role("list").label("Generated files").w_full().gap(2.0);
+    if s.generated.is_empty() {
+        list = list.child(text(format!("Saved results appear here, in {}/.", crate::app::GENERATED_DIR)).font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    for item in s.generated.iter().take(200) {
+        let rel = item.rel.clone();
+        list = list.child(row().key(path_key("generated", &item.rel)).role("button").label(format!("{}, {}", item.name, item.kind.label())).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().grow(1.0).min_w(0.0).child(text(item.name.clone()).font(t.body).color(t.text).truncate()))
+            .child(text(crate::stats::size(item.bytes)).font(t.body).color(t.muted))
+            .on_press_tx(move |s: &mut State, tx| s.open_media(&rel, tx)));
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0)
+        .child(row().w_full().pb(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(text("GENERATE").font(t.body).color(t.title)))
+        .child(starts)
+        .child(row().w_full().pt(11.0).pb(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(text("GENERATED").font(t.body).color(t.title)))
+        .child(col().key("generated-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
+    col().w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
 
 /// The AI request dialog: what is sent and where, then the wait, then the reply to review.
@@ -1366,7 +1468,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
     let Some(job) = &s.ai_job else { return el() };
     let line = |name: &str, value: String| row().w_full().gap(11.0).items_start()
         .child(el().w(121.0).child(text(name.to_string()).font(t.body).color(t.muted)))
-        .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap()));
+        .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap_anywhere()));
     // Read-only: these fields have no edit handler.
     let boxed = |key: &str, label: &str, edit: &TextEdit| col().key(format!("{key}-scroll")).w_full().h(264.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
         .scroll(ScrollSpec { stick_bottom: false })
@@ -1395,7 +1497,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
             .child(el().py(22.0).child(text("Sent. Waiting for the reply.").key("ai-waiting").font(t.body).color(t.title)))
             .child(row().w_full().child(cancel("Cancel").autofocus())),
         AiStage::Failed(e) => inner
-            .child(el().w_full().py(11.0).child(text(e.clone()).key("ai-error").font(t.body).color(t.accent).w_full().wrap()))
+            .child(el().w_full().py(11.0).child(text(e.clone()).key("ai-error").font(t.body).color(t.accent).w_full().wrap_anywhere()))
             .child(row().w_full().child(cancel("Close").autofocus()).child(spacer()).child(send("Try again"))),
         AiStage::Done => {
             let (note, keep) = match job.ask.mode {
@@ -1404,10 +1506,11 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                 Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
                 Mode::Tasks => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
                 Mode::Chat => ("", "Close"),
+                Mode::Prompt => ("A prompt written by AI. It only fills the prompt field of the form, where you can edit it; nothing is generated before you press Send there.", "Use as prompt"),
                 Mode::Generate(_) => ("AI material, not design. It becomes a block proposal in the Inbox; nothing is a block until you apply it there, and your blocks do not change.", "Send to Inbox"),
             };
             inner
-                .child(el().w_full().child(text(note).key("ai-note").font(t.body).color(t.accent).w_full().wrap()))
+                .child(el().w_full().child(text(note).key("ai-note").font(t.body).color(t.accent).w_full().wrap_anywhere()))
                 .child(boxed("ai-result", "The reply (read-only)", &job.result))
                 .child(row().w_full().pt(11.0).child(cancel("Discard").autofocus()).child(spacer())
                     .child(button(t, "ai-keep", keep, true, false).on_press(|s: &mut State| s.ai_keep())))
@@ -1442,7 +1545,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text("Font smoothing").font(t.body).color(t.text))
             .child(modes))
         .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
-            .font(t.body).color(t.muted).w_full().wrap());
+            .font(t.body).color(t.muted).w_full().wrap_anywhere());
     let editor = col().w_full().gap(16.0)
         .child(row().w_full().gap(11.0).items_center()
             .child(text("Text wrap in editors").font(t.body).color(t.text))
@@ -1477,7 +1580,7 @@ fn unity_dialog(s: &State, t: &Theme) -> El {
     let picked = job.picked.and_then(|at| job.tools.get(at));
     let mut inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Unity editor").font(t.heading).color(t.title))
-        .child(text("CedarHub starts the Unity MCP relay, which talks to the Unity editor open on this project. The tools are the editor's own. A tool runs only after you confirm it, and what it does is done in Unity: undo it there.").font(t.body).color(t.muted).w_full().wrap());
+        .child(text("CedarHub starts the Unity MCP relay, which talks to the Unity editor open on this project. The tools are the editor's own. A tool runs only after you confirm it, and what it does is done in Unity: undo it there.").font(t.body).color(t.muted).w_full().wrap_anywhere());
     let boxed = |key: &str, label: &str, edit: &rune::TextEdit, h: f32, editable: bool| {
         let field = text_input(edit, t.body).key(key.to_string()).label(label.to_string()).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45));
         let field = if editable { field.on_edit(|s: &mut State| { let job = s.unity_editor.as_mut().expect("the dialog is open"); job.error = None; &mut job.arguments }) } else { field.read_only(true) };
@@ -1489,13 +1592,13 @@ fn unity_dialog(s: &State, t: &Theme) -> El {
             let waiting = job.stage == UnityStage::Listing;
             inner = inner
                 .child(text(if waiting { "Asking the editor for its tools..." } else { "Nothing is started yet. Unity must be open on this project with its MCP server on; the first time, Unity asks you to approve CedarHub." })
-                    .key("unity-note").font(t.body).color(t.text).w_full().wrap())
+                    .key("unity-note").font(t.body).color(t.text).w_full().wrap_anywhere())
                 .child(row().w_full().gap(16.0).child(close()).child(spacer())
                     .child(button(t, "unity-connect", "Connect", true, false).disabled(waiting).opacity(if waiting { 0.45 } else { 1.0 }).autofocus().on_press(|s: &mut State| s.unity_connect())));
         }
         UnityStage::Failed(e) => {
             inner = inner
-                .child(text(e.clone()).key("unity-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap())
+                .child(text(e.clone()).key("unity-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap_anywhere())
                 .child(row().w_full().gap(16.0).child(close()).child(spacer())
                     .children((!job.tools.is_empty()).then(|| button(t, "unity-back", "Back to the tools", false, false).on_press(|s: &mut State| s.unity_back())))
                     .child(button(t, "unity-connect", "Connect again", true, false).on_press(|s: &mut State| s.unity_connect())));
@@ -1518,15 +1621,15 @@ fn unity_dialog(s: &State, t: &Theme) -> El {
                     detail = detail
                         .child(text(tool.name.clone()).key("unity-picked").font(t.body).color(t.title).truncate())
                         .child(col().w_full().max_h(110.0).scroll(ScrollSpec { stick_bottom: false })
-                            .child(text(if about.is_empty() { "The editor gives no description.".to_string() } else { about }).font(t.body).color(t.text).w_full().wrap()).scroll_bar_styled(bars(t, false)))
+                            .child(text(if about.is_empty() { "The editor gives no description.".to_string() } else { about }).font(t.body).color(t.text).w_full().wrap_anywhere()).scroll_bar_styled(bars(t, false)))
                         .child(text("Arguments (JSON)").font(t.body).color(t.muted))
                         .child(boxed("unity-arguments", "Arguments as JSON", &job.arguments, 154.0, true))
-                        .children((!optional.is_empty()).then(|| text(format!("Also takes: {}", optional.join(", "))).font(t.body).color(t.muted).w_full().wrap()));
+                        .children((!optional.is_empty()).then(|| text(format!("Also takes: {}", optional.join(", "))).font(t.body).color(t.muted).w_full().wrap_anywhere()));
                 }
                 None => detail = detail.child(text("Pick a tool on the left.").font(t.body).color(t.muted)),
             }
             if let Some(e) = &job.error {
-                detail = detail.child(text(e.clone()).key("unity-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap());
+                detail = detail.child(text(e.clone()).key("unity-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
             }
             inner = inner
                 .child(row().w_full().gap(22.0).items_start()
@@ -1543,10 +1646,10 @@ fn unity_dialog(s: &State, t: &Theme) -> El {
             let name = picked.map(|tool| tool.name.clone()).unwrap_or_default();
             let reads = picked.is_some_and(|tool| tool.read_only);
             inner = inner
-                .child(text(if waiting { format!("Running {name} in Unity...") } else { format!("Run {name} in the Unity editor with these arguments?") }).key("unity-confirm").font(t.body).color(t.text).w_full().wrap())
+                .child(text(if waiting { format!("Running {name} in Unity...") } else { format!("Run {name} in the Unity editor with these arguments?") }).key("unity-confirm").font(t.body).color(t.text).w_full().wrap_anywhere())
                 .child(boxed("unity-arguments-shown", "The arguments that are sent", &job.arguments, 198.0, false))
                 .child(text(if reads { "The editor says this tool only reads. That is its own word." } else { "This tool can change the project open in Unity. CedarHub cannot undo it: use Undo in Unity or your version control." })
-                    .key("unity-warning").font(t.body).color(if reads { t.muted } else { t.accent }).w_full().wrap())
+                    .key("unity-warning").font(t.body).color(if reads { t.muted } else { t.accent }).w_full().wrap_anywhere())
                 .child(row().w_full().gap(16.0)
                     .child(if waiting { close() } else { button(t, "unity-back", "Back", false, false).autofocus().on_press(|s: &mut State| s.unity_back()) })
                     .child(spacer())
@@ -1589,7 +1692,7 @@ fn presets_dialog(s: &State, t: &Theme) -> El {
             .children(here.then(|| text("here already").font(t.body).color(t.ink_muted))));
     }
     let preview = col().grow(1.0).min_w(0.0).gap(11.0)
-        .child(text(shown.map(|p| p.about.clone()).unwrap_or_default()).key("preset-about").font(t.body).color(t.text).w_full().wrap())
+        .child(text(shown.map(|p| p.about.clone()).unwrap_or_default()).key("preset-about").font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(col().key("preset-blocks").w_full().h(330.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
             .scroll(ScrollSpec { stick_bottom: false }).child(blocks).scroll_bar_styled(bars(t, true)));
     let field = boxed_input(t, &s.preset_name, "preset-name", "Preset name", "its name")
@@ -1598,7 +1701,7 @@ fn presets_dialog(s: &State, t: &Theme) -> El {
     let can_save = !s.blocks.is_empty();
     let mut inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Block presets").font(t.heading).color(t.title))
-        .child(text("A preset is a set of prepared, empty blocks for the parts of a game. Adding one creates only the blocks this project does not have yet, each with headings to fill in.").font(t.body).color(t.muted).w_full().wrap())
+        .child(text("A preset is a set of prepared, empty blocks for the parts of a game. Adding one creates only the blocks this project does not have yet, each with headings to fill in.").font(t.body).color(t.muted).w_full().wrap_anywhere())
         .child(row().w_full().gap(22.0).items_start()
             .child(col().key("preset-list").w(280.0).h(374.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
             .child(preview))
@@ -1608,7 +1711,7 @@ fn presets_dialog(s: &State, t: &Theme) -> El {
             .child(button(t, "preset-save", "Save preset", false, false).disabled(!can_save).opacity(if can_save { 1.0 } else { 0.45 })
                 .help("Keeps the titles, categories and headings of the blocks, not their texts").on_press(|s: &mut State| s.preset_save())));
     if let Some(e) = &s.preset_error {
-        inner = inner.child(text(e.clone()).key("preset-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap());
+        inner = inner.child(text(e.clone()).key("preset-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
     }
     let mut buttons = row().w_full().gap(16.0)
         .child(button(t, "prompt-cancel", "Close", false, false).on_press(|s: &mut State| s.prompt_cancel()));
@@ -1686,7 +1789,7 @@ fn board(s: &State, t: &Theme) -> El {
             }
             let title = row().key(format!("card:{}", task.id)).role("button").label(format!("Open {}", task.title)).focusable(true)
                 .w_full().focus_ring(2.0, 2.0, t.accent_hi)
-                .child(text(task.title.clone()).font(t.body).color(if status == "done" { t.ink_muted } else { t.ink }).w_full().wrap().max_lines(3))
+                .child(text(task.title.clone()).font(t.body).color(if status == "done" { t.ink_muted } else { t.ink }).w_full().wrap_anywhere().max_lines(3))
                 .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Task, open.clone()), tx));
             let foot = row().w_full().gap(4.0).items_center()
                 .child(text("!".repeat(task.priority as usize)).font(t.body).color(t.accent))
@@ -2134,7 +2237,7 @@ fn document_panel(s: &State, t: &Theme) -> El {
         document::Export::Missing => Some(format!("The exported file {file} is gone. Export again to write it.")),
     };
     if let Some(note) = export {
-        meta = meta.child(text(note).key("document-export-state").font(t.body).color(t.accent).w_full().wrap());
+        meta = meta.child(text(note).key("document-export-state").font(t.body).color(t.accent).w_full().wrap_anywhere());
     }
 
     // The assembled text is read-only: it has no edit handler, and changes are made in the blocks.
@@ -2213,7 +2316,7 @@ fn media_list(s: &State, t: &Theme) -> El {
             .on_payload_drop_as(move |s: &mut State, file: &MediaDrag, _, _| s.move_media(&file.0, &drop)));
     }
     if s.media_partial {
-        list = list.child(text("The project has more folders than the list shows.").font(t.body).color(t.accent_hi).w_full().wrap());
+        list = list.child(text("The project has more folders than the list shows.").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
     }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
         .child(row().w_full().pb(8.0).gap(8.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
@@ -2250,10 +2353,7 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
     let header = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
         .child(row().w_full().gap(11.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text(title).key("media-title").font(t.heading).color(t.ink).truncate()))
-            .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted))
-            .child(chip("media-generate-image".to_string(), "AI image", false).help("Generate a picture from a prompt with OpenAI or Leonardo. Nothing is sent before Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Image)))
-            .child(chip("media-generate-model".to_string(), "AI 3D", false).help("Generate a 3D model from a prompt through the Blender MCP server. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Model)))
-            .child(chip("media-generate-sound".to_string(), "AI sound", false).help("Generate a sound from a prompt with ElevenLabs. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Sound))))
+            .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted)))
         .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
     // The file commands act on the ticked tiles. The Unity project is only read, so it gets none.
     let locked = s.locked(&s.media_dir);
@@ -2372,7 +2472,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
     if let Some((title, day)) = &k.oldest_open {
         pace = pace.child(el().w_full().h(2.0).fill(t.line_dim))
             .child(text("Oldest open task").font(t.body).color(t.muted))
-            .child(text(format!("{title} (since {day})")).key("stat:oldest").font(t.body).color(t.text).w_full().wrap());
+            .child(text(format!("{title} (since {day})")).key("stat:oldest").font(t.body).color(t.text).w_full().wrap_anywhere());
     }
 
     let mut tags = body();
@@ -2400,7 +2500,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
         .child(stat(t, "versions", "Versions stored", b.versions.to_string(), quiet(b.versions as usize)))
         .child(stat(t, "blocks-empty", "Empty blocks", b.empty.to_string(), alarm(b.empty)));
     if let Some((title, n)) = &b.most_revised {
-        blocks = blocks.child(text(format!("Most revised: {title} (v{n})")).font(t.body).color(t.muted).w_full().wrap());
+        blocks = blocks.child(text(format!("Most revised: {title} (v{n})")).font(t.body).color(t.muted).w_full().wrap_anywhere());
     }
 
     let stale = s.documents.iter().filter(|d| d.stale).count();
@@ -2434,7 +2534,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
     }
     files = files.child(stat(t, "empty-files", "Empty files", f.empty.to_string(), alarm(f.empty as usize)));
     if f.partial {
-        files = files.child(text(format!("The project has more than {} entries; the numbers cover the first ones.", crate::stats::MAX_ENTRIES)).font(t.body).color(t.accent_hi).w_full().wrap());
+        files = files.child(text(format!("The project has more than {} entries; the numbers cover the first ones.", crate::stats::MAX_ENTRIES)).font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
     }
 
     let mut heavy = body();
@@ -2475,7 +2575,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
             .child(el().w_full().h(2.0).fill(t.line_dim))
             .child(stat(t, "unity-assets", "Files in Assets", format!("{} / {}", u.assets, crate::stats::size(u.bytes)), n(u.assets)));
         if u.partial {
-            numbers = numbers.child(text(format!("Assets has more than {} entries; the numbers cover the first ones.", crate::unity::MAX_ENTRIES)).font(t.body).color(t.accent_hi).w_full().wrap());
+            numbers = numbers.child(text(format!("Assets has more than {} entries; the numbers cover the first ones.", crate::unity::MAX_ENTRIES)).font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
         }
         let mut lists = body().child(text("Build scenes").font(t.body).color(t.muted));
         if u.build_scenes.is_empty() {
@@ -2555,7 +2655,7 @@ fn inbox_panel(s: &State, t: &Theme) -> El {
         let inner = col().w_full().grow(1.0).center().padding(44.0).gap(11.0)
             .child(text("Nothing is waiting.").font(t.body).color(t.ink_muted))
             .child(text("An AI client connected with `cedarhub --mcp <folder> --allow-proposals` can propose tasks and blocks. They change nothing until you apply them here.")
-                .font(t.body).color(t.ink_muted).w_full().wrap());
+                .font(t.body).color(t.ink_muted).w_full().wrap_anywhere());
         return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner));
     };
     let block = s.proposal_block(p);
@@ -2576,18 +2676,18 @@ fn inbox_panel(s: &State, t: &Theme) -> El {
         (Action::EditBlock, None) => "The block of this proposal is gone.".to_string(),
     };
     let mut meta = col().mx(22.0).py(11.0).gap(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
-        .child(text(format!("From: {} (as the client names itself), {}", p.source, p.created_at.replace('T', " ").replace('Z', " UTC"))).key("proposal-source").font(t.body).color(t.ink_muted).w_full().wrap())
-        .child(text(effect).key("proposal-effect").font(t.body).color(t.ink).w_full().wrap());
+        .child(text(format!("From: {} (as the client names itself), {}", p.source, p.created_at.replace('T', " ").replace('Z', " UTC"))).key("proposal-source").font(t.body).color(t.ink_muted).w_full().wrap_anywhere())
+        .child(text(effect).key("proposal-effect").font(t.body).color(t.ink).w_full().wrap_anywhere());
     if !p.note.is_empty() {
-        meta = meta.child(text(format!("Its reason: {}", p.note)).key("proposal-note").font(t.body).color(t.ink).w_full().wrap());
+        meta = meta.child(text(format!("Its reason: {}", p.note)).key("proposal-note").font(t.body).color(t.ink).w_full().wrap_anywhere());
     }
     if let (Some(b), Some(base)) = (block, p.base_version)
         && b.version != base
     {
         meta = meta.child(text(format!("The block changed after this was proposed (v{base} then, v{} now). Compare the texts before applying.", b.version))
-            .key("proposal-stale").font(t.body).color(t.accent).w_full().wrap());
+            .key("proposal-stale").font(t.body).color(t.accent).w_full().wrap_anywhere());
     }
-    meta = meta.child(text("The text below was written by an AI client. It is shown as text only; nothing in it is run.").font(t.small).color(t.ink_muted).w_full().wrap());
+    meta = meta.child(text("The text below was written by an AI client. It is shown as text only; nothing in it is run.").font(t.small).color(t.ink_muted).w_full().wrap_anywhere());
 
     // Read-only texts: no edit handler.
     let pane = |key: &str, title: String, edit: &TextEdit| {
@@ -2626,7 +2726,7 @@ fn section_dialog(s: &State, t: &Theme) -> El {
     }
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text("Add a section").font(t.heading).color(t.title))
-        .child(text("The block is added at its newest version.").font(t.body).color(t.muted))
+        .child(text("The block is added at its newest version.").font(t.body).color(t.muted).w_full().wrap_anywhere())
         .child(col().key("pick-scroll").w_full().max_h(297.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
     let dialog = col().key("prompt").role("dialog").label("Add a section").w(640.0)
@@ -2666,7 +2766,7 @@ fn history_dialog(s: &State, t: &Theme) -> El {
             .scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, true)));
     let inner = col().w_full().padding(22.0).gap(22.0)
         .child(text("Version history").font(t.heading).color(t.title))
-        .child(text("Restore fills the editor. Nothing is saved until Save. Times are UTC.").font(t.body).color(t.muted))
+        .child(text("Restore fills the editor. Nothing is saved until Save. Times are UTC.").font(t.body).color(t.muted).w_full().wrap_anywhere())
         .child(row().w_full().gap(22.0).items_start()
             .child(col().key("version-scroll").max_h(330.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
             .child(preview))
@@ -2700,11 +2800,11 @@ fn chat_panel(s: &State, t: &Theme) -> El {
         Provider::LmStudio => "LM Studio on this computer".to_string(),
     };
     let goes = text(format!("Send goes to {} ({}{}). Change it in Settings.", provider.label(), to, if model.is_empty() { String::new() } else { format!(", {model}") }))
-        .key("chat-destination").font(t.body).color(t.muted).w_full().wrap();
+        .key("chat-destination").font(t.body).color(t.muted).w_full().wrap_anywhere();
 
     let mut turns = col().w_full().gap(11.0).pr(11.0);
     if s.chat.is_empty() {
-        turns = turns.child(text("Ask about the design, a task or the open text. The chat is kept only until CedarHub closes, and it cannot change the project.").font(t.body).color(t.muted).w_full().wrap());
+        turns = turns.child(text("Ask about the design, a task or the open text. The chat is kept only until CedarHub closes, and it cannot change the project.").font(t.body).color(t.muted).w_full().wrap_anywhere());
     }
     for (i, turn) in s.chat.iter().enumerate() {
         let who = match (turn.user, turn.note.is_empty()) {
@@ -2715,14 +2815,14 @@ fn chat_panel(s: &State, t: &Theme) -> El {
         turns = turns.child(col().key(format!("chat-turn:{i}")).w_full().gap(4.0).padding(8.0)
             .border_sides([0.0, 0.0, 0.0, 2.0], if turn.user { t.line } else { t.accent_hi })
             .fill(if turn.user { t.bar } else { t.selected })
-            .child(text(who).font(t.small).color(t.muted).w_full().wrap())
-            .child(text(turn.text.clone()).font(t.body).color(t.text).w_full().wrap()));
+            .child(text(who).font(t.small).color(t.muted).w_full().wrap_anywhere())
+            .child(text(turn.text.clone()).font(t.body).color(t.text).w_full().wrap_anywhere()));
     }
     if s.chat_waiting {
         turns = turns.child(text("Sent. Waiting for the reply.").key("chat-waiting").font(t.body).color(t.title));
     }
     if let Some(e) = &s.chat_error {
-        turns = turns.child(text(e.clone()).key("chat-error").font(t.body).color(t.accent).w_full().wrap());
+        turns = turns.child(text(e.clone()).key("chat-error").font(t.body).color(t.accent).w_full().wrap_anywhere());
     }
 
     let attachment = s.chat_attachment();
@@ -2768,7 +2868,8 @@ fn chat_panel(s: &State, t: &Theme) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = Theme::new(cx.env().scale);
+    let mut t = Theme::new(cx.env().scale);
+    t.window = cx.window_size();
     cx.focus_ring(2.0, 2.0, t.focus);
     let inset = cx.titlebar_inset();
     let (side, main) = match s.tab.kind() {
@@ -2776,6 +2877,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
         None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
+        None if s.tab == Tab::Generate => (generate_list(s, &t), generate_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
@@ -2832,7 +2934,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

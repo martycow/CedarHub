@@ -280,6 +280,43 @@ pub fn image_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// The picture model a prompt is written for, in words for the AI that writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptTarget {
+    pub name: String,
+    /// The form of prompt this model follows best.
+    pub how: &'static str,
+    /// Whether the form has a separate "leave out" field for this model.
+    pub negative: bool,
+    pub settings: String,
+}
+
+const HOW_SENTENCES: &str = "plain descriptive sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; 40 to 120 words; no keyword lists, weights or parameter flags";
+const HOW_GPT: &str = "plain, exact sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; words that must be drawn as lettering go in quotes; no keyword lists, weights or parameter flags";
+const HOW_FLUX: &str = "natural, detailed sentences in the order subject, action, setting, lighting, style; describe what is wanted, never what is unwanted; no keyword lists, weights or parameter flags";
+const HOW_IDEOGRAM: &str = "descriptive sentences; it is strong at lettering and graphic layout, so words to draw go in quotes and the layout is described; then style, palette and lighting";
+const HOW_SEEDREAM: &str = "short concrete sentences for one clear scene: subject and action, setting, style, lighting, palette";
+const HOW_TAGS: &str = "comma-separated phrases, the most important first: subject, its details, setting, lighting, palette, then medium and style words; under 60 words, because later words weigh less";
+
+/// What the prompt writer is told about the model `request` goes to.
+pub fn prompt_target(request: &Request) -> PromptTarget {
+    match request.via {
+        Via::OpenAi => PromptTarget { name: format!("OpenAI {}", request.model()), how: HOW_GPT, negative: false, settings: request.size.clone() },
+        Via::Leonardo => {
+            let model = request.leonardo.model();
+            let how = match model.id {
+                id if id.contains("gpt-image") => HOW_GPT,
+                id if id.starts_with("flux") || id.starts_with("krea") => HOW_FLUX,
+                id if id.contains("ideogram") => HOW_IDEOGRAM,
+                id if id.contains("seedream") => HOW_SEEDREAM,
+                id if id.starts_with("phoenix") || id.starts_with("lucid") => HOW_SENTENCES,
+                _ => HOW_TAGS,
+            };
+            PromptTarget { name: format!("Leonardo {} ({})", model.label, model.id), how, negative: model.negative, settings: request.leonardo.summary() }
+        }
+    }
+}
+
 /// A file name for what `prompt` made: its first words, lower case, joined by `-`.
 pub fn file_stem(prompt: &str) -> String {
     let mut words: Vec<String> = Vec::new();
