@@ -2047,13 +2047,14 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     use cedarhub::app::{GenStage, Prompt};
     use cedarhub::generate::{Request, What};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn fake(request: &Request, _: &Credentials) -> Result<Vec<u8>, String> {
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
         CALLS.fetch_add(1, Ordering::SeqCst);
         assert_eq!((request.what, request.prompt.as_str(), request.size.as_str()), (What::Image, "A lamp in fog", "1536x1024"));
+        assert_eq!(request.provider(), "OpenAI");
         // A 1 x 1 PNG.
-        Ok(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+        Ok(vec![vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
             0, 0, 0, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0, 5, 0, 1, 0xff, 0x89, 0x99, 0x3d, 0x1d,
-            0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+            0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]])
     }
     let mut f = fixture();
     f.rt.state.gen_runner = fake;
@@ -2095,12 +2096,155 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
 }
 
 #[test]
+fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_picked() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::{Request, Via, What};
+    use cedarhub::leonardo;
+    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        // Two pictures, the second one a JPEG by its first bytes (the stand-in decodes as PNG).
+        Ok(vec![TINY_PNG.to_vec(), TINY_PNG.to_vec()])
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Media");
+    f.click("media-generate-image");
+    assert!(f.rt.find("gen-via:openai").is_some() && f.rt.find("gen-models").is_none(), "OpenAI is where it starts");
+    f.click("gen-via:leonardo");
+    assert!(f.rt.find("gen-level:ULTRA").is_some(), "Phoenix has three modes");
+
+    // Picks a model does not take go away with the model.
+    f.click("gen-level:ULTRA");
+    f.click("gen-model:concept-art");
+    assert!(f.rt.find("gen-level:ULTRA").is_none());
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.level, None);
+    f.click("gen-level:QUALITY");
+    f.click("gen-style:Game Concept");
+    f.click("gen-contrast:HIGH");
+    // The rest of the choices are further down the list.
+    let (x, y) = f.rt.find("gen-contrast:HIGH").unwrap();
+    f.rt.wheel_xy(x, y, 0.0, -400.0);
+    f.rt.frame(0.5);
+    f.click("gen-size:1344x768");
+    f.click("gen-count:2");
+    f.click("gen-negative");
+    f.enter("text, logo");
+    f.click("gen-prompt");
+    f.enter("The gate of the station at night");
+    assert!(SENT.lock().unwrap().is_empty(), "nothing is sent before Send");
+    f.click("gen-send");
+    f.settle("the pictures", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+
+    let sent = SENT.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    let request = &sent[0];
+    assert_eq!((request.what, request.via, request.provider(), request.model()), (What::Image, Via::Leonardo, "Leonardo", "Concept Art"));
+    assert_eq!(request.prompt, "The gate of the station at night");
+    let body: serde_json::Value = serde_json::from_str(&leonardo::create(&request.leonardo, &request.prompt, "k").body).unwrap();
+    assert_eq!(body, serde_json::json!({
+        "model": "concept-art", "public": false,
+        "parameters": { "prompt": "The gate of the station at night", "width": 1344, "height": 768, "quantity": 2, "mode": "QUALITY",
+            "style_ids": ["09d2b5b5-d7c5-4c02-905d-9f84051640f4"], "contrast": "HIGH", "negative_prompt": "text, logo", "prompt_enhance": "OFF" },
+    }));
+
+    // Both pictures are here; nothing is a file yet.
+    assert!(f.rt.find("gen-picture").is_some() && f.rt.find("gen-result:2").is_some());
+    assert!(!f.root().join("generated").exists());
+    f.click("gen-result:2");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().shown, 1);
+    f.click("gen-keep-all");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("generated/the-gate-of-the-station-at.png").is_file());
+    assert!(f.root().join("generated/the-gate-of-the-station-at 2.png").is_file());
+
+    // The dialog opens on Leonardo and that model the next time, and "Save this one" keeps one.
+    assert_eq!((f.rt.state.settings.image_via.as_str(), f.rt.state.settings.leonardo_model.as_str()), ("leonardo", "concept-art"));
+    assert!(f.disk("../config/settings.toml").contains("leonardo_model = \"concept-art\""));
+    f.click("asset-close");
+    f.click("media-generate-image");
+    assert!(f.rt.find("gen-style:Game Concept").is_some(), "Concept Art is still picked");
+    f.click("gen-prompt");
+    f.enter("Fog");
+    f.click("gen-send");
+    f.settle("the second pair", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    f.click("gen-keep");
+    assert!(f.root().join("generated/fog.png").is_file());
+    assert_eq!(fs::read_dir(f.root().join("generated")).unwrap().count(), 3);
+}
+
+#[test]
+fn a_figma_frame_comes_in_by_its_link_and_only_a_figma_link_is_sent() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::{Request, Via};
+    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Media");
+    f.click("media-generate-image");
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    f.click("gen-via:figma");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().prompt.text, "", "a prompt is not a link");
+
+    // Text that is not a link to a Figma frame goes nowhere.
+    f.click("gen-prompt");
+    f.enter("https://www.figma.com.evil.example/design/AbCdEf0123456789abcdEF/Art?node-id=1-2");
+    f.click("gen-send");
+    assert!(matches!(&f.rt.state.gen_job.as_ref().unwrap().stage, GenStage::Failed(e) if e.starts_with("Paste a link")));
+    assert!(SENT.lock().unwrap().is_empty());
+
+    f.rt.update(|s, _| s.gen_set(|j| j.prompt = rune::TextEdit::new("https://www.figma.com/design/AbCdEf0123456789abcdEF/Cedar-Station?node-id=12-345&t=abc")));
+    f.click("gen-scale:4");
+    f.click("gen-send");
+    f.settle("the frame", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    assert_eq!((sent.len(), sent[0].via, sent[0].scale, sent[0].provider()), (1, Via::Figma, 4, "Figma"));
+    assert!(f.rt.find("gen-keep-all").is_none());
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("generated/figma-cedar-station-12-345.png").is_file());
+}
+
+#[test]
+fn the_leonardo_and_figma_keys_are_kept_in_the_credential_store_only() {
+    let mut f = fixture();
+    f.rt.state.keys = Credentials::memory();
+    f.click("settings");
+    f.settle("the key states", |s| s.media_keys.iter().all(|k| k.state == cedarhub::ai::KeyState::Missing));
+    for (id, service, secret) in [("leonardo-key", cedarhub::leonardo::SERVICE, "leo-secret-1"), ("figma-key", cedarhub::figma::SERVICE, "figd_secret-2")] {
+        f.click(id);
+        for c in secret.chars() {
+            f.rt.key(KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() });
+        }
+        f.click(&format!("{id}-save"));
+        f.settle("the key is stored", |s| s.media_keys.iter().filter(|k| k.state == cedarhub::ai::KeyState::Stored).count() >= 1 && s.media_keys.iter().all(|k| k.edit.text.is_empty()));
+        let stored = f.rt.state.keys.read(service).unwrap().expect("the key is in the store");
+        assert_eq!(stored.secret(), secret.as_bytes());
+    }
+    f.click("settings-close");
+    let settings = f.disk("../config/settings.toml");
+    assert!(!settings.contains("secret"), "{settings}");
+    f.click("settings");
+    f.click("leonardo-key-remove");
+    f.settle("the key is gone", |s| s.media_keys[1].state == cedarhub::ai::KeyState::Missing);
+    assert!(f.rt.state.keys.read(cedarhub::leonardo::SERVICE).unwrap().is_none());
+    assert!(f.rt.state.keys.read(cedarhub::figma::SERVICE).unwrap().is_some());
+}
+
+#[test]
 fn a_generated_sound_needs_its_own_key_and_opens_in_the_player() {
     use cedarhub::app::GenStage;
     use cedarhub::generate::{Request, What};
-    fn fake(request: &Request, _: &Credentials) -> Result<Vec<u8>, String> {
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
         assert_eq!((request.what, request.seconds), (What::Sound, 5));
-        Ok(b"ID3 not really a sound".to_vec())
+        Ok(vec![b"ID3 not really a sound".to_vec()])
     }
     let mut f = fixture();
     f.rt.state.keys = Credentials::memory();
@@ -2156,9 +2300,9 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     use cedarhub::app::GenStage;
     use cedarhub::generate::{Request, What};
     static IMPORTS: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
-    fn generate(request: &Request, _: &Credentials) -> Result<Vec<u8>, String> {
+    fn generate(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
         assert_eq!((request.what, request.prompt.as_str(), request.command.as_str()), (What::Model, "a rusty lamp", "uvx mcp-for-blender"));
-        Ok(triangle_glb())
+        Ok(vec![triangle_glb()])
     }
     fn import(command: &str, src: &Path) -> Result<String, String> {
         IMPORTS.lock().unwrap().push((command.to_string(), src.to_path_buf()));

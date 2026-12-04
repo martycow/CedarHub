@@ -1,5 +1,5 @@
-//! Generated media: a picture from the OpenAI Images API, a sound from the ElevenLabs sound
-//! effects API. A request is built whole before anything is sent, so the user can be shown
+//! Generated media: a picture from the OpenAI Images API or the Leonardo API (or a frame
+//! rendered by Figma), a sound from the ElevenLabs sound effects API. A request is built whole before anything is sent, so the user can be shown
 //! all of it; the reply is bytes that the user looks at before they become a project file.
 
 use base64::Engine;
@@ -23,6 +23,40 @@ pub const SOUND_SECONDS: [u32; 5] = [0, 2, 5, 10, 22];
 
 /// The Keychain service of the ElevenLabs key. The OpenAI key is the one text requests use.
 pub const ELEVENLABS_SERVICE: &str = "app.cedarhub.elevenlabs.api-key";
+
+/// Where a picture comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Via {
+    #[default]
+    OpenAi,
+    Leonardo,
+    /// Not a generator: a frame of a Figma file, rendered by Figma. See [`crate::figma`].
+    Figma,
+}
+
+impl Via {
+    pub const ALL: [Via; 3] = [Via::OpenAi, Via::Leonardo, Via::Figma];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Via::OpenAi => "openai",
+            Via::Leonardo => "leonardo",
+            Via::Figma => "figma",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Via> {
+        Via::ALL.into_iter().find(|via| via.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Via::OpenAi => "OpenAI",
+            Via::Leonardo => "Leonardo",
+            Via::Figma => "Figma",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What {
@@ -92,10 +126,42 @@ pub struct Request {
     pub seconds: u32,
     /// 3D models: the command of the Blender MCP server.
     pub command: String,
+    /// Images: where the picture comes from. With [`Via::Figma`] the prompt is a frame link.
+    pub via: Via,
+    /// Images from Leonardo: the model and its settings.
+    pub leonardo: crate::leonardo::Options,
+    /// Images from Figma: the scale the frame is rendered at.
+    pub scale: u32,
 }
 
 impl Request {
+    fn image_via(&self) -> Option<Via> {
+        (self.what == What::Image).then_some(self.via)
+    }
+
+    pub fn provider(&self) -> &'static str {
+        match self.image_via() {
+            Some(Via::Leonardo) => "Leonardo",
+            Some(Via::Figma) => "Figma",
+            _ => self.what.provider(),
+        }
+    }
+
+    /// Where the prompt goes, as the dialog shows it.
+    pub fn destination(&self) -> &'static str {
+        match self.image_via() {
+            Some(Via::Leonardo) => "cloud.leonardo.ai (Leonardo API), paid from the credits of your Leonardo key. The pictures stay private in your Leonardo library",
+            Some(Via::Figma) => "api.figma.com (Figma REST API) with your Figma token: only the file key, the frame id and the scale from the link. Figma renders the frame as it is; nothing is generated and the file is not changed",
+            _ => self.what.destination(),
+        }
+    }
+
     pub fn model(&self) -> &str {
+        match self.image_via() {
+            Some(Via::Leonardo) => return self.leonardo.model().label,
+            Some(Via::Figma) => return "none: Figma renders the frame",
+            _ => {}
+        }
         match (self.model.trim(), self.what) {
             ("", What::Image) => IMAGE_MODEL,
             ("", What::Sound) => SOUND_MODEL,
@@ -156,31 +222,74 @@ pub fn reply(what: What, status: u16, body: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.is_empty() { Err(format!("{} sent an empty reply.", what.provider())) } else { Ok(bytes) }
 }
 
-/// How the app sends a generation; tests put a function of their own here.
-pub type Runner = fn(&Request, &Credentials) -> Result<Vec<u8>, String>;
+/// How the app sends a generation; tests put a function of their own here. A reply is one
+/// file, or several pictures when the request asked for more than one.
+pub type Runner = fn(&Request, &Credentials) -> Result<Vec<Vec<u8>>, String>;
 
-/// Sends `request` and returns the media bytes. Blocks; call it off the UI thread.
-pub fn run(request: &Request, keys: &Credentials) -> Result<Vec<u8>, String> {
-    let what = request.what;
-    if what == What::Model {
-        return crate::blender::generate_model(&request.command, &request.prompt, crate::workspace::MAX_MODEL_BYTES);
+/// The key stored under `service`, read for one request.
+pub(crate) fn key(keys: &Credentials, service: &str, provider: &str) -> Result<String, String> {
+    match keys.read(service) {
+        Ok(Some(found)) => Ok(String::from_utf8_lossy(found.secret()).into_owned()),
+        Ok(None) => Err(format!("No API key for {provider}. Add one in Settings.")),
+        Err(e) => Err(format!("Cannot read the {provider} key: {e}")),
     }
-    let key = match keys.read(what.service()) {
-        Ok(Some(found)) => String::from_utf8_lossy(found.secret()).into_owned(),
-        Ok(None) => return Err(format!("No API key for {}. Add one in Settings.", what.provider())),
-        Err(e) => return Err(format!("Cannot read the {} key: {e}", what.provider())),
-    };
-    let call = http(request, &key);
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into();
-    let mut post = agent.post(&call.url);
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into()
+}
+
+/// Sends `call` as a POST and returns the status and up to `limit` bytes of the reply.
+pub(crate) fn post(provider: &str, call: &Http, limit: u64) -> Result<(u16, Vec<u8>), String> {
+    let mut post = agent().post(&call.url);
     for (name, value) in &call.headers {
         post = post.header(*name, value);
     }
-    let unreachable = |e: ureq::Error| format!("Cannot reach {}: {e}", what.provider());
+    let unreachable = |e: ureq::Error| format!("Cannot reach {provider}: {e}");
     let mut response = post.send(call.body.as_str()).map_err(unreachable)?;
     let status = response.status().as_u16();
-    let body = response.body_mut().with_config().limit(MAX_REPLY_BYTES).read_to_vec().map_err(unreachable)?;
-    reply(what, status, &body)
+    let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(unreachable)?;
+    Ok((status, body))
+}
+
+/// A GET of `url`, which must be https, with `headers`.
+pub(crate) fn get(provider: &str, url: &str, headers: &[(&'static str, String)], limit: u64) -> Result<(u16, Vec<u8>), String> {
+    if !url.starts_with("https://") {
+        return Err(format!("{provider} named an address that is not https."));
+    }
+    let mut get = agent().get(url);
+    for (name, value) in headers {
+        get = get.header(*name, value);
+    }
+    let unreachable = |e: ureq::Error| format!("Cannot reach {provider}: {e}");
+    let mut response = get.call().map_err(unreachable)?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(unreachable)?;
+    Ok((status, body))
+}
+
+/// Sends `request` and returns the media bytes. Blocks; call it off the UI thread.
+pub fn run(request: &Request, keys: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+    let what = request.what;
+    match (what, request.via) {
+        (What::Model, _) => return crate::blender::generate_model(&request.command, &request.prompt, crate::workspace::MAX_MODEL_BYTES).map(|bytes| vec![bytes]),
+        (What::Image, Via::Leonardo) => return crate::leonardo::run(&request.leonardo, &request.prompt, keys),
+        (What::Image, Via::Figma) => return crate::figma::run(&request.prompt, request.scale, keys),
+        _ => {}
+    }
+    let key = key(keys, what.service(), what.provider())?;
+    let (status, body) = post(what.provider(), &http(request, &key), MAX_REPLY_BYTES)?;
+    reply(what, status, &body).map(|bytes| vec![bytes])
+}
+
+/// The extension for a picture, from its first bytes; providers send PNG, JPEG or WebP.
+pub fn image_extension(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [0xFF, 0xD8, 0xFF, ..] => "jpg",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
+        [b'G', b'I', b'F', b'8', ..] => "gif",
+        _ => "png",
+    }
 }
 
 /// A file name for what `prompt` made: its first words, lower case, joined by `-`.
@@ -201,7 +310,7 @@ mod tests {
     use super::*;
 
     fn request(what: What) -> Request {
-        Request { what, prompt: "A lamp \"in\" fog".to_string(), model: String::new(), size: "1536x1024".to_string(), seconds: 5, command: String::new() }
+        Request { what, prompt: "A lamp \"in\" fog".to_string(), model: String::new(), size: "1536x1024".to_string(), seconds: 5, command: String::new(), via: Via::OpenAi, leonardo: Default::default(), scale: 1 }
     }
 
     #[test]
@@ -233,6 +342,23 @@ mod tests {
         assert_eq!(reply(What::Sound, 401, detail.as_bytes()).unwrap_err(), "ElevenLabs answered 401: Invalid API key");
         assert_eq!(reply(What::Sound, 500, b"oops").unwrap_err(), "ElevenLabs answered 500.");
         assert!(run(&request(What::Sound), &Credentials::memory()).unwrap_err().starts_with("No API key for ElevenLabs"));
+    }
+
+    #[test]
+    fn a_picture_request_names_its_own_provider_and_destination() {
+        let leonardo = Request { via: Via::Leonardo, ..request(What::Image) };
+        assert_eq!((leonardo.provider(), leonardo.model()), ("Leonardo", "Phoenix 1.0"));
+        assert!(leonardo.destination().starts_with("cloud.leonardo.ai"));
+        let figma = Request { via: Via::Figma, ..request(What::Image) };
+        assert_eq!(figma.provider(), "Figma");
+        assert!(figma.destination().starts_with("api.figma.com"));
+        // Only pictures have a choice: a sound stays with its provider.
+        assert_eq!(Request { via: Via::Leonardo, ..request(What::Sound) }.provider(), "ElevenLabs");
+        assert!(run(&leonardo, &Credentials::memory()).unwrap_err().starts_with("No API key for Leonardo"));
+        assert!(run(&figma, &Credentials::memory()).unwrap_err().starts_with("Paste a link"));
+        assert_eq!(Via::from_id("leonardo"), Some(Via::Leonardo));
+        assert_eq!(Via::from_id("other"), None);
+        assert_eq!([image_extension(b"\x89PNG"), image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), image_extension(b"RIFF\0\0\0\0WEBPVP8 "), image_extension(b"")], ["png", "jpg", "webp", "png"]);
     }
 
     #[test]

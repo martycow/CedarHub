@@ -95,6 +95,10 @@ pub struct Settings {
     pub blender_mcp: String,
     /// The command that starts the Unity MCP relay; empty means the relay Unity installed.
     pub unity_mcp: String,
+    /// Where the picture dialog starts: `openai`, `leonardo` or `figma`.
+    pub image_via: String,
+    /// The Leonardo model picked last, by its id; empty means the first one.
+    pub leonardo_model: String,
 }
 
 /// The settings key of a provider's model.
@@ -118,6 +122,8 @@ impl Default for Settings {
             diagrams: true,
             blender_mcp: crate::blender::MCP_COMMAND.to_string(),
             unity_mcp: String::new(),
+            image_via: String::new(),
+            leonardo_model: String::new(),
         }
     }
 }
@@ -186,6 +192,8 @@ impl Settings {
                 "diagrams" => s.diagrams = value != "off",
                 "blender_mcp" if !value.trim().is_empty() => s.blender_mcp = value.trim().to_string(),
                 "unity_mcp" => s.unity_mcp = value.trim().to_string(),
+                "image_via" => s.image_via = crate::generate::Via::from_id(value.trim()).filter(|via| *via != Default::default()).map(|via| via.id().to_string()).unwrap_or_default(),
+                "leonardo_model" => s.leonardo_model = crate::leonardo::model_index(value.trim()).filter(|i| *i > 0).map(|i| crate::leonardo::MODELS[i].id.to_string()).unwrap_or_default(),
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
                 key => {
@@ -208,7 +216,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -240,6 +248,12 @@ impl Settings {
         }
         if self.blender_mcp != crate::blender::MCP_COMMAND {
             lines.push(format!("blender_mcp = {}", quote(&self.blender_mcp)));
+        }
+        if !self.image_via.is_empty() {
+            lines.push(format!("image_via = {}", quote(&self.image_via)));
+        }
+        if !self.leonardo_model.is_empty() {
+            lines.push(format!("leonardo_model = {}", quote(&self.leonardo_model)));
         }
         if !self.diagrams {
             lines.push("diagrams = \"off\"".to_string());

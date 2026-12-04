@@ -327,23 +327,40 @@ pub enum GenStage {
     Done,
 }
 
+/// One file that came back from a generation; in memory only until Save.
+pub struct GenResult {
+    pub bytes: Vec<u8>,
+    /// A picture, decoded for the dialog.
+    pub image: Option<(Image, [u32; 2])>,
+}
+
 /// One media generation, from the prompt to the file.
 pub struct GenJob {
     pub what: crate::generate::What,
+    /// What to generate; with [`crate::generate::Via::Figma`], the link to a frame.
     pub prompt: TextEdit,
-    /// Images: an index into [`crate::generate::IMAGE_SIZES`].
+    /// Images from OpenAI: an index into [`crate::generate::IMAGE_SIZES`].
     pub size: usize,
     /// Sounds: an index into [`crate::generate::SOUND_SECONDS`].
     pub seconds: usize,
+    /// Images: where the picture comes from.
+    pub via: crate::generate::Via,
+    /// Images from Leonardo: the model and its settings (the negative prompt is in `negative`).
+    pub leonardo: crate::leonardo::Options,
+    pub negative: TextEdit,
+    /// Images from Figma: an index into [`crate::figma::SCALES`].
+    pub scale: usize,
     pub stage: GenStage,
-    /// What came back; in memory only until Save.
-    pub bytes: Vec<u8>,
-    /// The picture that came back, decoded for the dialog.
-    pub image: Option<(Image, [u32; 2])>,
+    pub results: Vec<GenResult>,
+    /// The result on show, when several pictures came back.
+    pub shown: usize,
 }
 
 impl GenJob {
     pub fn request(&self, command: &str) -> crate::generate::Request {
+        let mut leonardo = self.leonardo.clone();
+        leonardo.negative = self.negative.text.trim().chars().take(1000).collect();
+        leonardo.fit();
         crate::generate::Request {
             what: self.what,
             prompt: self.prompt.text.trim().chars().take(crate::generate::MAX_PROMPT_CHARS).collect(),
@@ -351,7 +368,64 @@ impl GenJob {
             size: crate::generate::IMAGE_SIZES[self.size].to_string(),
             seconds: crate::generate::SOUND_SECONDS[self.seconds],
             command: command.to_string(),
+            via: self.via,
+            leonardo,
+            scale: crate::figma::SCALES[self.scale.min(crate::figma::SCALES.len() - 1)],
         }
+    }
+}
+
+/// A key of a media provider, kept in the credential store and set in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKey {
+    Sound,
+    Leonardo,
+    Figma,
+}
+
+impl MediaKey {
+    pub const ALL: [MediaKey; 3] = [MediaKey::Sound, MediaKey::Leonardo, MediaKey::Figma];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn service(self) -> &'static str {
+        match self {
+            MediaKey::Sound => crate::generate::ELEVENLABS_SERVICE,
+            MediaKey::Leonardo => crate::leonardo::SERVICE,
+            MediaKey::Figma => crate::figma::SERVICE,
+        }
+    }
+
+    /// The prefix of the element keys of its settings row.
+    pub fn id(self) -> &'static str {
+        match self {
+            MediaKey::Sound => "sound-key",
+            MediaKey::Leonardo => "leonardo-key",
+            MediaKey::Figma => "figma-key",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            MediaKey::Sound => "Sound generation key (ElevenLabs)",
+            MediaKey::Leonardo => "Concept art key (Leonardo API)",
+            MediaKey::Figma => "Figma personal access token",
+        }
+    }
+}
+
+/// One [`MediaKey`] as Settings shows it.
+pub struct MediaKeySlot {
+    pub edit: TextEdit,
+    pub state: KeyState,
+    reply: Latest<KeyState>,
+}
+
+impl MediaKeySlot {
+    fn new() -> MediaKeySlot {
+        MediaKeySlot { edit: TextEdit::new("").secure(), state: KeyState::Unknown, reply: Latest::default() }
     }
 }
 
@@ -515,7 +589,7 @@ pub struct State {
     pub gen_job: Option<GenJob>,
     /// Sends media generations; tests put a stand-in here.
     pub gen_runner: crate::generate::Runner,
-    gen_reply: Latest<Result<Vec<u8>, String>>,
+    gen_reply: Latest<Result<Vec<Vec<u8>>, String>>,
     /// Settings: the ElevenLabs key field and what the Keychain holds.
     /// The folders that are the Unity project (the game itself); CedarHub only reads in them.
     pub game_dirs: Vec<PathBuf>,
@@ -549,9 +623,8 @@ pub struct State {
     to_blender_reply: Latest<Result<String, String>>,
     /// Imports a model into the running Blender; tests put a stand-in here.
     pub to_blender_runner: fn(&str, &Path) -> Result<String, String>,
-    pub sound_key_edit: TextEdit,
-    pub sound_key_state: KeyState,
-    sound_key_reply: Latest<KeyState>,
+    /// The media provider keys, by [`MediaKey::index`].
+    pub media_keys: [MediaKeySlot; 3],
     /// The Blender command, when one is installed. Tests put a stand-in here.
     pub blender: Option<PathBuf>,
     /// The model Blender is converting for the viewer now.
@@ -676,9 +749,7 @@ impl State {
             to_blender_busy: None,
             to_blender_reply: Latest::default(),
             to_blender_runner: crate::blender::import_into_scene,
-            sound_key_edit: TextEdit::new("").secure(),
-            sound_key_state: KeyState::Unknown,
-            sound_key_reply: Latest::default(),
+            media_keys: [MediaKeySlot::new(), MediaKeySlot::new(), MediaKeySlot::new()],
             blender: crate::blender::find(),
             blender_busy: None,
             blender_reply: Latest::default(),
@@ -2520,7 +2591,9 @@ impl State {
         self.ai_reply.set_waker(waker.clone());
         self.gen_reply.set_waker(waker.clone());
         self.to_blender_reply.set_waker(waker.clone());
-        self.sound_key_reply.set_waker(waker.clone());
+        for slot in &mut self.media_keys {
+            slot.reply.set_waker(waker.clone());
+        }
         self.blender_reply.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
@@ -2600,25 +2673,34 @@ impl State {
             }
             changed = true;
         }
-        if let Some(state) = self.sound_key_reply.take() {
-            self.sound_key_state = state;
-            changed = true;
+        for slot in &mut self.media_keys {
+            if let Some(state) = slot.reply.take() {
+                slot.state = state;
+                changed = true;
+            }
         }
         if let Some(reply) = self.gen_reply.take() {
-            let decoded = match &reply {
-                Ok(bytes) if self.gen_job.as_ref().is_some_and(|j| j.what == crate::generate::What::Image) => {
-                    let image = self.images.load(bytes.clone());
-                    let size = image.wait().map_err(|e| format!("The reply is not a picture CedarHub can show: {e}"));
-                    Some(size.map(|size| (image, size)))
+            let pictures = self.gen_job.as_ref().is_some_and(|j| j.what == crate::generate::What::Image);
+            // Every picture is decoded before any is shown: a reply that is not a picture fails whole.
+            let results: Result<Vec<GenResult>, String> = reply.and_then(|files| {
+                if files.is_empty() {
+                    return Err("Nothing came back.".to_string());
                 }
-                _ => None,
-            };
+                files.into_iter().map(|bytes| {
+                    if !pictures {
+                        return Ok(GenResult { bytes, image: None });
+                    }
+                    let image = self.images.load(bytes.clone());
+                    let size = image.wait().map_err(|e| format!("The reply is not a picture CedarHub can show: {e}"))?;
+                    Ok(GenResult { bytes, image: Some((image, size)) })
+                }).collect()
+            });
             if let Some(job) = self.gen_job.as_mut().filter(|j| j.stage == GenStage::Waiting) {
-                match (reply, decoded) {
-                    (Err(e), _) | (Ok(_), Some(Err(e))) => job.stage = GenStage::Failed(e),
-                    (Ok(bytes), picture) => {
-                        job.bytes = bytes;
-                        job.image = picture.and_then(Result::ok);
+                match results {
+                    Err(e) => job.stage = GenStage::Failed(e),
+                    Ok(results) => {
+                        job.results = results;
+                        job.shown = 0;
                         job.stage = GenStage::Done;
                     }
                 }
@@ -2722,8 +2804,10 @@ impl State {
     pub fn open_settings(&mut self) {
         self.settings_open = true;
         self.load_ai_fields();
-        self.sound_key_edit = TextEdit::new("").secure();
-        self.check_sound_key();
+        for key in MediaKey::ALL {
+            self.media_keys[key.index()].edit = TextEdit::new("").secure();
+            self.media_key_request(key, KeyOp::Check);
+        }
     }
 
     pub fn close_settings(&mut self) {
@@ -2997,14 +3081,42 @@ impl State {
         if self.prompt.is_some() || self.root.is_none() {
             return;
         }
-        self.gen_job = Some(GenJob { what, prompt: TextEdit::new(""), size: 0, seconds: 0, stage: GenStage::Edit, bytes: Vec::new(), image: None });
+        // A picture starts where the last one was asked for.
+        let via = crate::generate::Via::from_id(&self.settings.image_via).unwrap_or_default();
+        let leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        self.gen_job = Some(GenJob {
+            what, prompt: TextEdit::new(""), size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""), scale: 1,
+            stage: GenStage::Edit, results: Vec::new(), shown: 0,
+        });
         self.prompt = Some(Prompt::Generate);
+    }
+
+    /// Generation dialog: picks where a picture comes from. What was typed is kept, except
+    /// that a prompt is not a Figma link and a link is not a prompt.
+    pub fn gen_via(&mut self, via: crate::generate::Via) {
+        use crate::generate::Via;
+        self.gen_set(|job| {
+            if job.what == crate::generate::What::Image && job.via != via {
+                if (job.via == Via::Figma) != (via == Via::Figma) {
+                    job.prompt = TextEdit::new("");
+                }
+                job.via = via;
+            }
+        });
+    }
+
+    /// Generation dialog, after the result: shows another of the pictures that came back.
+    pub fn gen_show(&mut self, index: usize) {
+        if let Some(job) = self.gen_job.as_mut().filter(|j| j.stage == GenStage::Done && index < j.results.len()) {
+            job.shown = index;
+        }
     }
 
     /// Generation dialog, before Send: changes what is asked for. The prompt stays.
     pub fn gen_set(&mut self, change: impl FnOnce(&mut GenJob)) {
         if let Some(job) = self.gen_job.as_mut().filter(|j| matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) {
             change(job);
+            job.leonardo.fit();
             job.stage = GenStage::Edit;
         }
     }
@@ -3012,57 +3124,86 @@ impl State {
     /// Generation dialog: the user pressed Send, so the prompt goes out, off the UI thread.
     pub fn gen_send(&mut self) {
         let Some(job) = self.gen_job.as_mut().filter(|j| matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
+        let figma = job.what == crate::generate::What::Image && job.via == crate::generate::Via::Figma;
         if job.prompt.text.trim().is_empty() {
-            job.stage = GenStage::Failed("Write what to generate first.".to_string());
+            job.stage = GenStage::Failed(if figma { "Paste the link to a Figma frame first." } else { "Write what to generate first." }.to_string());
+            return;
+        }
+        // A link that is not a Figma frame is refused here, before anything is sent.
+        if figma && let Err(e) = crate::figma::parse_link(&job.prompt.text) {
+            job.stage = GenStage::Failed(e);
             return;
         }
         job.stage = GenStage::Waiting;
         let runner = self.gen_runner;
-        self.gen_reply.request((job.request(&self.settings.blender_mcp), self.keys.clone()), move |(request, keys)| runner(&request, &keys));
+        let request = job.request(&self.settings.blender_mcp);
+        let picked = (job.what == crate::generate::What::Image).then_some((job.via, job.leonardo.model));
+        self.gen_reply.request((request, self.keys.clone()), move |(request, keys)| runner(&request, &keys));
+        if let Some((via, model)) = picked {
+            let via = if via == Default::default() { String::new() } else { via.id().to_string() };
+            let model = if model == 0 { String::new() } else { crate::leonardo::MODELS[model].id.to_string() };
+            if (via.as_str(), model.as_str()) != (self.settings.image_via.as_str(), self.settings.leonardo_model.as_str()) {
+                self.settings.image_via = via;
+                self.settings.leonardo_model = model;
+                self.persist_settings();
+            }
+        }
     }
 
-    /// Generation dialog: saves what came back as a new file in `generated/` and opens it.
-    /// Nothing is replaced.
-    pub fn gen_keep(&mut self, tx: &mut Tx) {
+    /// Generation dialog: saves what came back as new files in `generated/` and opens the
+    /// first one. With `all` unset only the picture on show is saved. Nothing is replaced.
+    pub fn gen_keep(&mut self, all: bool, tx: &mut Tx) {
         if self.prompt != Some(Prompt::Generate) {
             return;
         }
         let Some(job) = self.gen_job.take().filter(|j| j.stage == GenStage::Done) else { return };
         self.prompt = None;
         let Some(root) = self.root.clone() else { return };
-        let name = format!("{}.{}", crate::generate::file_stem(&job.prompt.text), job.what.extension());
-        match root.create_bytes(Path::new(GENERATED_DIR), &name, &job.bytes) {
-            Ok(rel) => {
-                self.rebuild_rows();
-                self.refresh_media();
-                self.open_media(&rel, tx);
-                self.notice = Some(Notice::Info(format!("Saved {}", rel.display())));
+        let image = job.what == crate::generate::What::Image;
+        let stem = match crate::figma::parse_link(&job.prompt.text) {
+            Ok(frame) if image && job.via == crate::generate::Via::Figma => frame.stem(),
+            _ => crate::generate::file_stem(&job.prompt.text),
+        };
+        let mut saved: Vec<PathBuf> = Vec::new();
+        for (_, result) in job.results.iter().enumerate().filter(|(i, _)| all || *i == job.shown) {
+            let extension = if image { crate::generate::image_extension(&result.bytes) } else { job.what.extension() };
+            // A taken name becomes `name 2.ext`, so several pictures get numbers.
+            match root.create_bytes(Path::new(GENERATED_DIR), &format!("{stem}.{extension}"), &result.bytes) {
+                Ok(rel) => saved.push(rel),
+                Err(e) => {
+                    self.error(e);
+                    break;
+                }
             }
-            Err(e) => self.error(e),
+        }
+        if let Some(first) = saved.first().cloned() {
+            self.rebuild_rows();
+            self.refresh_media();
+            self.open_media(&first, tx);
+            self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {GENERATED_DIR}", saved.len()) }));
         }
     }
 
-    /// Settings: checks, stores or removes the ElevenLabs key in the Keychain, off the UI thread.
-    fn sound_key_request(&mut self, op: KeyOp) {
-        self.sound_key_state = KeyState::Checking;
-        self.sound_key_reply.request((op, self.keys.clone()), |(op, keys)| ai::service_key_op(crate::generate::ELEVENLABS_SERVICE, op, &keys));
+    /// Settings: checks, stores or removes a media provider key in the credential store, off
+    /// the UI thread.
+    fn media_key_request(&mut self, key: MediaKey, op: KeyOp) {
+        let slot = &mut self.media_keys[key.index()];
+        slot.state = KeyState::Checking;
+        slot.reply.request((op, self.keys.clone()), move |(op, keys)| ai::service_key_op(key.service(), op, &keys));
     }
 
-    pub fn check_sound_key(&mut self) {
-        self.sound_key_request(KeyOp::Check);
-    }
-
-    pub fn save_sound_key(&mut self) {
-        let key = self.sound_key_edit.text.trim().to_string();
-        self.sound_key_edit = TextEdit::new("").secure();
-        if !key.is_empty() {
-            self.sound_key_request(KeyOp::Save(key));
+    pub fn save_media_key(&mut self, key: MediaKey) {
+        let slot = &mut self.media_keys[key.index()];
+        let secret = slot.edit.text.trim().to_string();
+        slot.edit = TextEdit::new("").secure();
+        if !secret.is_empty() {
+            self.media_key_request(key, KeyOp::Save(secret));
         }
     }
 
-    pub fn remove_sound_key(&mut self) {
-        self.sound_key_edit = TextEdit::new("").secure();
-        self.sound_key_request(KeyOp::Remove);
+    pub fn remove_media_key(&mut self, key: MediaKey) {
+        self.media_keys[key.index()].edit = TextEdit::new("").secure();
+        self.media_key_request(key, KeyOp::Remove);
     }
 
     /// AI generate, before Send: picks what to generate. The text to send stays the same.

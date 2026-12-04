@@ -9,7 +9,9 @@ pub mod ai;
 pub mod app;
 pub mod blender;
 pub mod document;
+pub mod figma;
 pub mod generate;
+pub mod leonardo;
 pub mod markdown;
 pub mod mcp;
 pub mod mcp_client;
@@ -191,6 +193,21 @@ pub fn build() -> App<State> {
                 }
             }),
             ("media", |s| s.set_tab(app::Tab::Media)),
+            ("generate", |s| {
+                s.set_tab(app::Tab::Media);
+                s.ask_generate(generate::What::Image);
+                s.gen_via(generate::Via::Leonardo);
+                s.gen_set(|job| {
+                    job.leonardo.model = leonardo::model_index("concept-art").unwrap_or(0);
+                    job.leonardo.level = Some(1);
+                    job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
+                });
+            }),
+            ("figma", |s| {
+                s.set_tab(app::Tab::Media);
+                s.ask_generate(generate::What::Image);
+                s.gen_via(generate::Via::Figma);
+            }),
             ("stats", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);

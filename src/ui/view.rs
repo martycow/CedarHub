@@ -1051,106 +1051,234 @@ fn batch_dialog(s: &State, t: &Theme, count: usize) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
-/// Settings: the ElevenLabs key that sound generation uses.
-fn sound_key_settings(s: &State, t: &Theme) -> El {
-    let (state, color) = match &s.sound_key_state {
+/// Settings: one media provider key (state, a field for a new one, Save and Remove).
+fn media_key_row(s: &State, t: &Theme, key: crate::app::MediaKey) -> El {
+    let slot = &s.media_keys[key.index()];
+    let id = key.id();
+    let (state, color) = match &slot.state {
         KeyState::Stored => (format!("stored in {}", crate::paths::KEY_STORE_SHORT), t.title),
         KeyState::Missing => ("none stored".to_string(), t.accent),
         KeyState::Failed(e) => (e.clone(), t.accent),
         KeyState::Checking | KeyState::Unknown => ("checking".to_string(), t.muted),
     };
-    let field = boxed_input(t, &s.sound_key_edit, "sound-key", "New ElevenLabs API key", "paste a new key").secure()
-        .on_edit(|s: &mut State| &mut s.sound_key_edit)
-        .on_submit(|s: &mut State, _| s.save_sound_key());
-    col().w_full().gap(16.0)
+    let field = boxed_input(t, &slot.edit, id, &format!("New: {}", key.title()), "paste a new key").secure()
+        .on_edit(move |s: &mut State| &mut s.media_keys[key.index()].edit)
+        .on_submit(move |s: &mut State, _| s.save_media_key(key));
+    col().w_full().gap(8.0)
         .child(row().w_full().gap(11.0).items_center()
-            .child(text("Sound generation key (ElevenLabs)").font(t.body).color(t.text))
-            .child(el().grow(1.0).min_w(0.0).child(text(state).key("sound-key-state").font(t.body).color(color).truncate())))
+            .child(text(key.title()).font(t.body).color(t.text))
+            .child(el().grow(1.0).min_w(0.0).child(text(state).key(format!("{id}-state")).font(t.body).color(color).truncate())))
         .child(row().w_full().gap(11.0).items_center()
             .child(in_box(t, field).grow(1.0))
-            .child(button(t, "sound-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_sound_key()))
-            .child(button(t, "sound-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_sound_key())))
+            .child(button(t, &format!("{id}-save"), "Save key", false, false).on_press(move |s: &mut State| s.save_media_key(key)))
+            .child(button(t, &format!("{id}-remove"), "Remove", false, false).on_press(move |s: &mut State| s.remove_media_key(key))))
+}
+
+/// Settings: the keys of the media providers and the commands of the Blender and Unity servers.
+fn generation_settings(s: &State, t: &Theme) -> El {
+    let mut out = col().w_full().gap(16.0);
+    for key in crate::app::MediaKey::ALL {
+        out = out.child(media_key_row(s, t, key));
+    }
+    out
         .child(col().w_full().gap(8.0).child(text("Blender MCP server command").font(t.body).color(t.text))
             .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
         .child(col().w_full().gap(8.0).child(text("Unity MCP relay command").font(t.body).color(t.text))
             .child(in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
-        .child(text(format!("Pictures are generated with the OpenAI key above (Images API), sounds with this key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap())
+        .child(text(format!("Pictures are generated with the OpenAI key above (Images API) or the Leonardo key, sounds with the ElevenLabs key, 3D models by the Blender MCP server (its add-on holds its own sign-in). The Figma token (scope: file content, read) only renders frames of your Figma files. Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap())
 }
 
 /// The media generation dialog: the prompt and where it goes, then the wait, then the result.
 fn generate_dialog(s: &State, t: &Theme) -> El {
     use crate::app::GenStage;
-    use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, What};
+    use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, Via, What};
+    use crate::leonardo;
     let Some(job) = &s.gen_job else { return el() };
     let request = job.request(&s.settings.blender_mcp);
+    let via = (job.what == What::Image).then_some(job.via);
+    let figma = via == Some(Via::Figma);
     let line = |name: &str, value: String| row().w_full().gap(11.0).items_start()
         .child(el().w(121.0).child(text(name.to_string()).font(t.body).color(t.muted)))
         .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap()));
     let cancel = |label: &str| button(t, "prompt-cancel", label, false, false).on_press(|s: &mut State| s.prompt_cancel());
     let send = |label: &str| button(t, "gen-send", label, true, false).on_press(|s: &mut State| s.gen_send());
+    // A compact choice button; the picked one is filled.
+    let pick = |key: String, label: &str, picked: bool| {
+        let b = el().key(key).role("radio").label(label.to_string()).focusable(true)
+            .h(33.0).px(8.0).center().border(2.0, if picked { t.accent } else { t.line_dim })
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(text(label.to_string()).font(t.body).color(if picked { t.paper } else { t.text }));
+        if picked { b.fill(t.accent) } else { b.fill(t.bar).hover_fill(t.selected) }
+    };
+    let group = |name: &str, choices: El| row().w_full().gap(11.0).items_start()
+        .child(el().w(121.0).pt(8.0).child(text(name.to_string()).font(t.body).color(t.muted)))
+        .child(choices.grow(1.0).min_w(0.0));
+    let choices = |key: &str, label: &str| row().key(key.to_string()).role("radiogroup").label(label.to_string()).gap(8.0).items_center().flex_wrap();
+    let title = if figma { "Picture from Figma".to_string() } else { format!("Generate: {}", job.what.label().to_lowercase()) };
     let mut inner = col().w_full().padding(22.0).gap(11.0)
-        .child(el().pb(11.0).child(text(format!("Generate: {}", job.what.label().to_lowercase())).font(t.heading).color(t.title)))
-        .child(line("Provider", job.what.provider().to_string()))
+        .child(el().pb(11.0).child(text(title).font(t.heading).color(t.title)))
+        .child(line("Provider", request.provider().to_string()))
         .child(line("Model", request.model().to_string()))
-        .child(line("Goes to", job.what.destination().to_string()));
+        .child(line("Goes to", request.destination().to_string()));
     let editing = matches!(job.stage, GenStage::Edit | GenStage::Failed(_));
     if editing {
-        let mut options = row().key("gen-options").w_full().gap(8.0).items_center().flex_wrap();
+        let mut options = col().key("gen-options").w_full().gap(8.0);
         match job.what {
             What::Image => {
-                options = options.child(el().w(113.0).child(text("Size").font(t.body).color(t.muted)));
-                for (i, size) in IMAGE_SIZES.iter().enumerate() {
-                    options = options.child(button(t, &format!("gen-size:{size}"), size, i == job.size, false).on_press(move |s: &mut State| s.gen_set(|j| j.size = i)));
+                let mut sources = choices("gen-via", "Where the picture comes from");
+                for source in Via::ALL {
+                    sources = sources.child(pick(format!("gen-via:{}", source.id()), source.label(), job.via == source).on_press(move |s: &mut State| s.gen_via(source)));
+                }
+                options = options.child(group("Source", sources));
+                match job.via {
+                    Via::OpenAi => {
+                        let mut sizes = choices("gen-sizes", "Size");
+                        for (i, size) in IMAGE_SIZES.iter().enumerate() {
+                            sizes = sizes.child(pick(format!("gen-size:{size}"), size, i == job.size).on_press(move |s: &mut State| s.gen_set(|j| j.size = i)));
+                        }
+                        options = options.child(group("Size", sizes));
+                    }
+                    Via::Leonardo => {
+                        let picked = &job.leonardo;
+                        let model = picked.model();
+                        let mut models = choices("gen-models", "Model");
+                        for (i, m) in leonardo::MODELS.iter().enumerate() {
+                            models = models.child(pick(format!("gen-model:{}", m.id), m.label, i == picked.model).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.model = i)));
+                        }
+                        options = options.child(group("Model", models));
+                        // "Default" leaves a setting out of the request, so the model uses its own.
+                        if !model.levels.is_empty() {
+                            let mut levels = choices("gen-levels", "Quality").child(pick("gen-level:default".to_string(), "Default", picked.level.is_none()).on_press(|s: &mut State| s.gen_set(|j| j.leonardo.level = None)));
+                            for (i, level) in model.levels.iter().enumerate() {
+                                let label = level.replace('_', " ").to_lowercase();
+                                levels = levels.child(pick(format!("gen-level:{level}"), &label, picked.level == Some(i)).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.level = Some(i))));
+                            }
+                            options = options.child(group("Quality", levels));
+                        }
+                        if !model.styles.is_empty() {
+                            let mut styles = choices("gen-styles", "Style").child(pick("gen-style:default".to_string(), "Default", picked.style.is_none()).on_press(|s: &mut State| s.gen_set(|j| j.leonardo.style = None)));
+                            for i in model.styles.iter().copied() {
+                                let name = leonardo::STYLES[i].0;
+                                styles = styles.child(pick(format!("gen-style:{name}"), name, picked.style == Some(i)).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.style = Some(i))));
+                            }
+                            options = options.child(group("Style", styles));
+                        }
+                        if model.contrast {
+                            let mut contrasts = choices("gen-contrasts", "Contrast").child(pick("gen-contrast:default".to_string(), "Default", picked.contrast.is_none()).on_press(|s: &mut State| s.gen_set(|j| j.leonardo.contrast = None)));
+                            for (i, contrast) in leonardo::CONTRASTS.iter().enumerate() {
+                                contrasts = contrasts.child(pick(format!("gen-contrast:{contrast}"), &contrast.to_lowercase(), picked.contrast == Some(i)).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.contrast = Some(i))));
+                            }
+                            options = options.child(group("Contrast", contrasts));
+                        }
+                        let mut sizes = choices("gen-sizes", "Size");
+                        for (i, (w, h)) in leonardo::SIZES.iter().enumerate() {
+                            sizes = sizes.child(pick(format!("gen-size:{w}x{h}"), &format!("{w}x{h}"), i == picked.size).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.size = i)));
+                        }
+                        options = options.child(group("Size", sizes));
+                        let mut counts = choices("gen-counts", "How many pictures");
+                        for (i, count) in leonardo::COUNTS.iter().enumerate() {
+                            counts = counts.child(pick(format!("gen-count:{count}"), &count.to_string(), i == picked.count).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.count = i)));
+                        }
+                        if model.enhance {
+                            let on = picked.enhance;
+                            counts = counts.child(el().w(22.0))
+                                .child(pick("gen-enhance".to_string(), if on { "Prompt rewrite: on" } else { "Prompt rewrite: off" }, on)
+                                    .help("On lets Leonardo rewrite your prompt before it draws. Off sends it as written.")
+                                    .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.enhance = !on)));
+                        }
+                        options = options.child(group("Pictures", counts));
+                        if model.negative {
+                            let field = boxed_input(t, &job.negative, "gen-negative", "What to leave out", "what the picture must not have (optional)")
+                                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the dialog is open").negative);
+                            options = options.child(group("Leave out", in_box(t, field)));
+                        }
+                    }
+                    Via::Figma => {
+                        let mut scales = choices("gen-scales", "Scale");
+                        for (i, scale) in crate::figma::SCALES.iter().enumerate() {
+                            scales = scales.child(pick(format!("gen-scale:{scale}"), &format!("{scale}x"), i == job.scale).on_press(move |s: &mut State| s.gen_set(|j| j.scale = i)));
+                        }
+                        options = options.child(group("Scale", scales))
+                            .child(text("Figma offers no way for an app like CedarHub to generate a picture from a prompt. Make the concept in Figma (its own AI tools included), select the frame, use Copy link to selection and paste the link here: Figma renders that frame as a PNG.").font(t.body).color(t.muted).w_full().wrap());
+                    }
                 }
             }
             What::Model => {
                 options = options.child(text("One object per request: describe a single thing, in English. Blender must be open with the MCP add-on started.").font(t.body).color(t.muted).w_full().wrap());
             }
             What::Sound => {
-                options = options.child(el().w(113.0).child(text("Length").font(t.body).color(t.muted)));
+                let mut lengths = choices("gen-lengths", "Length");
                 for (i, seconds) in SOUND_SECONDS.iter().enumerate() {
                     let label = if *seconds == 0 { "Auto".to_string() } else { format!("{seconds} s") };
-                    options = options.child(button(t, &format!("gen-seconds:{seconds}"), &label, i == job.seconds, false).on_press(move |s: &mut State| s.gen_set(|j| j.seconds = i)));
+                    lengths = lengths.child(pick(format!("gen-seconds:{seconds}"), &label, i == job.seconds).on_press(move |s: &mut State| s.gen_set(|j| j.seconds = i)));
                 }
+                options = options.child(group("Length", lengths));
             }
         }
-        let field = col().key("gen-prompt-scroll").w_full().h(132.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+        let (label, hint) = if figma { ("Link to a Figma frame", "https://www.figma.com/design/...?node-id=...") } else { ("What to generate", "Describe it. Only this text is sent.") };
+        let field = col().key("gen-prompt-scroll").w_full().h(if figma { 66.0 } else { 110.0 }).padding(11.0).fill(t.paper).border(2.0, t.ink)
             .scroll(ScrollSpec { stick_bottom: false })
-            .child(text_input(&job.prompt, t.body).key("gen-prompt").label("What to generate").color(t.ink)
-                .placeholder("Describe it. Only this text is sent.".to_string(), t.ink_muted).w_full().autofocus()
+            .child(text_input(&job.prompt, t.body).key("gen-prompt").label(label.to_string()).color(t.ink)
+                .placeholder(hint.to_string(), t.ink_muted).w_full().autofocus()
                 .caret(t.accent_hi, t.focus.alpha(0.45))
                 .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the dialog is open").prompt))
             .scroll_bar_styled(bars(t, true));
-        inner = inner.child(options).child(field);
+        // The choices of a Leonardo model can be taller than the window, so they scroll.
+        inner = inner
+            .child(col().key("gen-options-scroll").w_full().max_h(374.0).scroll(ScrollSpec { stick_bottom: false }).child(options.pr(16.0)).scroll_bar_styled(bars(t, false)))
+            .child(field);
         if let GenStage::Failed(e) = &job.stage {
             inner = inner.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap()));
         }
+        let note = if figma { "Nothing has been sent yet. Send asks Figma to render this one frame; it costs nothing and changes nothing in Figma." } else { "Nothing has been sent yet. Send costs money on the provider's account. Do not ask for a copy of someone else's work." };
         inner = inner
-            .child(text("Nothing has been sent yet. Send costs money on the provider's account. Do not ask for a copy of someone else's work.").font(t.body).color(t.muted).w_full().wrap())
+            .child(text(note).key("gen-before").font(t.body).color(t.muted).w_full().wrap())
             .child(row().w_full().pt(11.0).child(cancel("Cancel")).child(spacer()).child(send(if matches!(job.stage, GenStage::Failed(_)) { "Try again" } else { "Send" })));
     } else if job.stage == GenStage::Waiting {
+        if via == Some(Via::Leonardo) {
+            inner = inner.child(line("Settings", request.leonardo.summary()));
+            if !request.leonardo.negative.is_empty() {
+                inner = inner.child(line("Leave out", request.leonardo.negative.clone()));
+            }
+        }
         inner = inner
-            .child(line("Prompt", request.prompt.clone()))
+            .child(line(if figma { "Frame" } else { "Prompt" }, request.prompt.clone()))
             .child(el().py(22.0).child(text("Sent. Waiting for the result; this can take a minute.").key("gen-waiting").font(t.body).color(t.title)))
             .child(row().w_full().child(cancel("Cancel").autofocus()));
     } else {
-        let shown = match &job.image {
+        let result = job.results.get(job.shown);
+        let bytes = result.map_or(0, |r| r.bytes.len() as u64);
+        let shown = match result.and_then(|r| r.image.as_ref()) {
             Some((image, size)) => col().key("gen-picture").w_full().h(330.0).center().fill(t.paper).border(2.0, t.ink)
-                .child(el().role("img").label("The generated picture").w(300.0 * (size[0] as f32 / size[1].max(1) as f32).min(2.0)).h(300.0).pixels_fit(image.pixels(), SurfaceFit::Fit)),
+                .child(el().role("img").label(if figma { "The picture from Figma" } else { "The generated picture" }).w(300.0 * (size[0] as f32 / size[1].max(1) as f32).min(2.0)).h(300.0).pixels_fit(image.pixels(), SurfaceFit::Fit)),
             None => col().key("gen-sound").w_full().padding(22.0).fill(t.paper).border(2.0, t.ink)
                 .child(text(match job.what {
-                    What::Model => format!("{} of GLB arrived; the model is also in the Blender scene. Save it to see it in the viewer.", crate::stats::size(job.bytes.len() as u64)),
-                    _ => format!("{} of MP3 arrived. Save it to hear it in the player.", crate::stats::size(job.bytes.len() as u64)),
+                    What::Model => format!("{} of GLB arrived; the model is also in the Blender scene. Save it to see it in the viewer.", crate::stats::size(bytes)),
+                    _ => format!("{} of MP3 arrived. Save it to hear it in the player.", crate::stats::size(bytes)),
                 }).font(t.body).color(t.ink).w_full().wrap()),
         };
         inner = inner
-            .child(line("Prompt", request.prompt.clone()))
-            .child(shown)
-            .child(el().w_full().child(text(format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::app::GENERATED_DIR)).key("gen-note").font(t.body).color(t.accent).w_full().wrap()))
-            .child(row().w_full().pt(11.0).child(cancel("Discard").autofocus()).child(spacer())
-                .child(button(t, "gen-keep", "Save to project", true, false).on_press_tx(|s: &mut State, tx| s.gen_keep(tx))));
+            .child(line(if figma { "Frame" } else { "Prompt" }, request.prompt.clone()))
+            .child(shown);
+        let several = job.results.len() > 1;
+        if several {
+            let mut shots = choices("gen-results", "Which picture is shown");
+            for i in 0..job.results.len() {
+                shots = shots.child(pick(format!("gen-result:{}", i + 1), &(i + 1).to_string(), i == job.shown).on_press(move |s: &mut State| s.gen_show(i)));
+            }
+            let size = result.and_then(|r| r.image.as_ref()).map_or(String::new(), |(_, size)| format!("{}x{}, {}", size[0], size[1], crate::stats::size(bytes)));
+            inner = inner.child(row().w_full().gap(11.0).items_center().child(shots).child(text(size).font(t.body).color(t.muted)));
+        }
+        let note = if figma { format!("Rendered by Figma. Save writes a new file into {}/ in the project; nothing is replaced.", crate::app::GENERATED_DIR) } else { format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::app::GENERATED_DIR) };
+        let mut buttons = row().w_full().pt(11.0).gap(11.0).child(cancel("Discard").autofocus()).child(spacer());
+        if several {
+            buttons = buttons.child(button(t, "gen-keep-all", &format!("Save all {}", job.results.len()), false, false).on_press_tx(|s: &mut State, tx| s.gen_keep(true, tx)));
+        }
+        inner = inner
+            .child(el().w_full().child(text(note).key("gen-note").font(t.body).color(t.accent).w_full().wrap()))
+            .child(buttons.child(button(t, "gen-keep", if several { "Save this one" } else { "Save to project" }, true, false).on_press_tx(|s: &mut State, tx| s.gen_keep(false, tx))));
     }
-    let dialog = col().key("prompt").role("dialog").label("Generate media").w(770.0)
+    let dialog = col().key("prompt").role("dialog").label("Generate media").w(if job.what == What::Image { 990.0 } else { 770.0 })
         .modal(true, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1251,7 +1379,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(card("settings-editor", "Editor", "Texts and Markdown", editor)))
         .child(col().grow(1.0).min_w(0.0).gap(22.0)
             .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
-            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", sound_key_settings(s, t))));
+            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t))));
     // The cards can grow past the window, so they scroll between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(text("Settings").font(t.heading).color(t.title))
@@ -2046,7 +2174,7 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
         .child(row().w_full().gap(11.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text(title).key("media-title").font(t.heading).color(t.ink).truncate()))
             .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted))
-            .child(chip("media-generate-image".to_string(), "AI image", false).help("Generate a picture from a prompt with OpenAI. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Image)))
+            .child(chip("media-generate-image".to_string(), "AI image", false).help("Generate a picture from a prompt with OpenAI or Leonardo, or bring a frame from Figma. Nothing is sent before Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Image)))
             .child(chip("media-generate-model".to_string(), "AI 3D", false).help("Generate a 3D model from a prompt through the Blender MCP server. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Model)))
             .child(chip("media-generate-sound".to_string(), "AI sound", false).help("Generate a sound from a prompt with ElevenLabs. You write the prompt and press Send; the result is saved only if you keep it.").on_press(|s: &mut State| s.ask_generate(crate::generate::What::Sound))))
         .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
