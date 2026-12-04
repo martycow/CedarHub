@@ -7,6 +7,10 @@ use cedarhub::{app, settings};
 fn main() {
     // `cedarhub --mcp <folder>` is the read-only MCP server on stdin / stdout; no window opens.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version") {
+        println!("CedarHub {}", cedarhub::VERSION);
+        return;
+    }
     if args.first().is_some_and(|a| a == "--mcp") {
         // Read-only unless the user allows proposals, which still change nothing by themselves.
         let propose = args.iter().any(|a| a == "--allow-proposals");

@@ -32,6 +32,10 @@ use app::{Intent, State};
 /// Logical window size; the OS window scale (1 or 2 on macOS) maps it to device pixels.
 pub const WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
 
+/// The version and the commit this build was made from, such as `0.1.0 (54b7f44 2026-12-04)`.
+/// A `+` after the commit marks a build with uncommitted changes.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("CEDARHUB_BUILD"), ")");
+
 fn init() -> State {
     let path = settings::default_path();
     let settings = path.as_deref().map(settings::Settings::load).unwrap_or_default();

@@ -26,9 +26,21 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 | `cargo test real_blender_mcp -- --ignored --nocapture` | Starts the Blender MCP server and asks for the add-on status (read-only) | not run yet |
 | `CEDARHUB_BLENDER_SAMPLE=<model> cargo test real_blender -- --ignored --nocapture` | Converts one `.blend` / `.fbx` with the installed Blender and reads the result | passed with Blender 5.3.0 on a `.blend` and an `.fbx` |
 | `cargo clippy --all-targets` | Lints | no warnings |
+| `scripts/make-app.sh` | Release build wrapped as `dist/CedarHub.app` (inside the repository) | bundle built, signature and `Info.plist` valid, 42 MB |
+| `scripts/install-app.sh` | The same, then installs or replaces `/Applications/CedarHub.app` (`--pull` first takes the newest commits; a folder argument installs elsewhere) | not run yet (it writes outside the repository, so the user runs it) |
+| `cedarhub --version` | Prints the version and the commit of the build | works |
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
 | `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `model` opens the first 3D model of `<folder>` and `media` its gallery; `generate` opens the Generate tab on a Leonardo picture and `confirm` a confirmation with a long text; `tasks`, `board`, `stats`, `chat`, `blocks`, `presets`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+
+## The macOS app and its updates
+
+- **Install:** `scripts/install-app.sh` builds a release binary, wraps it as `CedarHub.app` (bundle id `app.cedarhub`, the pixel cedar as its icon, an ad-hoc signature) and puts it into `/Applications`. It is the only script that writes outside the repository, and it replaces only `CedarHub.app` there.
+- **Update:** `scripts/install-app.sh --pull` takes the newest commits (`git pull --ff-only`), builds and replaces the installed app. The bundle is swapped by rename, so a running CedarHub or MCP server keeps working until it is restarted. There is no updater inside the app and no download: the app is built on this Mac from this repository (a private repository, no Developer ID).
+- **Which build is installed:** Settings shows `CedarHub <version> (<commit> <date>)` at the top; a `+` after the commit marks a build with uncommitted changes.
+- **MCP from the installed app:** the same binary serves MCP, at a path that does not move: `/Applications/CedarHub.app/Contents/MacOS/CedarHub --mcp <project folder> [--allow-proposals]`.
+- **Limits:** the ad-hoc signature changes with every build, so macOS may ask again to let CedarHub read its keys in the Keychain after an update. The headless `--snap` scenes exist only in debug builds (`cargo run`), not in the app. `scripts/make-icon.py` redraws `assets/icon/CedarHub.icns` when the icon changes.
+- Verified on macOS arm64, 2026-12-04: the bundle is built, its signature and `Info.plist` are valid, the binary inside starts and stays up, and it answers MCP `initialize` and `tools/list`. Not verified: the install into `/Applications` and a start from Finder.
 
 Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 

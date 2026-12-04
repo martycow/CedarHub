@@ -1562,7 +1562,10 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t))));
     // The cards can grow past the window, so they scroll between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
-        .child(text("Settings").font(t.heading).color(t.title))
+        .child(row().w_full().gap(16.0).items_end()
+            .child(text("Settings").font(t.heading).color(t.title))
+            .child(spacer())
+            .child(text(format!("CedarHub {}", crate::VERSION)).key("settings-version").font(t.body).color(t.muted)))
         .child(col().key("settings-scroll").w_full().max_h(704.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(spacer())
             .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
