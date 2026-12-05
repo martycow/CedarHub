@@ -402,7 +402,7 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
             out = out.child(paper_button("asset-to-unity".to_string(), "Export to Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
         }
         if s.to_blender_busy.is_some() {
-            out = out.child(text("Importing into Blender...").key("asset-to-blender-busy").font(t.body).color(t.ink_muted));
+            out = out.child(el().w(330.0).child(busy(s, t, "asset-to-blender-busy", crate::app::Busy::Blender, "Importing into Blender", "", t.ink_muted)));
         } else if s.can_send_to_blender() {
             out = out.child(paper_button("asset-to-blender".to_string(), "To Blender", "Import this model into the scene open in Blender, through its MCP server. Asks first.").on_press(|s: &mut State| s.ask_to_blender()));
         }
@@ -469,7 +469,7 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
             let mut note = col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center()
                 .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere());
             if s.blender_busy.is_some() {
-                note = note.child(text("Blender is converting a copy for the viewer...").key("asset-blender-busy").font(t.body).color(t.ink).w_full().wrap_anywhere());
+                note = note.child(el().w_full().max_w(560.0).child(busy(s, t, "asset-blender-busy", crate::app::Busy::Blender, "Blender is converting a copy for the viewer", "", t.ink)));
             } else if s.can_preview_with_blender() {
                 note = note
                     .child(text("Blender on this computer can convert it for the viewer. It runs without a window, runs no scripts from the file and does not change the file.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere())
@@ -761,6 +761,45 @@ fn file_kind(name: &str) -> (String, &'static str) {
     (if ext.is_empty() { "TXT".to_string() } else { ext }, kind)
 }
 
+/// The moving part of a busy indicator: eight cells with a lit one that steps along, drawn
+/// from the state's frame counter so it stands still exactly when the app does.
+fn busy_cells(t: &Theme, frame: u32, cell: f32) -> El {
+    const CELLS: u32 = 8;
+    let at = frame % CELLS;
+    let mut cells = row().gap(2.0).items_center();
+    for i in 0..CELLS {
+        // The lit cell leaves a short tail behind it.
+        let color = match (at + CELLS - i) % CELLS {
+            0 => t.accent_hi,
+            1 => t.accent,
+            2 => t.muted,
+            _ => t.line_dim,
+        };
+        cells = cells.child(el().w(cell).h(cell).fill(color));
+    }
+    cells
+}
+
+fn elapsed(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// "Something is in work": the moving cells, what is being waited for and for how long, and
+/// under it what the provider last reported, when it reports anything. Nothing when `kind`
+/// is not running.
+fn busy(s: &State, t: &Theme, key: &str, kind: crate::app::Busy, label: &str, detail: &str, ink: Color) -> El {
+    let Some(secs) = s.busy(kind) else { return el() };
+    let mut out = col().key(key.to_string()).role("status").label(format!("{label} {}", elapsed(secs))).w_full().gap(8.0)
+        .child(row().w_full().gap(11.0).items_center()
+            .child(busy_cells(t, s.busy_frame, 11.0))
+            .child(el().grow(1.0).min_w(0.0).child(text(label.to_string()).font(t.body).color(ink).truncate()))
+            .child(text(elapsed(secs)).key(format!("{key}-time")).font(t.body).color(ink)));
+    if !detail.is_empty() {
+        out = out.child(text(detail.to_string()).key(format!("{key}-detail")).font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    out
+}
+
 fn status_bar(s: &State, t: &Theme) -> El {
     let sep = || text("|").font(t.body).color(t.line_dim);
     let mut bar = row().key("status").w_full().h(33.0).px(22.0).gap(16.0).items_center().fill(t.bar)
@@ -796,6 +835,17 @@ fn status_bar(s: &State, t: &Theme) -> El {
         bar = bar
             .child(el().px(4.0).py(3.0).border(2.0, t.muted).child(text(tag).font(t.small).color(t.muted)))
             .child(text(asset.kind.label()).font(t.body).color(t.muted));
+    }
+    // Work in the background shows here from every screen, also when its own panel is hidden.
+    {
+        use crate::app::Busy;
+        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Remote, "Request from Telegram"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models")];
+        if let Some((name, secs)) = names.iter().find_map(|(kind, name)| s.busy(*kind).map(|secs| (*name, secs))) {
+            let name = s.remote_status().filter(|_| name.starts_with("Request")).unwrap_or_else(|| name.to_string());
+            bar = bar.child(row().key("status-busy").gap(8.0).items_center()
+                .child(busy_cells(t, s.busy_frame, 6.0))
+                .child(text(format!("{name} {}", elapsed(secs))).font(t.body).color(t.title)));
+        }
     }
     match &s.notice {
         Some(Notice::Error(msg)) => {
@@ -1303,7 +1353,23 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                         for (i, (w, h)) in leonardo::SIZES.iter().enumerate() {
                             sizes = sizes.child(pick(format!("gen-size:{w}x{h}"), &format!("{w}x{h}"), i == picked.size).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.size = i)));
                         }
+                        let limits = model.limits();
+                        let own = picked.custom.is_some();
+                        sizes = sizes.child(pick("gen-size:custom".to_string(), "Custom", own)
+                            .help(format!("A size of your own: each side from {} to {}x{}, in steps of {}.", limits.min, limits.max_w, limits.max_h, limits.step))
+                            .on_press(|s: &mut State| s.gen_custom_size()));
                         options = options.child(group("Size", sizes));
+                        if own {
+                            let (w, h) = request.leonardo.dimensions();
+                            let side = |edit: &TextEdit, key: &str, label: &str| el().w(88.0).child(in_box(t, boxed_input(t, edit, key, label, "px")));
+                            let sides = row().w_full().gap(8.0).items_center().flex_wrap()
+                                .child(side(&job.width, "gen-width", "Width in pixels").on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").width))
+                                .child(text("x").font(t.body).color(t.muted))
+                                .child(side(&job.height, "gen-height", "Height in pixels").on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").height))
+;
+                            let sent = text(format!("Goes as {w}x{h}. This model takes {} to {}x{}, in steps of {}.", limits.min, limits.max_w, limits.max_h, limits.step)).key("gen-size-sent").font(t.body).color(t.muted).w_full().wrap_anywhere();
+                            options = options.child(group("Own size", col().w_full().gap(8.0).child(sides).child(sent)));
+                        }
                         let mut counts = choices("gen-counts", "How many pictures");
                         for (i, count) in leonardo::COUNTS.iter().enumerate() {
                             counts = counts.child(pick(format!("gen-count:{count}"), &count.to_string(), i == picked.count).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.count = i)));
@@ -1320,6 +1386,55 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                             let field = boxed_input(t, &job.negative, "gen-negative", "What to leave out", "what the picture must not have (optional)")
                                 .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").negative);
                             options = options.child(group("Leave out", in_box(t, field)));
+                        }
+                        if limits.seed || limits.tiling || limits.transparency {
+                            let mut extra = row().w_full().gap(8.0).items_center().flex_wrap();
+                            if limits.seed {
+                                extra = extra.child(el().w(176.0).child(in_box(t, boxed_input(t, &job.seed, "gen-seed", "Seed: the same number with the same prompt and settings gives the same picture", "seed (random)")
+                                    .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").seed))));
+                            }
+                            if limits.tiling {
+                                let on = picked.tiling;
+                                extra = extra.child(pick("gen-tiling".to_string(), if on { "Tiling: on" } else { "Tiling: off" }, on)
+                                    .help("On asks for a picture whose edges meet, so it repeats as a texture.")
+                                    .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.tiling = !on)));
+                            }
+                            if limits.transparency {
+                                let on = picked.transparency;
+                                extra = extra.child(pick("gen-transparency".to_string(), if on { "Transparent: on" } else { "Transparent: off" }, on)
+                                    .help("On asks for the subject on a transparent background.")
+                                    .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.transparency = !on)));
+                            }
+                            options = options.child(group("More", extra));
+                        }
+                        if !limits.refs.is_empty() {
+                            // Only the kinds this model takes. The pictures leave the Mac with Send.
+                            let mut refs = col().key("gen-guides").role("list").label("Reference pictures for Leonardo").w_full().gap(8.0);
+                            let mut add = row().w_full().gap(8.0).items_center().flex_wrap();
+                            for slot in limits.refs {
+                                let (id, label, hint) = leonardo::REF_KINDS[slot.kind];
+                                let kind = slot.kind;
+                                add = add.child(small_button(t, format!("gen-guide-add:{id}"), &format!("+ {label}"), &format!("{hint} Up to {} with this model. PNG, JPEG, WebP or GIF, up to 3 MB; it goes to Leonardo with Send.", slot.max))
+                                    .on_press_tx(move |s: &mut State, tx| s.gen_ask_guide(kind, tx)));
+                            }
+                            refs = refs.child(add);
+                            for (i, r) in picked.refs.iter().enumerate() {
+                                let (_, label, _) = leonardo::REF_KINDS[r.kind];
+                                let mut line = row().key(format!("gen-guide:{}", i + 1)).w_full().gap(8.0).items_center().flex_wrap()
+                                    .child(el().max_w(220.0).min_w(0.0).child(text(format!("{label}: {}", r.name)).font(t.body).color(t.text).truncate()));
+                                if let Some(slot) = picked.slot(r.kind) {
+                                    for (n, strength) in slot.strengths.iter().enumerate() {
+                                        line = line.child(pick(format!("gen-guide-strength:{}:{strength}", i + 1), &strength.to_lowercase(), n == r.strength)
+                                            .on_press(move |s: &mut State| s.gen_set(|j| if let Some(r) = j.leonardo.refs.get_mut(i) { r.strength = n })));
+                                    }
+                                }
+                                line = line.child(small_button(t, format!("gen-guide-drop:{}", i + 1), "x", &format!("Remove the reference {}", r.name)).on_press(move |s: &mut State| s.gen_drop_guide(i)));
+                                refs = refs.child(line);
+                            }
+                            if !picked.refs.is_empty() {
+                                refs = refs.child(text(format!("{} picture(s) go to Leonardo with Send.", picked.refs.len())).key("gen-guides-note").font(t.body).color(t.accent).w_full().wrap_anywhere());
+                            }
+                            options = options.child(group("Refs", refs));
                         }
                     }
                 }
@@ -1374,7 +1489,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
         }
         inner = inner
             .child(line("Prompt", request.prompt.clone()))
-            .child(el().py(22.0).child(text("Sent. Waiting for the result; this can take a minute.").key("gen-waiting").font(t.body).color(t.title)))
+            .child(el().w_full().py(22.0).child(busy(s, t, "gen-waiting", crate::app::Busy::Generate, &format!("Sent to {}. Waiting for the result.", request.provider()), &crate::generate::progress(), t.title)))
             .child(row().w_full().child(cancel("Cancel")));
     } else {
         let result = job.results.get(job.shown);
@@ -1532,7 +1647,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
             .child(boxed("ai-preview", "The text that will be sent (read-only)", &job.preview))
             .child(row().w_full().pt(11.0).child(cancel("Cancel").autofocus()).child(spacer()).child(send("Send"))),
         AiStage::Waiting => inner
-            .child(el().py(22.0).child(text("Sent. Waiting for the reply.").key("ai-waiting").font(t.body).color(t.title)))
+            .child(el().w_full().py(22.0).child(busy(s, t, "ai-waiting", crate::app::Busy::Ai, &format!("Sent to {}. Waiting for the reply.", job.ask.provider.label()), "The provider answers once, with the whole text, so there is no progress to show until then.", t.title)))
             .child(row().w_full().child(cancel("Cancel").autofocus())),
         AiStage::Failed(e) => inner
             .child(el().w_full().py(11.0).child(text(e.clone()).key("ai-error").font(t.body).color(t.accent).w_full().wrap_anywhere()))
@@ -2863,7 +2978,7 @@ fn chat_panel(s: &State, t: &Theme) -> El {
             .child(text(turn.text.clone()).font(t.body).color(t.text).w_full().wrap_anywhere()));
     }
     if s.chat_waiting {
-        turns = turns.child(text("Sent. Waiting for the reply.").key("chat-waiting").font(t.body).color(t.title));
+        turns = turns.child(busy(s, t, "chat-waiting", crate::app::Busy::Chat, "Sent. Waiting for the reply.", "", t.title));
     }
     if let Some(e) = &s.chat_error {
         turns = turns.child(text(e.clone()).key("chat-error").font(t.body).color(t.accent).w_full().wrap_anywhere());

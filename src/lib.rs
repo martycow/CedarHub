@@ -246,6 +246,20 @@ pub fn build() -> App<State> {
                     job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
                 });
             }),
+            // A generation in work, with the indicator and what the provider last reported.
+            ("waiting", |s| {
+                s.set_tab(app::Tab::Generate);
+                s.ask_generate(generate::What::Image);
+                s.gen_via(generate::Via::Leonardo);
+                s.gen_set(|job| {
+                    job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
+                });
+                if let Some(job) = s.gen_job.as_mut() {
+                    job.stage = app::GenStage::Waiting;
+                }
+                s.busy_frame = 5;
+                generate::note("Step 2 of 3: Leonardo is drawing (asked 4 time(s), every 3 seconds).");
+            }),
             ("stats", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);

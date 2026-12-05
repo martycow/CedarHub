@@ -182,6 +182,7 @@ pub fn generate_model(command: &str, prompt: &str, max: u64) -> Result<Vec<u8>, 
     let call_wait = Duration::from_secs(90);
     let started = Instant::now();
     let name = format!("CedarHub {}", crate::generate::file_stem(prompt));
+    crate::generate::note("Step 1 of 3: the Blender MCP server is started; the request goes to the add-on's generator.");
     let mut reply = client.call("generate_3d", serde_json::json!({ "prompt": prompt, "name": name, "wait_seconds": 45, "user_prompt": prompt }), call_wait)?;
     let object = loop {
         if let Some(object) = imported_name(&reply) {
@@ -195,8 +196,12 @@ pub fn generate_model(command: &str, prompt: &str, max: u64) -> Result<Vec<u8>, 
         if started.elapsed() > GENERATE_TIMEOUT {
             return Err(format!("The model was not ready in {} minutes. It may still arrive in Blender.", GENERATE_TIMEOUT.as_secs() / 60));
         }
+        // The server's own words on the job, in one line.
+        let said: String = reply.lines().next().unwrap_or_default().chars().take(160).collect();
+        crate::generate::note(format!("Step 2 of 3: the generator is working. {said}"));
         reply = client.call("generate_3d", serde_json::json!({ "job": job, "name": name, "wait_seconds": 45 }), call_wait)?;
     };
+    crate::generate::note("Step 3 of 3: Blender exports the model as GLB.");
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("cedarhub-model-{}-{n}", std::process::id()));

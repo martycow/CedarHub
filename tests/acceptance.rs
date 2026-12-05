@@ -2049,6 +2049,46 @@ fn ai_generated_material_waits_in_the_inbox_as_a_block_proposal() {
 }
 
 #[test]
+fn work_in_the_background_shows_a_moving_indicator_with_its_time_and_the_real_reason_when_it_fails() {
+    use cedarhub::app::{Busy, GenStage};
+    use cedarhub::generate::Request;
+    fn slow(_: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        cedarhub::generate::note("Step 2 of 3: Leonardo is drawing (asked 1 time(s), every 3 seconds).");
+        std::thread::sleep(std::time::Duration::from_millis(1300));
+        // What Leonardo says when it refuses with status 200.
+        cedarhub::leonardo::created(200, br#"{"errors":[{"message":"Not enough api tokens","extensions":{"code":"unexpected"}}]}"#).map(|_| Vec::new())
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = slow;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Generate");
+    f.click("gen-start:image");
+    assert!(f.rt.find("status-busy").is_none() && f.rt.state.busy(Busy::Generate).is_none());
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    f.click("gen-send");
+    // The indicator is there at once, in the form and in the status bar, and it moves.
+    assert!(f.rt.find("gen-waiting").is_some() && f.rt.find("status-busy").is_some());
+    f.settle("the indicator to move", |s| s.busy_frame >= 3 && s.busy(Busy::Generate).is_some_and(|secs| secs >= 1));
+    assert!(f.rt.find("gen-waiting-time").is_some() && f.rt.find("gen-waiting-detail").is_some(), "what the provider reported is shown");
+    // It is seen from another screen too.
+    f.click("tab:Tasks");
+    assert!(f.rt.find("status-busy").is_some());
+    f.click("tab:Generate");
+    f.settle("the failure", |s| s.gen_job.as_ref().is_some_and(|j| matches!(j.stage, GenStage::Failed(_))));
+    let GenStage::Failed(why) = f.rt.state.gen_job.as_ref().unwrap().stage.clone() else { unreachable!() };
+    assert_eq!(why, "Leonardo started no generation. It answered 200: Not enough api tokens (unexpected)");
+    // Nothing is in work, so nothing moves any more.
+    assert!(f.rt.find("status-busy").is_none() && f.rt.find("gen-waiting").is_none());
+    let frame = f.rt.state.busy_frame;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        f.rt.frame(0.02);
+    }
+    assert!(f.rt.state.busy_frame <= frame + 1);
+}
+
+#[test]
 fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     use cedarhub::app::GenStage;
     use cedarhub::generate::{Request, What};
@@ -2186,6 +2226,87 @@ fn the_tree_has_a_context_menu_and_files_move_between_folders() {
     f.rt.secondary_up(x, y);
     f.rt.frame(0.5);
     assert!(f.rt.find("tree-menu:move").is_none() && f.rt.find("tree-menu:new-file").is_some());
+}
+
+#[test]
+fn leonardo_takes_references_a_seed_and_a_size_of_ones_own_only_where_the_model_does() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::Request;
+    use cedarhub::leonardo;
+    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    std::fs::write(f.root().join("gate.png"), TINY_PNG).unwrap();
+    std::fs::write(f.root().join("not-a-picture.png"), "text").unwrap();
+    let (gate, bad) = (f.root().join("gate.png"), f.root().join("not-a-picture.png"));
+    f.click("tab:Generate");
+    f.click("gen-start:image");
+    f.click("gen-via:leonardo");
+    let pick = |f: &mut Fixture, key: &str| {
+        let ((cx, cy), (_, y)) = (f.rt.find("gen-options-scroll").unwrap(), f.rt.find(key).unwrap_or_else(|| panic!("{key} is on the form")));
+        f.rt.wheel_xy(cx, cy, 0.0, cy - y);
+        f.rt.frame(0.5);
+        f.click(key);
+    };
+    let style = leonardo::REF_KINDS.iter().position(|k| k.0 == "style").unwrap();
+    let pose = leonardo::REF_KINDS.iter().position(|k| k.0 == "pose").unwrap();
+
+    // Phoenix takes style, content, character and image to image, tiling, no transparency.
+    assert!(f.rt.find("gen-guide-add:style").is_some() && f.rt.find("gen-guide-add:pose").is_none());
+    assert!(f.rt.find("gen-tiling").is_some() && f.rt.find("gen-transparency").is_none());
+    f.rt.update(|s, _| s.gen_guide_path(pose, &gate));
+    assert!(f.error().is_some_and(|e| e.contains("takes no such reference")), "{:?}", f.error());
+    f.rt.update(|s, _| s.gen_guide_path(style, &bad));
+    assert!(f.error().is_some_and(|e| e.contains("not a PNG")), "{:?}", f.error());
+    assert!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.is_empty());
+
+    // Concept Art takes the pose too. One of a kind where the model says one.
+    pick(&mut f, "gen-model:concept-art");
+    assert!(f.rt.find("gen-guide-add:pose").is_some() && f.rt.find("gen-transparency").is_some());
+    f.rt.update(|s, _| s.gen_guide_path(style, &gate));
+    f.rt.update(|s, _| s.gen_guide_path(pose, &gate));
+    f.rt.update(|s, _| s.gen_guide_path(pose, &gate));
+    assert!(f.error().is_some_and(|e| e.contains("at most 1")), "{:?}", f.error());
+    f.rt.frame(0.5);
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.len(), 2);
+    assert!(f.rt.find("gen-guides-note").is_some());
+    pick(&mut f, "gen-guide-strength:1:HIGH");
+    pick(&mut f, "gen-transparency");
+    pick(&mut f, "gen-count:3");
+    pick(&mut f, "gen-seed");
+    f.enter("42");
+    // A size of one's own starts from the listed one and is brought inside the model's limits.
+    pick(&mut f, "gen-size:custom");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().width.text, "1024");
+    pick(&mut f, "gen-width");
+    f.rt.update(|s, _| s.gen_job.as_mut().unwrap().width = rune::TextEdit::new("5001"));
+    f.rt.update(|s, _| s.gen_job.as_mut().unwrap().height = rune::TextEdit::new("771"));
+    f.click("gen-prompt");
+    f.enter("A guard");
+    assert!(SENT.lock().unwrap().is_empty(), "nothing is sent before Send");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    let body: serde_json::Value = serde_json::from_str(&leonardo::create(&sent[0].leonardo, &sent[0].prompt, "k").body).unwrap();
+    let parameters = &body["parameters"];
+    assert_eq!((parameters["width"].as_u64(), parameters["height"].as_u64(), parameters["quantity"].as_u64(), parameters["seed"].as_u64()), (Some(1584), Some(768), Some(3), Some(42)));
+    assert_eq!(parameters["transparency"], serde_json::json!(true));
+    assert_eq!(parameters["guidances"]["style"][0]["strength"], "HIGH");
+    assert_eq!(parameters["guidances"]["style"][0]["image"]["type"], "BASE64");
+    assert!(parameters["guidances"]["pose"][0]["image"]["data"].as_str().is_some_and(|d| !d.is_empty()));
+    assert_eq!(body["public"], serde_json::json!(false));
+
+    // A model that takes none of this gets none of it.
+    f.click("gen-cancel");
+    pick(&mut f, "gen-model:ideogram-v3.0");
+    assert!(f.rt.find("gen-guides").is_none() && f.rt.find("gen-transparency").is_none());
+    let job = f.rt.state.gen_job.as_ref().unwrap();
+    assert!(job.leonardo.refs.is_empty() && !job.leonardo.transparency);
 }
 
 #[test]

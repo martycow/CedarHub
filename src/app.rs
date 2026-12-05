@@ -368,6 +368,11 @@ pub struct GenJob {
     /// Images from Leonardo: the model and its settings (the negative prompt is in `negative`).
     pub leonardo: crate::leonardo::Options,
     pub negative: TextEdit,
+    /// Leonardo: the seed (empty for a new one each time) and the sides of a size of the
+    /// user's own, as typed. They are read and brought inside the model's limits on Send.
+    pub seed: TextEdit,
+    pub width: TextEdit,
+    pub height: TextEdit,
     /// The prompt writer (pictures only): a few words on what is wanted, and reference pictures
     /// held in memory. They go to the AI provider only through its own confirmed request.
     pub brief: TextEdit,
@@ -382,6 +387,12 @@ impl GenJob {
     pub fn request(&self, command: &str) -> crate::generate::Request {
         let mut leonardo = self.leonardo.clone();
         leonardo.negative = self.negative.text.trim().chars().take(1000).collect();
+        leonardo.seed = self.seed.text.trim().parse().ok();
+        if leonardo.custom.is_some() {
+            let (w, h) = crate::leonardo::SIZES[leonardo.size.min(crate::leonardo::SIZES.len() - 1)];
+            let side = |edit: &TextEdit, or: u32| edit.text.trim().parse().unwrap_or(or);
+            leonardo.custom = Some((side(&self.width, w), side(&self.height, h)));
+        }
         leonardo.fit();
         crate::generate::Request {
             what: self.what,
@@ -394,6 +405,30 @@ impl GenJob {
             leonardo,
         }
     }
+}
+
+/// Background work the user waits for, each with its own indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Busy {
+    /// An AI request from a dialog (format, ideas, tasks, generate, the prompt writer).
+    Ai,
+    Chat,
+    /// A picture, sound or model on the Generate tab.
+    Generate,
+    /// A model list asked from the provider in Settings.
+    Models,
+    /// Blender converting a model for the viewer, or importing one.
+    Blender,
+    /// The Unity editor listing its tools or running one.
+    Unity,
+    /// A request from an MCP client, confirmed in Telegram.
+    Remote,
+}
+
+impl Busy {
+    pub const ALL: [Busy; 7] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Remote];
+    /// How often the indicator steps, in milliseconds.
+    pub const STEP_MS: u64 = 250;
 }
 
 /// A confirmed MCP request on its way: first the prompt is written (pictures), then generated.
@@ -704,6 +739,11 @@ pub struct State {
     tg_wrong: u8,
     /// The proposals the bot has seen, so that only new ones are announced.
     tg_known: BTreeSet<String>,
+    /// When each kind of background work on screen started; `None` while it is not running.
+    busy_since: [Option<std::time::Instant>; Busy::ALL.len()],
+    /// Counts up while anything is busy, so the indicator moves and the time is redrawn.
+    pub busy_frame: u32,
+    busy_tick: Latest<()>,
     /// The local date and hour; tests put a clock of their own here.
     pub clock: fn() -> Option<(String, u32)>,
     /// MCP requests the user confirmed in Telegram: the one being done, and those after it.
@@ -854,6 +894,9 @@ impl State {
             tg_fails: 0,
             tg_wrong: 0,
             tg_known: BTreeSet::new(),
+            busy_since: [None; Busy::ALL.len()],
+            busy_frame: 0,
+            busy_tick: Latest::default(),
             clock: crate::store::local_clock,
             remote_job: None,
             remote_queue: VecDeque::new(),
@@ -2761,6 +2804,9 @@ impl State {
         self.tg_me.set_waker(waker.clone());
         self.tg_poll.set_waker(waker.clone());
         self.tg_send.set_waker(waker.clone());
+        self.remote_ai.set_waker(waker.clone());
+        self.remote_gen.set_waker(waker.clone());
+        self.busy_tick.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
         // The bot starts with the app when it was left on.
         self.tg_sync();
@@ -2770,6 +2816,11 @@ impl State {
     pub fn poll(&mut self) -> bool {
         // A clip that plays moves its time display.
         let mut changed = self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
+        if self.busy_tick.take().is_some() {
+            self.busy_frame = self.busy_frame.wrapping_add(1);
+            changed = true;
+        }
+        self.busy_sync();
         changed |= self.tab == Tab::Media;
         if let Some(state) = self.key_reply.take() {
             self.key_state = state;
@@ -3273,6 +3324,7 @@ impl State {
         let prompt = self.gen_job.take().map_or_else(|| TextEdit::new(""), |job| job.prompt);
         self.gen_job = Some(GenJob {
             what, prompt, size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""),
+            seed: TextEdit::new(""), width: TextEdit::new(""), height: TextEdit::new(""),
             brief: TextEdit::new(""), refs: Vec::new(),
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
@@ -3336,6 +3388,80 @@ impl State {
             }
             Err(e) => self.error(e),
         }
+    }
+
+    /// Leonardo: switches between the listed sizes and a size of the user's own, which starts
+    /// from the listed one.
+    pub fn gen_custom_size(&mut self) {
+        self.gen_set(|job| {
+            if job.leonardo.custom.take().is_none() {
+                let (w, h) = job.leonardo.dimensions();
+                job.leonardo.custom = Some((w, h));
+                if job.width.text.trim().is_empty() || job.height.text.trim().is_empty() {
+                    job.width = TextEdit::new(w.to_string());
+                    job.height = TextEdit::new(h.to_string());
+                }
+            }
+        });
+    }
+
+    /// Leonardo: shows the file dialog for a reference picture of `kind`
+    /// (an index into [`crate::leonardo::REF_KINDS`]).
+    pub fn gen_ask_guide(&mut self, kind: usize, tx: &mut Tx) {
+        if self.prompt.is_some() || self.gen_job.is_none() {
+            return;
+        }
+        let options = FileDialogOptions {
+            title: "Add a reference picture for Leonardo".into(),
+            directory: self.root.as_ref().map(|r| r.path().to_path_buf()),
+            ..Default::default()
+        };
+        tx.open_file(options, move |s: &mut State, result, _| match result {
+            Ok(Some(path)) => s.gen_guide_path(kind, &path),
+            Ok(None) => {}
+            Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
+        });
+    }
+
+    /// Leonardo: takes the picture at `path` as a reference of `kind`. The file is only read,
+    /// into memory; it goes to Leonardo with the request when the user presses Send.
+    pub fn gen_guide_path(&mut self, kind: usize, path: &Path) {
+        use crate::leonardo::{MAX_REFS, REF_KINDS, Reference};
+        let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && j.via == crate::generate::Via::Leonardo && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
+        let Some(slot) = job.leonardo.slot(kind) else {
+            return self.error(format!("{} takes no such reference.", job.leonardo.model().label));
+        };
+        let label = REF_KINDS[kind].1;
+        if job.leonardo.refs.iter().filter(|r| r.kind == kind).count() >= slot.max {
+            return self.error(format!("{} takes at most {} reference(s) of the kind \"{label}\".", job.leonardo.model().label, slot.max));
+        }
+        if job.leonardo.refs.len() >= MAX_REFS {
+            return self.error(format!("At most {MAX_REFS} reference pictures go with one request."));
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let read = std::fs::metadata(path).map_err(|e| format!("Cannot read {name}: {e}")).and_then(|meta| {
+            if !meta.is_file() {
+                return Err(format!("{name} is not a file."));
+            }
+            if meta.len() > ai::MAX_PICTURE_BYTES {
+                return Err(format!("{name} is {}; a reference picture can be up to {}.", crate::stats::size(meta.len()), crate::stats::size(ai::MAX_PICTURE_BYTES)));
+            }
+            std::fs::read(path).map_err(|e| format!("Cannot read {name}: {e}"))
+        });
+        match read.and_then(|bytes| ai::Picture::new(&bytes).ok_or_else(|| format!("{name} is not a PNG, JPEG, WebP or GIF picture."))) {
+            // A new reference starts at the middle strength.
+            Ok(picture) => self.gen_set(|job| job.leonardo.refs.push(Reference { kind, strength: slot.strengths.len().saturating_sub(1).min(1), name, data: picture.data })),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Leonardo: drops a reference picture from the form.
+    pub fn gen_drop_guide(&mut self, index: usize) {
+        self.gen_set(|job| {
+            if index < job.leonardo.refs.len() {
+                job.leonardo.refs.remove(index);
+            }
+        });
     }
 
     /// Prompt writer: drops a reference picture from the form.
@@ -3458,6 +3584,58 @@ impl State {
             self.open_media(&first, tx);
             self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {GENERATED_DIR}", saved.len()) }));
         }
+    }
+
+    // ── Busy indicators ────────────────────────────────────────────────────────────────────
+
+    fn busy_now(&self, kind: Busy) -> bool {
+        match kind {
+            Busy::Ai => self.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Waiting),
+            Busy::Chat => self.chat_waiting,
+            Busy::Generate => self.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Waiting),
+            Busy::Models => self.models_state == ModelsState::Loading,
+            Busy::Blender => self.blender_busy.is_some() || self.to_blender_busy.is_some(),
+            Busy::Unity => self.unity_editor.as_ref().is_some_and(|u| matches!(u.stage, UnityStage::Listing | UnityStage::Running)),
+            Busy::Remote => self.remote_job.is_some(),
+        }
+    }
+
+    /// Notes when work started or ended, and keeps a tick going while any is running so the
+    /// indicator moves. Called from `poll` and by every action that starts work.
+    fn busy_sync(&mut self) {
+        let mut any = false;
+        for (i, kind) in Busy::ALL.into_iter().enumerate() {
+            let busy = self.busy_now(kind);
+            any |= busy;
+            match (busy, self.busy_since[i]) {
+                (true, None) => self.busy_since[i] = Some(std::time::Instant::now()),
+                (false, Some(_)) => self.busy_since[i] = None,
+                _ => {}
+            }
+        }
+        if any && !self.busy_tick.is_pending() {
+            self.busy_tick.request((), |()| std::thread::sleep(std::time::Duration::from_millis(Busy::STEP_MS)));
+        }
+    }
+
+    /// Seconds since `kind` started, while it runs.
+    pub fn busy(&self, kind: Busy) -> Option<u64> {
+        if !self.busy_now(kind) {
+            return None;
+        }
+        let i = Busy::ALL.iter().position(|k| *k == kind)?;
+        // No start noted yet: the action that began it is being drawn right now.
+        Some(self.busy_since[i].map_or(0, |since| since.elapsed().as_secs()))
+    }
+
+    /// What the job from an MCP request is doing, for the status line.
+    pub fn remote_status(&self) -> Option<String> {
+        let job = self.remote_job.as_ref()?;
+        Some(match (&job.job, &job.prompt) {
+            (crate::remote::Job::Sound { .. }, _) => "A request from Telegram: generating a sound".to_string(),
+            (_, None) => "A request from Telegram: writing the prompt".to_string(),
+            (_, Some(_)) => "A request from Telegram: drawing".to_string(),
+        })
     }
 
     // ── Telegram bot: notifications out, quick capture in ──────────────────────────────────
@@ -3913,7 +4091,7 @@ impl State {
         // `count` is an index into `leonardo::COUNTS`: four pictures for fresh variations.
         let (what, prompt, negative, count) = match (&job.job, job.prompt.clone()) {
             (Job::Sound { description }, _) => (crate::generate::What::Sound, description.clone(), String::new(), 0),
-            (Job::Variations { .. }, Some((prompt, negative))) if !job.retry => (crate::generate::What::Image, prompt, negative, crate::leonardo::COUNTS.len() - 1),
+            (Job::Variations { .. }, Some((prompt, negative))) if !job.retry => (crate::generate::What::Image, prompt, negative, crate::leonardo::COUNTS.iter().position(|n| *n as usize == crate::remote::VARIATIONS).unwrap_or(0)),
             (_, Some((prompt, negative))) => (crate::generate::What::Image, prompt, negative, 0),
             _ => return,
         };

@@ -185,13 +185,33 @@ pub fn http(request: &Request, key: &str) -> Http {
 }
 
 /// The provider's own words for a failure, from an error body of either API.
-fn failure(what: What, status: u16, body: &[u8]) -> String {
+/// The provider's own words in a reply that is not a result, whatever shape it has: the usual
+/// places of an error message first, and when there is none, the start of the reply itself,
+/// so the user always sees why. A reply holds no key of the user's.
+pub fn said(body: &[u8]) -> String {
+    fn text(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Array(list) => list.iter().find_map(text),
+            Value::Object(_) => ["message", "msg", "error", "detail", "details", "description", "status_message", "reason"].iter().find_map(|key| v.get(key).and_then(text)),
+            _ => None,
+        }
+    }
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let said = value["error"]["message"].as_str()
-        .or_else(|| value["detail"]["message"].as_str())
-        .or_else(|| value["detail"].as_str())
-        .unwrap_or_default();
-    let said: String = said.chars().take(400).collect();
+    let found = ["error", "errors", "detail", "message", "status_message", "failure_reason"].iter().find_map(|key| value.get(key).and_then(text))
+        // A GraphQL reply can carry its errors next to an empty `data`, or as a bare list.
+        .or_else(|| value.as_array().and_then(|list| list.iter().find_map(text)));
+    let mut said = found.unwrap_or_else(|| String::from_utf8_lossy(body).split_whitespace().collect::<Vec<_>>().join(" "));
+    // A code next to the message says what kind of failure it is.
+    let code = [&value["code"], &value["error"]["code"], &value["errors"][0]["extensions"]["code"], &value["error"]["type"]].into_iter().find_map(|c| c.as_str());
+    if let Some(code) = code.filter(|c| !said.contains(*c)) {
+        said = format!("{said} ({code})");
+    }
+    said.chars().filter(|c| !c.is_control()).take(400).collect()
+}
+
+fn failure(what: What, status: u16, body: &[u8]) -> String {
+    let said = said(body);
     if said.is_empty() { format!("{} answered {status}.", what.provider()) } else { format!("{} answered {status}: {said}", what.provider()) }
 }
 
@@ -214,6 +234,22 @@ pub fn reply(what: What, status: u16, body: &[u8]) -> Result<Vec<u8>, String> {
 /// How the app sends a generation; tests put a function of their own here. A reply is one
 /// file, or several pictures when the request asked for more than one.
 pub type Runner = fn(&Request, &Credentials) -> Result<Vec<Vec<u8>>, String>;
+
+/// What the generator in work last said about how far it is; empty when it said nothing.
+/// One line for the whole app: the form shows it while it waits.
+static NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Called by a generator, off the UI thread, each time it learns something from its provider.
+pub fn note(text: impl Into<String>) {
+    if let Ok(mut note) = NOTE.lock() {
+        *note = text.into();
+    }
+}
+
+/// The last [`note`], for the waiting screen.
+pub fn progress() -> String {
+    NOTE.lock().map(|note| note.clone()).unwrap_or_default()
+}
 
 /// The key stored under `service`, read for one request.
 pub(crate) fn key(keys: &Credentials, service: &str, provider: &str) -> Result<String, String> {
@@ -266,6 +302,7 @@ pub fn run(request: &Request, keys: &Credentials) -> Result<Vec<Vec<u8>>, String
         _ => {}
     }
     let key = key(keys, what.service(), what.provider())?;
+    note(format!("{} is working on it. It answers once, when the result is ready, and reports no progress.", what.provider()));
     let (status, body) = post(what.provider(), &http(request, &key), MAX_REPLY_BYTES)?;
     reply(what, status, &body).map(|bytes| vec![bytes])
 }
@@ -365,7 +402,7 @@ mod tests {
         assert_eq!(reply(What::Sound, 200, b"ID3data").unwrap(), b"ID3data");
         let detail = json!({ "detail": { "status": "invalid_api_key", "message": "Invalid API key" } }).to_string();
         assert_eq!(reply(What::Sound, 401, detail.as_bytes()).unwrap_err(), "ElevenLabs answered 401: Invalid API key");
-        assert_eq!(reply(What::Sound, 500, b"oops").unwrap_err(), "ElevenLabs answered 500.");
+        assert_eq!(reply(What::Sound, 500, b"oops").unwrap_err(), "ElevenLabs answered 500: oops");
         assert!(run(&request(What::Sound), &Credentials::memory()).unwrap_err().starts_with("No API key for ElevenLabs"));
     }
 
