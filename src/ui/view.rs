@@ -1785,8 +1785,45 @@ fn prompt_writer(s: &State, t: &Theme, job: &crate::app::GenJob) -> El {
             .child(el().grow(1.0).min_w(0.0).child(text(format!("by {provider}")).font(t.body).color(t.muted).truncate())))
         .child(brief)
         .child(refs)
+        .children(cast_row(s, t, job))
         .child(row().w_full().child(spacer()).child(ai_button(t, "gen-write", "Write prompt", "Ask the AI provider of Settings to write a prompt for the picked model from the brief and the references. You see what is sent and confirm first; the reply only fills the prompt field.")
             .on_press(|s: &mut State| s.ask_prompt())))
+}
+
+/// Picture form: the cards the brief or the prompt names. A press switches one off or on.
+fn cast_row(s: &State, t: &Theme, job: &crate::app::GenJob) -> Option<El> {
+    let cast = s.gen_cast();
+    if cast.is_empty() {
+        return None;
+    }
+    let mut chips = row().key("gen-cards").role("list").label("Cards named").w_full().gap(8.0).items_center().flex_wrap()
+        .child(text("Cards").font(t.body).color(t.muted));
+    for (card, on) in &cast {
+        let id = card.id.clone();
+        let pictures = if card.refs.is_empty() { String::new() } else { format!(" · {} pic", card.refs.len()) };
+        let help = if card.text.is_empty() { format!("The card {} has no description yet. Press to switch it {}.", card.name, if *on { "off" } else { "on" }) } else { format!("{} This goes to the prompt writer, and after the prompt on Send unless a written prompt has it. Press to switch the card {}.", card.line(), if *on { "off" } else { "on" }) };
+        chips = chips.child(row().key(format!("gen-card:{}", card.name)).role("switch").label(format!("Card {}: {}", card.name, if *on { "on" } else { "off" })).help(help).focusable(true)
+            .h(33.0).px(8.0).gap(8.0).items_center().max_w(260.0).border(2.0, if *on { t.accent_hi } else { t.line_dim }).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .child(el().size(11.0, 11.0).border(2.0, if *on { t.accent_hi } else { t.muted }).fill(if *on { t.accent_hi } else { t.accent_hi.alpha(0.0) }))
+            .child(el().min_w(0.0).child(text(format!("{}{pictures}", card.name)).font(t.body).color(if *on { t.text } else { t.muted }).truncate()))
+            .on_press(move |s: &mut State| s.gen_toggle_card(&id)));
+    }
+    let on: Vec<&crate::cards::Card> = cast.iter().filter(|(_, on)| *on).map(|(card, _)| *card).collect();
+    let pictures: usize = on.iter().map(|c| c.refs.len()).sum();
+    let kind_of = |id: &str| crate::leonardo::REF_KINDS.iter().position(|k| k.0 == id);
+    let slot = ["character", "image_reference"].into_iter().filter_map(kind_of).find_map(|kind| job.leonardo.slot(kind));
+    let note = if on.is_empty() {
+        "No card is on: the names go as they are written.".to_string()
+    } else {
+        let words = "Described in the prompt for you.";
+        match (pictures, job.via, slot) {
+            (0, _, _) => words.to_string(),
+            (_, crate::generate::Via::Leonardo, Some(slot)) => format!("{words} Up to {} of {pictures} card picture(s) go to Leonardo as {} references.", slot.max.min(crate::leonardo::MAX_REFS), crate::leonardo::REF_KINDS[slot.kind].1),
+            (_, crate::generate::Via::Leonardo, None) => format!("{words} {} takes no such reference: card pictures stay here.", job.leonardo.model().label),
+            _ => format!("{words} Card pictures go only to Leonardo: they stay here."),
+        }
+    };
+    Some(col().w_full().gap(4.0).child(chips).child(text(note).key("gen-cards-note").font(t.body).color(t.muted).w_full().wrap_anywhere()))
 }
 
 /// The Generate tab's side: what can be generated, and the files generated so far.
@@ -2317,9 +2354,12 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         .child(text(heading).font(t.body).color(t.title))
         .child(add);
     if kind == Kind::Block {
-        top = top.child(row().w_full().pt(8.0).child(button(t, "block-presets", "Presets", false, false)
+        top = top.child(row().w_full().pt(8.0).gap(8.0).flex_wrap().child(button(t, "block-presets", "Presets", false, false)
             .help("Add a set of prepared, empty blocks for a genre, or save this project's blocks as a preset")
-            .on_press(|s: &mut State| s.open_presets())));
+            .on_press(|s: &mut State| s.open_presets()))
+            .child(button(t, "block-card", "+ Card", false, false)
+                .help("A card describes one character, object, place or creature once: a block of the category Character, Object, Place or Creature, with an Aliases line and pictures attached with + File. A picture prompt that names it gets the description and the pictures.")
+                .on_press(|s: &mut State| s.new_card())));
     }
     if kind == Kind::Task && !s.tags.is_empty() {
         // Narrow the board and the list to one tag; a second press shows everything again.

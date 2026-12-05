@@ -438,6 +438,13 @@ pub struct GenJob {
     /// held in memory. They go to the AI provider only through its own confirmed request.
     pub brief: TextEdit,
     pub refs: Vec<GenRef>,
+    /// Cards: the ids of the cards the user switched off for this form, of the cards the last
+    /// prompt-writing request described, and of the cards a written prompt already describes;
+    /// and the card lines that went after the prompt on the last Send.
+    pub cards_off: Vec<String>,
+    pub cards_asked: Vec<String>,
+    pub cards_written: Vec<String>,
+    pub cast_text: String,
     pub stage: GenStage,
     pub results: Vec<GenResult>,
     /// The result on show, when several pictures came back.
@@ -472,11 +479,37 @@ impl GenJob {
     /// The prompt as it goes out: a picture's gets the style text after it.
     pub fn sent_prompt(&self) -> String {
         let prompt = match self.what {
+            crate::generate::What::Image if !self.cast_text.is_empty() => crate::styles::join(&format!("{}\n{}", self.prompt.text.trim(), self.cast_text), &self.style_text.text),
             crate::generate::What::Image => crate::styles::join(&self.prompt.text, &self.style_text.text),
             _ => self.prompt.text.trim().to_string(),
         };
         prompt.chars().take(crate::generate::MAX_PROMPT_CHARS).collect()
     }
+}
+
+/// The reference pictures of `cast` as Leonardo references, as far as the model of `options`
+/// takes them next to the references already there: as "Character" where the model has that
+/// kind, else as plain references. Also says how many pictures do not go.
+pub fn card_refs(root: Option<&Root>, cast: &[crate::cards::Card], options: &crate::leonardo::Options) -> (Vec<crate::leonardo::Reference>, usize) {
+    use crate::leonardo::{MAX_REFS, REF_KINDS, Reference};
+    let kind_of = |id: &str| REF_KINDS.iter().position(|k| k.0 == id);
+    let slot = ["character", "image_reference"].into_iter().filter_map(kind_of).find_map(|kind| options.slot(kind));
+    let wanted: usize = cast.iter().map(|c| c.refs.len()).sum();
+    let (Some(slot), Some(root)) = (slot, root) else { return (Vec::new(), wanted) };
+    let mut out: Vec<Reference> = Vec::new();
+    for card in cast {
+        for rel in &card.refs {
+            let taken = options.refs.iter().filter(|r| r.kind == slot.kind).count() + out.len();
+            if taken >= slot.max || options.refs.len() + out.len() >= MAX_REFS {
+                break;
+            }
+            let Some(picture) = root.read_bytes(rel, ai::MAX_PICTURE_BYTES).ok().and_then(|bytes| ai::Picture::new(&bytes)) else { continue };
+            let name = format!("{} ({})", rel.file_name().unwrap_or_default().to_string_lossy(), card.name);
+            out.push(Reference { kind: slot.kind, strength: slot.strengths.len().saturating_sub(1).min(1), name, data: picture.data });
+        }
+    }
+    let left = wanted - out.len();
+    (out, left)
 }
 
 /// The line of a prompt-writing request that names the game's style: CedarHub puts those words
@@ -706,6 +739,8 @@ pub struct State {
     pub unity: Option<crate::unity::Project>,
     /// The waiting proposals of MCP clients, oldest first, and the id of the one shown.
     pub proposals: Vec<Proposal>,
+    /// The cards of the project: blocks that describe a character, object, place or creature.
+    pub cards: Vec<crate::cards::Card>,
     pub proposal: Option<String>,
     /// The text of the shown proposal and, for a block edit, the block's text now. Read-only.
     pub proposed: TextEdit,
@@ -915,6 +950,7 @@ impl State {
             files: None,
             unity: None,
             proposals: Vec::new(),
+            cards: Vec::new(),
             proposal: None,
             proposed: TextEdit::new(""),
             proposed_now: TextEdit::new(""),
@@ -1865,6 +1901,15 @@ impl State {
                 }
             }
         }
+        // Cards: the blocks of a card category, each with the pictures attached to it.
+        let mut cards = Vec::new();
+        if let Some(store) = &self.store {
+            for block in blocks.iter().filter(|b| crate::cards::is_card(&b.category)) {
+                let files: Vec<PathBuf> = store.linked(&block.id).unwrap_or_default().into_iter().filter(|l| l.kind == Kind::File).map(|l| PathBuf::from(l.title)).collect();
+                cards.extend(crate::cards::Card::from_block(block, &files));
+            }
+        }
+        self.cards = cards;
         (self.tasks, self.blocks) = (tasks, blocks);
         let (mut documents, mut sections) = (Vec::new(), Vec::new());
         if let Some(store) = &self.store {
@@ -3693,6 +3738,7 @@ impl State {
             seed: TextEdit::new(""), width: TextEdit::new(""), height: TextEdit::new(""),
             style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
             brief: TextEdit::new(""), refs: Vec::new(),
+            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(),
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
     }
@@ -3831,6 +3877,43 @@ impl State {
         });
     }
 
+    /// Picture form: the cards its brief or prompt names, each with whether it is switched on.
+    pub fn gen_cast(&self) -> Vec<(&crate::cards::Card, bool)> {
+        let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image) else { return Vec::new() };
+        let text = format!("{}\n{}", job.brief.text, job.prompt.text);
+        crate::cards::named(&self.cards, &text).into_iter().map(|card| (card, !job.cards_off.contains(&card.id))).collect()
+    }
+
+    /// Picture form: switches a named card off or on again for this form.
+    pub fn gen_toggle_card(&mut self, id: &str) {
+        self.gen_set(|job| match job.cards_off.iter().position(|x| x == id) {
+            Some(i) => { job.cards_off.remove(i); }
+            None => job.cards_off.push(id.to_string()),
+        });
+    }
+
+    /// Blocks: makes a new card (a block of the category "Character" with the card's
+    /// headings) and opens it.
+    pub fn new_card(&mut self) {
+        if self.block_draft.as_ref().is_some_and(|d| d.dirty()) {
+            return self.error("Save or discard the open block first.");
+        }
+        let mut title = "New character".to_string();
+        let mut n = 2;
+        while self.blocks.iter().any(|b| b.title.eq_ignore_ascii_case(&title)) {
+            title = format!("New character {n}");
+            n += 1;
+        }
+        let Some(id) = self.create_record(Kind::Block, &title) else { return };
+        let Some(mut block) = self.blocks.iter().find(|b| b.id == id).cloned() else { return };
+        block.category = crate::cards::CATEGORIES[0].to_string();
+        block.body_md = crate::cards::TEMPLATE.to_string();
+        if self.db(|store| store.save_block(&block)).is_some() {
+            self.reload_records();
+            self.open_record(Kind::Block, &id);
+        }
+    }
+
     /// Prompt writer: drops a reference picture from the form.
     pub fn gen_drop_ref(&mut self, index: usize) {
         if let Some(job) = self.gen_job.as_mut().filter(|j| index < j.refs.len()) {
@@ -3861,15 +3944,22 @@ impl State {
             (n, true) => (format!("{n} attached ({names})"), format!("the brief and {n} reference picture(s) ({names})")),
             (n, false) => (format!("{n} picked but not attached"), format!("the brief only; the {n} reference picture(s) are not sent, because the claude command takes no pictures")),
         };
+        // The cards the brief names tell the writer who is meant.
+        let cast: Vec<&crate::cards::Card> = self.gen_cast().into_iter().filter(|(_, on)| *on).map(|(card, _)| card).collect();
+        let asked: Vec<String> = cast.iter().filter(|c| !c.text.is_empty()).map(|c| c.id.clone()).collect();
         let text = format!(
-            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {pictures}\n{}\nBrief:\n{}\n",
+            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {pictures}\n{}{}\nBrief:\n{}\n",
             target.name, target.how,
             if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
             target.settings,
             style_line(&job.style_text.text),
+            crate::cards::writer_lines(&cast),
             if brief.is_empty() { "(none; work from the reference pictures)" } else { &brief },
         );
         let images = if sent { job.refs.iter().map(|r| r.picture.clone()).collect() } else { Vec::new() };
+        if let Some(job) = self.gen_job.as_mut() {
+            job.cards_asked = asked;
+        }
         let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Prompt, text, images };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new() });
         self.prompt = Some(Prompt::Ai);
@@ -3907,9 +3997,19 @@ impl State {
             job.stage = GenStage::Failed("Write what to generate first.".to_string());
             return;
         }
+        // Cards the texts name: their descriptions go after the prompt (unless a written prompt
+        // has them already) and their pictures go to Leonardo as references.
+        let cast: Vec<crate::cards::Card> = self.gen_cast().into_iter().filter(|(_, on)| *on).map(|(card, _)| card.clone()).collect();
+        let Some(job) = self.gen_job.as_mut() else { return };
+        job.cast_text = cast.iter().filter(|c| !job.cards_written.contains(&c.id)).map(|c| c.line()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
         job.stage = GenStage::Waiting;
         let runner = self.gen_runner;
-        let request = job.request(&self.settings.blender_mcp);
+        let mut request = job.request(&self.settings.blender_mcp);
+        if request.via == crate::generate::Via::Leonardo {
+            let (refs, _) = card_refs(self.root.as_ref(), &cast, &request.leonardo);
+            request.leonardo.refs.extend(refs);
+        }
+        let Some(job) = self.gen_job.as_mut() else { return };
         let picked = (job.what == crate::generate::What::Image).then_some((job.via, job.leonardo.model));
         self.gen_reply.request((request, self.keys.clone()), move |(request, keys)| runner(&request, &keys));
         if let Some((via, model)) = picked {
@@ -4248,12 +4348,21 @@ impl State {
         let painter = self.remote_options().model().label;
         match job {
             Job::Sound { .. } => "The description goes to ElevenLabs and costs credits of your key.".to_string(),
-            Job::Concept { refs, .. } => format!(
-                "The prompt is written by {writer}{}. The picture is drawn by Leonardo ({painter}) and costs credits of your key.",
+            Job::Concept { refs, description } => format!(
+                "The prompt is written by {writer}{}. The picture is drawn by Leonardo ({painter}) and costs credits of your key.{}",
                 match (refs.is_empty(), provider) {
                     (true, _) => "",
                     (false, Provider::ClaudeCode) => "; the reference pictures are not sent, the claude command takes none",
                     (false, _) => ", which gets the reference pictures too",
+                },
+                {
+                    let cast: Vec<crate::cards::Card> = crate::cards::named(&self.cards, description).into_iter().cloned().collect();
+                    let pictures = card_refs(self.root.as_ref(), &cast, &self.remote_options()).0.len();
+                    match (cast.is_empty(), pictures) {
+                        (true, _) => String::new(),
+                        (false, 0) => format!(" Cards named: {}; their descriptions go to the prompt writer.", cast.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")),
+                        (false, n) => format!(" Cards named: {}; their descriptions go to the prompt writer and {n} of their picture(s) go to Leonardo as references.", cast.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")),
+                    }
                 },
             ),
             Job::Variations { .. } => format!("The picture goes to {writer}, which describes it as a prompt. Leonardo ({painter}) draws {} pictures and takes credits of your key.", crate::remote::VARIATIONS),
@@ -4453,12 +4562,13 @@ impl State {
             return self.remote_failed("The claude command takes no pictures, so it cannot describe one. Pick another AI provider in Settings.".to_string());
         }
         let text = format!(
-            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {}\n{}\nBrief:\n{brief}\n",
+            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {}\n{}{}\nBrief:\n{brief}\n",
             target.name, target.how,
             if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
             target.settings,
             if images.is_empty() { "none".to_string() } else { format!("{} attached", images.len()) },
             style_line(self.game_style().filter(|_| matches!(next.job, Job::Concept { .. })).map_or("", |s| s.text.as_str())),
+            if matches!(next.job, Job::Concept { .. }) { crate::cards::writer_lines(&crate::cards::named(&self.cards, &brief)) } else { String::new() },
         );
         let (ask, runner) = (self.remote_ask(text, images), self.ai_runner);
         self.remote_ai.request((ask, self.keys.clone()), move |(ask, keys)| runner(&ask, &keys));
@@ -4484,6 +4594,12 @@ impl State {
         };
         let mut leonardo = crate::leonardo::Options { count, negative: negative.chars().take(1000).collect(), ..self.remote_options() };
         leonardo.fit();
+        // Concept art that names a card takes the card's pictures as references.
+        if let Job::Concept { description, .. } = &job.job {
+            let cast: Vec<crate::cards::Card> = crate::cards::named(&self.cards, description).into_iter().cloned().collect();
+            let (refs, _) = card_refs(self.root.as_ref(), &cast, &leonardo);
+            leonardo.refs.extend(refs);
+        }
         let request = crate::generate::Request {
             what,
             prompt: prompt.trim().chars().take(crate::generate::MAX_PROMPT_CHARS).collect(),
@@ -4663,6 +4779,9 @@ impl State {
                         e.insert(text);
                     });
                     replace(&mut form.prompt, &prompt);
+                    // The written prompt describes the cards it was told about already.
+                    let asked = std::mem::take(&mut form.cards_asked);
+                    form.cards_written.extend(asked);
                     if !negative.is_empty() && form.via == crate::generate::Via::Leonardo && form.leonardo.model().negative {
                         replace(&mut form.negative, &negative);
                     }

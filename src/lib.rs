@@ -9,6 +9,7 @@ pub mod ai;
 pub mod app;
 pub mod blender;
 pub mod document;
+pub mod cards;
 pub mod game;
 pub mod generate;
 pub mod leonardo;
@@ -252,6 +253,22 @@ pub fn build() -> App<State> {
                     job.leonardo.level = Some(1);
                     job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
                 });
+            }),
+            // The picture form with a card its brief names (the card is written into `<folder>`).
+            ("cards", |s| {
+                if s.cards.is_empty() {
+                    s.set_tab(app::Tab::Blocks);
+                    s.new_card();
+                    if let Some(draft) = s.block_draft.as_mut() {
+                        draft.title = rune::TextEdit::new("Russell");
+                        draft.body = rune::TextEdit::new("Aliases: Рассел, the keeper\n\n## Appearance\nA tall man of sixty with a grey beard.\n\n## Outfit\nA navy coat, a brass lamp.\n");
+                        s.save_record(store::Kind::Block);
+                    }
+                }
+                s.set_tab(app::Tab::Generate);
+                s.ask_generate(generate::What::Image);
+                s.gen_via(generate::Via::Leonardo);
+                s.gen_set(|job| job.brief = rune::TextEdit::new("нарисуй Расселла на пляже"));
             }),
             // A generation in work, with the indicator and what the provider last reported.
             ("waiting", |s| {

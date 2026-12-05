@@ -3096,3 +3096,103 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     assert_eq!(f.rt.state.tab, cedarhub::app::Tab::Tasks);
     assert!(f.rt.state.task_draft.is_some());
 }
+
+#[test]
+fn a_card_gives_a_named_character_its_description_and_pictures_and_can_be_switched_off() {
+    use cedarhub::app::{AiStage, GenStage};
+    use cedarhub::ai::Ask;
+    use cedarhub::generate::Request;
+    static ASKS: std::sync::Mutex<Vec<Ask>> = std::sync::Mutex::new(Vec::new());
+    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
+    fn writer(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        ASKS.lock().unwrap().push(ask.clone());
+        Ok("A tall grey-bearded man of sixty in a navy coat on a beach at dusk.".to_string())
+    }
+    fn painter(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = writer;
+    f.rt.state.gen_runner = painter;
+    f.rt.state.keys = Credentials::memory();
+    fs::create_dir_all(f.root().join("art")).unwrap();
+    fs::write(f.root().join("art/russell.png"), TINY_PNG).unwrap();
+
+    // "+ Card" makes a block of the category Character with the card's headings.
+    f.click("tab:Blocks");
+    f.click("block-card");
+    assert_eq!(f.error(), None);
+    let card = f.rt.state.blocks.iter().find(|b| b.title == "New character").cloned().expect("the card is a block");
+    assert_eq!(card.category, "Character");
+    assert!(card.body_md.starts_with("Aliases:") && card.body_md.contains("## Appearance"));
+    // The user fills it in; here the store stands in for the editor, and a picture is attached.
+    let picture = f.root().join("art/russell.png");
+    f.rt.update(move |s, _| s.attach_path(&picture));
+    f.rt.update(|s, _| {
+        let draft = s.block_draft.as_mut().unwrap();
+        draft.title = rune::TextEdit::new("Russell");
+        draft.body = rune::TextEdit::new("Aliases: Рассел, the keeper\n\n## Appearance\nA tall man of sixty with a grey beard.\n\n## Outfit\nA navy coat.\n");
+        assert!(s.save_record(Kind::Block));
+        s.set_tab(cedarhub::app::Tab::Generate);
+    });
+    f.rt.frame(0.1);
+    assert_eq!(f.rt.state.cards.len(), 1);
+    assert_eq!(f.rt.state.cards[0].refs, [PathBuf::from("art/russell.png")]);
+
+    f.click("gen-start:image");
+    f.click("gen-via:leonardo");
+    f.click("gen-model:phoenix-v1.0");
+    assert!(f.rt.find("gen-cards").is_none(), "no card is named yet");
+
+    // The brief names the card in Russian, with a case ending: the chip shows.
+    f.click("gen-brief");
+    f.enter("нарисуй Расселла на пляже");
+    assert!(f.rt.find("gen-card:Russell").is_some() && f.rt.find("gen-cards-note").is_some());
+
+    // The writer is told who Russell is, in the text the confirmation shows.
+    f.click("gen-write");
+    let ask = f.rt.state.ai_job.as_ref().unwrap().ask.clone();
+    assert!(ask.text.contains("- Russell: Appearance: A tall man of sixty with a grey beard. Outfit: A navy coat."), "{}", ask.text);
+    assert!(ask.images.is_empty(), "the card's picture does not go to the AI provider");
+    f.click("ai-send");
+    f.settle("the prompt", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done));
+    f.click("ai-keep");
+
+    // Send: the written prompt has the description, so it is not added again; the card's
+    // picture goes to Leonardo as a character reference.
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    assert_eq!(sent[0].prompt, "A tall grey-bearded man of sixty in a navy coat on a beach at dusk.");
+    let kind = cedarhub::leonardo::REF_KINDS.iter().position(|k| k.0 == "character").unwrap();
+    assert_eq!(sent[0].leonardo.refs.len(), 1);
+    assert_eq!((sent[0].leonardo.refs[0].kind, sent[0].leonardo.refs[0].name.as_str()), (kind, "russell.png (Russell)"));
+    assert!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.is_empty(), "the form's own references are not changed");
+    f.click("gen-cancel");
+
+    // A prompt typed by hand that names the card gets the description after it.
+    f.rt.update(|s, _| s.gen_set(|job| {
+        job.brief = rune::TextEdit::new("");
+        job.prompt = rune::TextEdit::new("The keeper at the gate");
+        job.cards_written.clear();
+    }));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("gen-card:Russell").is_some());
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    assert!(sent[1].prompt.starts_with("The keeper at the gate\nRussell: Appearance: A tall man of sixty"), "{}", sent[1].prompt);
+    assert_eq!(sent[1].leonardo.refs.len(), 1);
+    f.click("gen-cancel");
+
+    // Switched off, the name goes as it is written: no description, no picture.
+    f.click("gen-card:Russell");
+    assert_eq!(f.rt.state.gen_cast().iter().map(|(_, on)| *on).collect::<Vec<_>>(), [false]);
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    assert_eq!(sent[2].prompt, "The keeper at the gate");
+    assert!(sent[2].leonardo.refs.is_empty());
+    assert_eq!(ASKS.lock().unwrap().len(), 1);
+}
