@@ -9,12 +9,16 @@ pub mod ai;
 pub mod app;
 pub mod blender;
 pub mod document;
+pub mod game;
 pub mod generate;
 pub mod leonardo;
 pub mod markdown;
 pub mod mcp;
 pub mod mcp_client;
 pub mod settings;
+pub mod spend;
+pub mod styles;
+pub mod update;
 pub mod media;
 pub mod model;
 pub mod paths;
@@ -80,6 +84,9 @@ fn init() -> State {
     // `cedarhub [FOLDER]` opens that folder instead of the last one.
     let root = rune::extra_args().first().map(std::path::PathBuf::from);
     let mut state = State::new(settings, path, root);
+    // Only an installed app can be replaced by the update; it looks for new commits at start.
+    state.update_dest = update::destination();
+    state.update_at_start = state.update_dest.is_some();
     // Delete moves entries to the Trash, where they can be put back.
     state.delete = workspace::Delete::Trash;
     state
@@ -264,6 +271,15 @@ pub fn build() -> App<State> {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);
             }),
+            // The game's page: the first game folder of `<folder>`, as a press on it shows it.
+            ("game", |s| {
+                records_scene(s, app::Tab::Tasks);
+                s.set_tab(app::Tab::Files);
+                if let Some(dir) = s.game_dirs.first().cloned() {
+                    s.selected = Some(dir);
+                    s.open_game_page();
+                }
+            }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             ("board", |s| {
                 records_scene(s, app::Tab::Tasks);
@@ -300,7 +316,15 @@ pub fn build() -> App<State> {
         ],
         setup: Some(|s, waker| s.set_waker(waker)),
         // Background answers (an AI reply, a Keychain lookup) land here.
-        poll: Some(|s, _, _| s.poll()),
+        poll: Some(|s, _, tx| {
+            let changed = s.poll();
+            // A timer moved the screenshots on: nothing in the window asked for it, so the
+            // commit is told to play the change.
+            if std::mem::take(&mut s.game_moved) {
+                tx.animated();
+            }
+            changed
+        }),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
     // The window opens on the left half of its screen (user request 2026-12-04).

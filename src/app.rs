@@ -270,6 +270,61 @@ pub enum Prompt {
     ToBlender(PathBuf),
     /// Waits for a pick of the folder this file moves into.
     MoveTo(PathBuf),
+    /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
+    Update,
+}
+
+/// The game's page, shown for the game's folder: its description, the pictures its panels
+/// show, and where their turn stands.
+pub struct GamePage {
+    /// One editor per entry of [`crate::game::FIELDS`].
+    pub fields: Vec<TextEdit>,
+    saved: crate::game::Game,
+    pub shots: Vec<PathBuf>,
+    /// Moves on by one every few seconds; panel `i` shows picture `step + i`.
+    pub step: usize,
+}
+
+impl GamePage {
+    /// How many screenshot panels the page has, and how long each picture stays.
+    pub const PANELS: usize = 3;
+    pub const TURN_SECONDS: u64 = 5;
+
+    fn game(&self) -> crate::game::Game {
+        let mut game = crate::game::Game::default();
+        for (value, field) in game.values.iter_mut().zip(&self.fields) {
+            *value = field.text.trim().chars().take(crate::game::MAX_FIELD_CHARS).collect();
+        }
+        game
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.game() != self.saved
+    }
+
+    /// The picture panel `panel` shows now.
+    pub fn shot(&self, panel: usize) -> Option<&PathBuf> {
+        if self.shots.is_empty() || (panel >= self.shots.len()) { None } else { self.shots.get((self.step + panel) % self.shots.len()) }
+    }
+
+    /// Whether the pictures take turns: only when there are more of them than panels.
+    pub fn turns(&self) -> bool {
+        self.shots.len() > GamePage::PANELS
+    }
+}
+
+/// Where the update of the installed app stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateState {
+    /// Nobody has looked yet.
+    Idle,
+    Checking,
+    UpToDate,
+    Found(crate::update::Found),
+    Installing,
+    /// The new build is in place; the script's last lines.
+    Installed(String),
+    Failed(String),
 }
 
 /// A command of the project tree's context menu.
@@ -302,6 +357,8 @@ pub struct MediaDrag(pub PathBuf);
 pub const MEDIA_PAGE: usize = 60;
 /// The side of a gallery thumbnail in points.
 pub const THUMB: f32 = 132.0;
+/// The longer side of a screenshot panel's picture in points.
+pub const SHOT: f32 = 330.0;
 
 /// A task card being dragged over the board: the task's id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,6 +430,10 @@ pub struct GenJob {
     pub seed: TextEdit,
     pub width: TextEdit,
     pub height: TextEdit,
+    /// Pictures: the words of the game's style, which go after the prompt on Send, and the
+    /// name a style is saved under.
+    pub style_text: TextEdit,
+    pub style_name: TextEdit,
     /// The prompt writer (pictures only): a few words on what is wanted, and reference pictures
     /// held in memory. They go to the AI provider only through its own confirmed request.
     pub brief: TextEdit,
@@ -396,7 +457,7 @@ impl GenJob {
         leonardo.fit();
         crate::generate::Request {
             what: self.what,
-            prompt: self.prompt.text.trim().chars().take(crate::generate::MAX_PROMPT_CHARS).collect(),
+            prompt: self.sent_prompt(),
             model: String::new(),
             size: crate::generate::IMAGE_SIZES[self.size].to_string(),
             seconds: crate::generate::SOUND_SECONDS[self.seconds],
@@ -405,6 +466,24 @@ impl GenJob {
             leonardo,
         }
     }
+}
+
+impl GenJob {
+    /// The prompt as it goes out: a picture's gets the style text after it.
+    pub fn sent_prompt(&self) -> String {
+        let prompt = match self.what {
+            crate::generate::What::Image => crate::styles::join(&self.prompt.text, &self.style_text.text),
+            _ => self.prompt.text.trim().to_string(),
+        };
+        prompt.chars().take(crate::generate::MAX_PROMPT_CHARS).collect()
+    }
+}
+
+/// The line of a prompt-writing request that names the game's style: CedarHub puts those words
+/// after the prompt itself, so the writer is told not to repeat them.
+fn style_line(style: &str) -> String {
+    let style = style.trim();
+    if style.is_empty() { String::new() } else { format!("Game style (CedarHub adds these words after your prompt; write a prompt that fits them and do not repeat them): {style}\n") }
 }
 
 /// Background work the user waits for, each with its own indicator.
@@ -423,10 +502,12 @@ pub enum Busy {
     Unity,
     /// A request from an MCP client, confirmed in Telegram.
     Remote,
+    /// Looking for new commits, or building and installing them.
+    Update,
 }
 
 impl Busy {
-    pub const ALL: [Busy; 7] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Remote];
+    pub const ALL: [Busy; 8] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Remote, Busy::Update];
     /// How often the indicator steps, in milliseconds.
     pub const STEP_MS: u64 = 250;
 }
@@ -683,6 +764,27 @@ pub struct State {
     pub gen_job: Option<GenJob>,
     /// The media files of `generated/`, newest first, read when the Generate tab opens.
     pub generated: Vec<media::Item>,
+    /// The game's page, once the game's folder was pressed; its pictures, decoded small; the
+    /// timer of their turns; and whether the last poll moved them (so the change is animated).
+    pub game_page: Option<GamePage>,
+    shots: RefCell<HashMap<PathBuf, Option<Image>>>,
+    game_tick: Latest<()>,
+    pub game_moved: bool,
+    /// The style presets next to the settings file, and whether Delete was pressed once.
+    pub styles: Vec<crate::styles::Style>,
+    pub style_delete_armed: bool,
+    /// What generation cost, read with the files for Statistics.
+    pub spending: Vec<crate::spend::Entry>,
+    /// The update of the installed app: its state, the folder the app sits in (`None` when
+    /// this is not an installed app), and what looks for commits and installs them.
+    pub update: UpdateState,
+    pub update_dest: Option<PathBuf>,
+    pub update_checker: crate::update::Checker,
+    pub update_installer: crate::update::Installer,
+    /// Looks for new commits once the window is up. Set by the real app only.
+    pub update_at_start: bool,
+    update_check: Latest<Result<crate::update::Found, String>>,
+    update_install: Latest<Result<String, String>>,
     /// Sends media generations; tests put a stand-in here.
     pub gen_runner: crate::generate::Runner,
     gen_reply: Latest<Result<Vec<Vec<u8>>, String>>,
@@ -865,6 +967,20 @@ impl State {
             gen_runner: crate::generate::run,
             gen_reply: Latest::default(),
             generated: Vec::new(),
+            game_page: None,
+            shots: RefCell::new(HashMap::new()),
+            game_tick: Latest::default(),
+            game_moved: false,
+            styles: Vec::new(),
+            style_delete_armed: false,
+            spending: Vec::new(),
+            update: UpdateState::Idle,
+            update_dest: None,
+            update_checker: crate::update::check,
+            update_installer: crate::update::install,
+            update_at_start: false,
+            update_check: Latest::default(),
+            update_install: Latest::default(),
             game_dirs: Vec::new(),
             media_view: false,
             media_collapsed: Default::default(),
@@ -913,6 +1029,7 @@ impl State {
             key_state: KeyState::Unknown,
             scratch: TextEdit::new(""),
         };
+        s.load_styles();
         if let Some(path) = root.or_else(|| s.settings.last_root.clone()) {
             s.set_root(&path);
         }
@@ -921,7 +1038,7 @@ impl State {
 
     /// Whether anything has unsaved edits: the document, the open task or the open block.
     pub fn dirty(&self) -> bool {
-        self.doc_dirty() || RECORD_KINDS.into_iter().any(|kind| self.draft(kind).is_some_and(Draft::dirty))
+        self.doc_dirty() || self.game_page.as_ref().is_some_and(GamePage::dirty) || RECORD_KINDS.into_iter().any(|kind| self.draft(kind).is_some_and(Draft::dirty))
     }
 
     pub fn doc_dirty(&self) -> bool {
@@ -980,6 +1097,8 @@ impl State {
                 self.doc = None;
                 self.asset = None;
                 self.selected = None;
+                self.game_page = None;
+                self.shots.borrow_mut().clear();
                 self.inline.borrow_mut().clear();
                 self.notice = None;
                 self.rebuild_rows();
@@ -1282,6 +1401,7 @@ impl State {
         match self.tab.kind() {
             // A design document has nothing unsaved: every change to it is written at once.
             None if self.tab.immediate() => true,
+            None if self.game_shown() => self.save_game(),
             None => self.save_doc(),
             Some(kind) => self.save_record(kind),
         }
@@ -1338,6 +1458,7 @@ impl State {
             // Closing or changing the project: everything must be saved first.
             _ => {
                 (!self.doc_dirty() || self.save_doc())
+                    && (!self.game_page.as_ref().is_some_and(GamePage::dirty) || self.save_game())
                     && RECORD_KINDS.into_iter().all(|kind| !self.draft(kind).is_some_and(Draft::dirty) || self.save_record(kind))
             }
         };
@@ -2158,6 +2279,7 @@ impl State {
     /// Counts the project's files again for the Statistics screen.
     pub fn scan_files(&mut self) {
         self.files = self.root.as_ref().map(crate::stats::scan);
+        self.spending = self.config_dir().map(|dir| crate::spend::load(&dir.join(crate::spend::FILE))).unwrap_or_default();
         self.unity = self.root.as_ref().and_then(crate::unity::read);
     }
 
@@ -2244,6 +2366,214 @@ impl State {
     // ── Block presets ──────────────────────────────────────────────────────────────────────
 
     /// Where the user's presets are kept: next to the settings file.
+    /// The folder of the settings file, where presets, styles and the spending log live.
+    fn config_dir(&self) -> Option<PathBuf> {
+        Some(self.settings_path.as_ref()?.parent()?.to_path_buf())
+    }
+
+    // ── The game's page ─────────────────────────────────────────────────────────────────────
+
+    /// Whether `rel` is the folder of the game itself (the Unity project).
+    pub fn is_game_dir(&self, rel: &Path) -> bool {
+        self.game_dirs.iter().any(|dir| dir == rel)
+    }
+
+    /// Whether the game's page is what the Files screen shows: its folder is the selected row.
+    pub fn game_shown(&self) -> bool {
+        self.tab == Tab::Files && self.game_page.is_some() && self.selected.as_deref().is_some_and(|rel| self.is_game_dir(rel))
+    }
+
+    /// Opens the game's page: reads the description and the numbers of its dashboard again.
+    /// Fields with unsaved edits are kept as they are.
+    pub fn open_game_page(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        self.reload_records();
+        self.unity = crate::unity::read(&root);
+        self.spending = self.config_dir().map(|dir| crate::spend::load(&dir.join(crate::spend::FILE))).unwrap_or_default();
+        let shots = crate::game::screenshots(&root);
+        self.shots.borrow_mut().retain(|rel, _| shots.contains(rel));
+        match self.game_page.as_mut() {
+            Some(page) => {
+                if !page.dirty() {
+                    page.saved = crate::game::load(&root);
+                    page.fields = page.saved.values.iter().map(|v| TextEdit::new(v.clone())).collect();
+                }
+                page.shots = shots;
+            }
+            None => {
+                let saved = crate::game::load(&root);
+                self.game_page = Some(GamePage { fields: saved.values.iter().map(|v| TextEdit::new(v.clone())).collect(), saved, shots, step: 0 });
+            }
+        }
+    }
+
+    /// Game page: writes the description into `.cedarhub/game.json` of the project.
+    pub fn save_game(&mut self) -> bool {
+        let (Some(root), Some(page)) = (self.root.clone(), self.game_page.as_mut()) else { return false };
+        let game = page.game();
+        match crate::game::save(&root, &game) {
+            Ok(()) => {
+                page.saved = game;
+                self.notice = None;
+                true
+            }
+            Err(e) => {
+                self.error(e);
+                false
+            }
+        }
+    }
+
+    /// Game page: drops the unsaved edits of the description.
+    pub fn revert_game(&mut self) {
+        if let Some(page) = self.game_page.as_mut() {
+            page.fields = page.saved.values.iter().map(|v| TextEdit::new(v.clone())).collect();
+        }
+    }
+
+    /// Game page: the panels move on to the next pictures.
+    pub fn game_step(&mut self) {
+        if let Some(page) = self.game_page.as_mut().filter(|p| p.turns()) {
+            page.step = (page.step + 1) % page.shots.len();
+            self.game_moved = true;
+        }
+    }
+
+    /// The picture `rel` at the size of a screenshot panel; decoding runs off the UI thread.
+    pub fn shot(&self, rel: &Path, scale: f32) -> Option<Image> {
+        if let Some(known) = self.shots.borrow().get(rel) {
+            return known.clone();
+        }
+        let image = self.root.as_ref()
+            .and_then(|root| root.read_bytes(rel, MAX_IMAGE_BYTES).ok())
+            .map(|bytes| self.images.load_scaled(bytes, SHOT, scale));
+        self.shots.borrow_mut().insert(rel.to_path_buf(), image.clone());
+        image
+    }
+
+    /// The open tasks to take first, at most `count`.
+    pub fn next_tasks(&self, count: usize) -> Vec<&Task> {
+        let mut open: Vec<Task> = self.tasks.iter().filter(|t| t.status != "done").cloned().collect();
+        crate::stats::next_order(&mut open, &self.today);
+        open.iter().take(count).filter_map(|t| self.tasks.iter().find(|x| x.id == t.id)).collect()
+    }
+
+    // ── Style presets: one look for every concept ───────────────────────────────────────────
+
+    /// Reads the styles again; a style that is gone stops being the picked one.
+    pub fn load_styles(&mut self) {
+        self.styles = self.config_dir().map(|dir| crate::styles::load(&dir.join(crate::styles::DIR))).unwrap_or_default();
+        if !self.settings.gen_style.is_empty() && self.game_style().is_none() {
+            self.settings.gen_style.clear();
+        }
+    }
+
+    /// The style picked for the game, when there is one.
+    pub fn game_style(&self) -> Option<&crate::styles::Style> {
+        self.styles.iter().find(|s| !self.settings.gen_style.is_empty() && s.name == self.settings.gen_style)
+    }
+
+    /// Generate form: picks a style (or none, with an empty name). Its text, model and
+    /// settings go into the form, where they can still be changed before Send; it also becomes
+    /// the style of requests that come through MCP.
+    pub fn pick_style(&mut self, name: &str) {
+        self.style_delete_armed = false;
+        let style = self.styles.iter().find(|s| s.name == name).cloned();
+        let picked = style.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+        if picked != self.settings.gen_style {
+            self.settings.gen_style = picked;
+            self.persist_settings();
+        }
+        self.gen_set(|job| match &style {
+            Some(style) => {
+                job.via = crate::generate::Via::Leonardo;
+                style.apply(&mut job.leonardo);
+                job.style_text = TextEdit::new(style.text.clone());
+                job.negative = TextEdit::new(style.negative.clone());
+                (job.width, job.height) = (TextEdit::new(style.size.0.to_string()), TextEdit::new(style.size.1.to_string()));
+            }
+            None => job.style_text = TextEdit::new(""),
+        });
+    }
+
+    /// Generate form: keeps the style text, the "leave out" text and the Leonardo model with
+    /// its settings as a new style under the name typed. A style is never replaced.
+    pub fn save_style(&mut self) {
+        let Some(dir) = self.config_dir().map(|dir| dir.join(crate::styles::DIR)) else {
+            return self.error("There is no settings folder to keep styles in.");
+        };
+        let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image) else { return };
+        let options = job.request("").leonardo;
+        let style = crate::styles::Style::from_options(&job.style_name.text, &job.style_text.text, &job.negative.text, &options);
+        match crate::styles::save(&dir, &style) {
+            Ok(()) => {
+                self.notice = None;
+                self.load_styles();
+                self.settings.gen_style = style.name;
+                self.persist_settings();
+                if let Some(job) = self.gen_job.as_mut() {
+                    job.style_name = TextEdit::new("");
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Generate form: deletes the picked style, on the second press. Pictures made with it stay.
+    pub fn delete_style(&mut self) {
+        let (Some(dir), Some(name)) = (self.config_dir().map(|dir| dir.join(crate::styles::DIR)), self.game_style().map(|s| s.name.clone())) else { return };
+        if !self.style_delete_armed {
+            self.style_delete_armed = true;
+            return;
+        }
+        self.style_delete_armed = false;
+        match crate::styles::delete(&dir, &name) {
+            Ok(()) => self.load_styles(),
+            Err(e) => self.error(e),
+        }
+        self.persist_settings();
+    }
+
+    // ── Updating the installed app ──────────────────────────────────────────────────────────
+
+    /// Looks for commits this build does not have (a `git fetch` in the repository the app
+    /// was built from). Nothing is built or installed.
+    pub fn check_update(&mut self) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Installing) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        let checker = self.update_checker;
+        self.update_check.request((), move |()| checker());
+        self.busy_sync();
+    }
+
+    /// Settings: whether the installed app looks for commits when it starts.
+    pub fn toggle_update_check(&mut self) {
+        self.settings.update_check = !self.settings.update_check;
+        self.persist_settings();
+    }
+
+    /// Asks before the app is rebuilt and replaced.
+    pub fn ask_update(&mut self) {
+        if self.update_dest.is_some() && matches!(self.update, UpdateState::Found(_)) {
+            self.prompt = Some(Prompt::Update);
+        }
+    }
+
+    /// Update prompt: takes the new commits, builds a release and replaces the installed app,
+    /// off the UI thread. The running app keeps working until it is opened again.
+    pub fn update_confirm(&mut self) {
+        let (Some(Prompt::Update), Some(dest)) = (self.prompt.take(), self.update_dest.clone()) else { return };
+        if !matches!(self.update, UpdateState::Found(_)) {
+            return;
+        }
+        self.update = UpdateState::Installing;
+        let installer = self.update_installer;
+        self.update_install.request(dest, move |dest| installer(&dest));
+        self.busy_sync();
+    }
+
     fn presets_dir(&self) -> Option<PathBuf> {
         Some(self.settings_path.as_ref()?.parent()?.join(crate::presets::DIR))
     }
@@ -2807,7 +3137,13 @@ impl State {
         self.remote_ai.set_waker(waker.clone());
         self.remote_gen.set_waker(waker.clone());
         self.busy_tick.set_waker(waker.clone());
+        self.update_check.set_waker(waker.clone());
+        self.game_tick.set_waker(waker.clone());
+        self.update_install.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
+        if self.update_at_start && self.settings.update_check {
+            self.check_update();
+        }
         // The bot starts with the app when it was left on.
         self.tg_sync();
     }
@@ -2818,6 +3154,29 @@ impl State {
         let mut changed = self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
         if self.busy_tick.take().is_some() {
             self.busy_frame = self.busy_frame.wrapping_add(1);
+            changed = true;
+        }
+        if self.game_tick.take().is_some() && self.game_shown() {
+            self.game_step();
+            changed = true;
+        }
+        // The pictures take turns only while the page is in sight.
+        if self.game_shown() && self.game_page.as_ref().is_some_and(GamePage::turns) && !self.game_tick.is_pending() {
+            self.game_tick.request((), |()| std::thread::sleep(std::time::Duration::from_secs(GamePage::TURN_SECONDS)));
+        }
+        if let Some(found) = self.update_check.take() {
+            self.update = match found {
+                Ok(found) if found.behind == 0 => UpdateState::UpToDate,
+                Ok(found) => UpdateState::Found(found),
+                Err(e) => UpdateState::Failed(e),
+            };
+            changed = true;
+        }
+        if let Some(done) = self.update_install.take() {
+            self.update = match done {
+                Ok(lines) => UpdateState::Installed(lines),
+                Err(e) => UpdateState::Failed(e),
+            };
             changed = true;
         }
         self.busy_sync();
@@ -3320,11 +3679,19 @@ impl State {
         }
         // A picture starts where the last one was asked for.
         let via = crate::generate::Via::from_id(&self.settings.image_via).unwrap_or_default();
-        let leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        let mut leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        // A picture starts in the game's style, when one is picked.
+        let style = self.game_style().filter(|_| what == crate::generate::What::Image).cloned();
+        if let Some(style) = &style {
+            style.apply(&mut leonardo);
+        }
+        let via = if style.is_some() { crate::generate::Via::Leonardo } else { via };
+        let (style_text, negative) = style.map(|s| (s.text, s.negative)).unwrap_or_default();
         let prompt = self.gen_job.take().map_or_else(|| TextEdit::new(""), |job| job.prompt);
         self.gen_job = Some(GenJob {
-            what, prompt, size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(""),
+            what, prompt, size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(negative),
             seed: TextEdit::new(""), width: TextEdit::new(""), height: TextEdit::new(""),
+            style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
             brief: TextEdit::new(""), refs: Vec::new(),
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
@@ -3495,10 +3862,11 @@ impl State {
             (n, false) => (format!("{n} picked but not attached"), format!("the brief only; the {n} reference picture(s) are not sent, because the claude command takes no pictures")),
         };
         let text = format!(
-            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {pictures}\n\nBrief:\n{}\n",
+            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {pictures}\n{}\nBrief:\n{}\n",
             target.name, target.how,
             if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
             target.settings,
+            style_line(&job.style_text.text),
             if brief.is_empty() { "(none; work from the reference pictures)" } else { &brief },
         );
         let images = if sent { job.refs.iter().map(|r| r.picture.clone()).collect() } else { Vec::new() };
@@ -3597,6 +3965,7 @@ impl State {
             Busy::Blender => self.blender_busy.is_some() || self.to_blender_busy.is_some(),
             Busy::Unity => self.unity_editor.as_ref().is_some_and(|u| matches!(u.stage, UnityStage::Listing | UnityStage::Running)),
             Busy::Remote => self.remote_job.is_some(),
+            Busy::Update => matches!(self.update, UpdateState::Checking | UpdateState::Installing),
         }
     }
 
@@ -3876,7 +4245,7 @@ impl State {
         use crate::remote::Job;
         let provider = self.settings.ai_provider;
         let writer = format!("{} ({})", provider.label(), self.remote_ask(String::new(), Vec::new()).destination());
-        let painter = crate::leonardo::MODELS[crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0)].label;
+        let painter = self.remote_options().model().label;
         match job {
             Job::Sound { .. } => "The description goes to ElevenLabs and costs credits of your key.".to_string(),
             Job::Concept { refs, .. } => format!(
@@ -3890,6 +4259,16 @@ impl State {
             Job::Variations { .. } => format!("The picture goes to {writer}, which describes it as a prompt. Leonardo ({painter}) draws {} pictures and takes credits of your key.", crate::remote::VARIATIONS),
             _ => String::new(),
         }
+    }
+
+    /// The Leonardo model and settings a request from MCP is drawn with: those of the game's
+    /// style when one is picked, else the model picked last.
+    fn remote_options(&self) -> crate::leonardo::Options {
+        let mut options = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        if let Some(style) = self.game_style() {
+            style.apply(&mut options);
+        }
+        options
     }
 
     /// The request to the AI provider of Settings that writes a picture prompt.
@@ -4052,7 +4431,7 @@ impl State {
             return self.remote_generate();
         }
         // Pictures: the AI provider of Settings writes the prompt first.
-        let painter = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), ..Default::default() };
+        let painter = self.remote_options();
         let request = crate::generate::Request { what: crate::generate::What::Image, prompt: String::new(), model: String::new(), size: String::new(), seconds: 0, command: String::new(), via: crate::generate::Via::Leonardo, leonardo: painter };
         let target = crate::generate::prompt_target(&request);
         let (brief, paths) = match &next.job {
@@ -4074,11 +4453,12 @@ impl State {
             return self.remote_failed("The claude command takes no pictures, so it cannot describe one. Pick another AI provider in Settings.".to_string());
         }
         let text = format!(
-            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {}\n\nBrief:\n{brief}\n",
+            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {}\n{}\nBrief:\n{brief}\n",
             target.name, target.how,
             if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
             target.settings,
             if images.is_empty() { "none".to_string() } else { format!("{} attached", images.len()) },
+            style_line(self.game_style().filter(|_| matches!(next.job, Job::Concept { .. })).map_or("", |s| s.text.as_str())),
         );
         let (ask, runner) = (self.remote_ask(text, images), self.ai_runner);
         self.remote_ai.request((ask, self.keys.clone()), move |(ask, keys)| runner(&ask, &keys));
@@ -4095,7 +4475,14 @@ impl State {
             (_, Some((prompt, negative))) => (crate::generate::What::Image, prompt, negative, 0),
             _ => return,
         };
-        let mut leonardo = crate::leonardo::Options { model: crate::leonardo::model_index(&self.settings.leonardo_model).unwrap_or(0), count, negative: negative.chars().take(1000).collect(), ..Default::default() };
+        // Concept art is drawn in the game's style, when one is picked: its words go after the
+        // prompt. A variation follows its own picture, so it only takes the model and settings.
+        let style = self.game_style().filter(|_| what == crate::generate::What::Image).cloned();
+        let (prompt, negative) = match &style {
+            Some(style) if matches!(job.job, Job::Concept { .. }) => (style.prompt(&prompt), crate::styles::join(&negative, &style.negative)),
+            _ => (prompt, negative),
+        };
+        let mut leonardo = crate::leonardo::Options { count, negative: negative.chars().take(1000).collect(), ..self.remote_options() };
         leonardo.fit();
         let request = crate::generate::Request {
             what,

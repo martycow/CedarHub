@@ -2054,7 +2054,7 @@ fn work_in_the_background_shows_a_moving_indicator_with_its_time_and_the_real_re
     use cedarhub::generate::Request;
     fn slow(_: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
         cedarhub::generate::note("Step 2 of 3: Leonardo is drawing (asked 1 time(s), every 3 seconds).");
-        std::thread::sleep(std::time::Duration::from_millis(1300));
+        std::thread::sleep(std::time::Duration::from_millis(1800));
         // What Leonardo says when it refuses with status 200.
         cedarhub::leonardo::created(200, br#"{"errors":[{"message":"Not enough api tokens","extensions":{"code":"unexpected"}}]}"#).map(|_| Vec::new())
     }
@@ -2226,6 +2226,138 @@ fn the_tree_has_a_context_menu_and_files_move_between_folders() {
     f.rt.secondary_up(x, y);
     f.rt.frame(0.5);
     assert!(f.rt.find("tree-menu:move").is_none() && f.rt.find("tree-menu:new-file").is_some());
+}
+
+#[test]
+fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::{Request, Via};
+    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = fixture();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Generate");
+    f.click("gen-start:image");
+    f.click("gen-via:leonardo");
+    f.click("gen-model:concept-art");
+    assert!(f.rt.find("gen-game-style:none").is_some() && f.rt.find("gen-style-delete").is_none());
+
+    // A style needs its words and a name; it is a file next to the settings, never in the project.
+    f.click("gen-style-save");
+    assert!(f.error().is_some_and(|e| e.contains("name")), "{:?}", f.error());
+    f.click("gen-style-text");
+    f.enter("muted teal and rust, pixel grain");
+    f.click("gen-style-name");
+    f.enter("Cedar");
+    f.click("gen-style-save");
+    assert_eq!(f.error(), None);
+    let file = f.root().join("../config/styles/Cedar.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("muted teal and rust") && saved.contains("concept-art"), "{saved}");
+    assert!(f.disk("../config/settings.toml").contains("gen_style = \"Cedar\""));
+    assert!(f.rt.find("gen-game-style:Cedar").is_some());
+    // The same name again is refused: a style is never replaced.
+    f.click("gen-style-name");
+    f.enter("Cedar");
+    f.click("gen-style-save");
+    assert!(f.error().is_some_and(|e| e.contains("already")), "{:?}", f.error());
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+
+    // The words go after the prompt, and the waiting screen shows the prompt as it went.
+    f.click("gen-prompt");
+    f.enter("A gate at night.");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    assert_eq!((sent[0].prompt.as_str(), sent[0].via, sent[0].model()), ("A gate at night, muted teal and rust, pixel grain", Via::Leonardo, "Concept Art"));
+    f.click("gen-cancel");
+
+    // A form opened later starts in the style, on its model.
+    f.click("gen-cancel");
+    assert!(f.rt.state.gen_job.is_none());
+    f.rt.update(|s, _| {
+        s.settings.leonardo_model.clear();
+        s.settings.image_via.clear();
+    });
+    f.click("gen-start:image");
+    let job = f.rt.state.gen_job.as_ref().unwrap();
+    assert_eq!((job.via, job.leonardo.model().id, job.style_text.text.as_str()), (Via::Leonardo, "concept-art", "muted teal and rust, pixel grain"));
+
+    // None takes the words away; Delete takes two presses and removes only the style's file.
+    f.click("gen-game-style:none");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().style_text.text, "");
+    assert!(!f.disk("../config/settings.toml").contains("gen_style"));
+    f.click("gen-game-style:Cedar");
+    f.click("gen-style-delete");
+    assert!(file.is_file(), "the first press only asks");
+    f.click("gen-style-delete");
+    assert!(!file.exists() && f.rt.find("gen-game-style:Cedar").is_none());
+    assert!(f.root().join("generated").read_dir().map_or(true, |mut d| d.next().is_none()), "nothing was saved into the project");
+}
+
+#[test]
+fn statistics_show_what_generation_cost_as_the_providers_reported_it() {
+    let mut f = fixture();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let old = now - 90 * 24 * 3600;
+    fs::create_dir_all(f.root().join("../config")).unwrap();
+    fs::write(f.root().join("../config/spending.tsv"), format!("{old}\tLeonardo\timage\t4\t24\tcredits\n{now}\tLeonardo\timage\t1\t7\tcredits\n{now}\tElevenLabs\tsound\t1\t\tcredits\nnot a line\n")).unwrap();
+    f.click("tab:Stats");
+    assert!(f.rt.find("spending:all:Leonardo").is_some() && f.rt.find("spending:month:Leonardo").is_some());
+    assert!(f.rt.find("spending:month:ElevenLabs").is_some() && f.rt.find("spending-note").is_some());
+    let all = cedarhub::spend::summary(&f.rt.state.spending, 0);
+    assert_eq!((all[0].requests, all[0].results, all[0].cost()), (2, 5, "31 credits (reported)".to_string()));
+    assert_eq!(all[1].cost(), "cost not reported by the provider");
+    assert_eq!(cedarhub::spend::summary(&f.rt.state.spending, now - 3600)[0].cost(), "7 credits (reported)");
+}
+
+#[test]
+fn the_update_is_looked_for_and_installed_only_after_a_confirmation() {
+    use cedarhub::app::UpdateState;
+    use cedarhub::update::Found;
+    static INSTALLED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    fn found() -> Result<Found, String> {
+        Ok(Found { behind: 2, subjects: vec!["Style presets".to_string(), "Spending".to_string()] })
+    }
+    fn install(dest: &Path) -> Result<String, String> {
+        INSTALLED.lock().unwrap().push(dest.to_path_buf());
+        Ok("Installed /Applications/CedarHub.app".to_string())
+    }
+    let mut f = fixture();
+    f.rt.state.update_checker = || Err("git fetch failed: no network".to_string());
+    f.rt.state.update_installer = install;
+    assert_eq!(f.rt.state.update, UpdateState::Idle, "nothing is looked for on its own in a build that is not installed");
+    f.click("settings");
+    assert!(f.rt.find("update-not-installed").is_some());
+    f.click("update-check");
+    f.settle("the check", |s| !matches!(s.update, UpdateState::Checking));
+    assert_eq!(f.rt.state.update, UpdateState::Failed("git fetch failed: no network".to_string()));
+
+    // New commits, but this build is not an installed app: there is nothing to replace.
+    f.rt.state.update_checker = found;
+    f.click("update-check");
+    f.settle("the check", |s| matches!(s.update, UpdateState::Found(_)));
+    assert!(f.rt.find("update-install").is_none() && f.rt.find("update-chip").is_some());
+    f.rt.update(|s, _| s.ask_update());
+    assert!(f.rt.state.prompt.is_none());
+
+    // An installed app: Update asks first, and only its second press runs the script.
+    let dest = f.root().join("../Applications");
+    f.rt.update(|s, _| s.update_dest = Some(dest.clone()));
+    f.rt.frame(0.5);
+    f.click("update-install");
+    assert!(f.rt.find("prompt-update").is_some() && INSTALLED.lock().unwrap().is_empty());
+    f.click("prompt-cancel");
+    assert!(INSTALLED.lock().unwrap().is_empty() && matches!(f.rt.state.update, UpdateState::Found(_)));
+    f.click("update-install");
+    f.click("prompt-update");
+    f.settle("the install", |s| matches!(s.update, UpdateState::Installed(_)));
+    assert_eq!(INSTALLED.lock().unwrap().clone(), vec![dest]);
+    assert!(f.rt.find("update-chip").is_none() && f.rt.find("update-install").is_none());
 }
 
 #[test]
@@ -2884,4 +3016,83 @@ fn a_unity_editor_tool_runs_only_after_connect_and_a_confirmation() {
     f.click("prompt-cancel");
     assert!(f.rt.state.unity_editor.is_none() && f.rt.state.prompt.is_none());
     assert!(!game.join("Assets").exists(), "CedarHub itself writes nothing into the Unity project");
+}
+
+#[test]
+fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard() {
+    let mut f = fixture();
+    let game = f.root().join("Game");
+    fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(game.join("Assets")).unwrap();
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    fs::create_dir_all(f.root().join("screenshots")).unwrap();
+    for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+        fs::write(f.root().join("screenshots").join(name), TINY_PNG).unwrap();
+    }
+    let root = f.root();
+    f.rt.update(move |s, _| s.set_root(&root));
+    f.rt.frame(0.1);
+    f.rt.update(|s, _| {
+        s.create_record(Kind::Task, "Mix the night ambience");
+        s.create_record(Kind::Task, "Model the relay tower");
+        s.set_tab(cedarhub::app::Tab::Files);
+    });
+    f.rt.frame(0.1);
+
+    // An ordinary folder is only a folder.
+    f.click_path("notes");
+    assert!(f.rt.find("game-page").is_none());
+
+    // The game's folder also shows the page. Nothing is written by opening it.
+    f.click_path("Game");
+    assert!(f.rt.find("game-page").is_some() && f.rt.find("game-unsaved").is_none());
+    assert!(!f.root().join(".cedarhub/game.json").exists());
+    assert!(f.rt.find("game-stat:open").is_some() && f.rt.find("game-next:1").is_some() && f.rt.find("game-next:3").is_none());
+    assert!(f.rt.find("game-stat:unity-version").is_some());
+
+    // Three panels show three of the five pictures, and a turn moves each one on.
+    let shown = |f: &Fixture| -> Vec<PathBuf> { (0..3).filter_map(|i| f.rt.state.game_page.as_ref().unwrap().shot(i).cloned()).collect() };
+    let before = shown(&f);
+    assert_eq!(before.len(), 3);
+    assert!(f.rt.find("game-panel:0").is_some() && f.rt.find("game-panel:2").is_some() && f.rt.find("game-panel:3").is_none());
+    f.rt.update(|s, _| s.game_step());
+    f.rt.frame(1.0);
+    let after = shown(&f);
+    assert_eq!(after[0], before[1]);
+    assert_eq!(after[1], before[2]);
+    assert!(!before.contains(&after[2]));
+
+    // A field is written only by Save, into .cedarhub/game.json.
+    f.click("game-field:genre");
+    f.enter("Cozy survival");
+    assert!(f.rt.find("game-unsaved").is_some() && f.rt.state.dirty());
+    assert!(!f.root().join(".cedarhub/game.json").exists());
+    f.click("game-save");
+    assert_eq!(f.error(), None);
+    let saved: serde_json::Value = serde_json::from_str(&f.disk(".cedarhub/game.json")).unwrap();
+    assert_eq!(saved["genre"], "Cozy survival");
+    assert!(f.rt.find("game-unsaved").is_none() && !f.rt.state.dirty());
+
+    // Revert drops an unsaved edit; the saved text stays.
+    f.click("game-field:genre");
+    f.enter(" and more");
+    assert!(f.rt.state.dirty());
+    f.click("game-revert");
+    assert!(!f.rt.state.dirty());
+    assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "Cozy survival");
+
+    // A file row puts the page away; the folder brings it back with what was saved.
+    f.click_path("other.txt");
+    assert!(f.rt.find("game-page").is_none());
+    f.click_path("Game");
+    assert!(f.rt.find("game-page").is_some());
+    assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "Cozy survival");
+
+    // A task of "Next up" opens in Tasks.
+    let ((cx, cy), (_, y)) = (f.rt.find("game-scroll").unwrap(), f.rt.find("game-next:1").unwrap());
+    f.rt.wheel_xy(cx, cy, 0.0, cy - y);
+    f.rt.frame(0.5);
+    f.click("game-next:1");
+    assert_eq!(f.rt.state.tab, cedarhub::app::Tab::Tasks);
+    assert!(f.rt.state.task_draft.is_some());
 }

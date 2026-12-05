@@ -158,6 +158,13 @@ pub struct Tracker {
 }
 
 /// The tracker's numbers on `today` (`YYYY-MM-DD`, the user's local date).
+/// Puts open tasks in the order to take them: overdue first, then what is being done, then
+/// priority, then the nearest due date.
+pub fn next_order(open: &mut [Task], today: &str) {
+    let overdue = |t: &Task| t.due_date.as_deref().is_some_and(|d| d < today);
+    open.sort_by_key(|t| (!overdue(t), t.status != "doing", -t.priority, t.due_date.clone().unwrap_or_else(|| "9999".to_string()), t.status != "todo", t.created_at.clone()));
+}
+
 pub fn tracker(tasks: &[Task], tags: &[Tag], today: &str) -> Tracker {
     let open = |t: &&Task| t.status != "done";
     let day = |stamp: &str| stamp.get(..10).unwrap_or_default().to_string();

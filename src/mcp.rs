@@ -60,7 +60,7 @@ pub fn tools(propose: bool) -> Value {
     };
     let kind = json!({ "type": "string", "enum": ["task", "block", "document"], "description": "The kind of record." });
     let mut list = json!([
-        tool("project_overview", "Project overview", "The project name, how many tasks, design blocks and design documents it has and, when it holds a Unity project, the editor version, asset counts, build scenes and packages.", json!({}), json!([])),
+        tool("project_overview", "Project overview", "The project name, what the user wrote about the game (pitch, genre, setting and so on), how many tasks, design blocks and design documents it has and, when it holds a Unity project, the editor version, asset counts, build scenes and packages.", json!({}), json!([])),
         tool("list_records", "List records", "Lists the records of one kind with their ids, titles and states.", json!({ "kind": kind }), json!(["kind"])),
         tool(
             "get_record",
@@ -245,6 +245,8 @@ impl Server {
 
     fn overview(&self) -> ToolResult {
         let mut out = format!("Project: {}\n", self.root.name());
+        // What the user wrote about the game on its page.
+        out.push_str(&crate::game::load(&self.root).text());
         if let Some(unity) = crate::unity::read(&self.root) {
             out.push_str(&crate::unity::summary(&unity));
         }
@@ -325,8 +327,7 @@ impl Server {
         let today = store.today().map_err(e)?;
         let mut open: Vec<_> = store.tasks().map_err(e)?.into_iter().filter(|t| t.status != "done").collect();
         let overdue = |t: &crate::store::Task| t.due_date.as_deref().is_some_and(|d| d < today.as_str());
-        // Overdue first, then what is being done, then priority, then the nearest due date.
-        open.sort_by_key(|t| (!overdue(t), t.status != "doing", -t.priority, t.due_date.clone().unwrap_or_else(|| "9999".to_string()), t.status != "todo", t.created_at.clone()));
+        crate::stats::next_order(&mut open, &today);
         Ok(open.into_iter().map(|t| {
             let mut why = Vec::new();
             match &t.due_date {

@@ -398,6 +398,13 @@ pub fn created(status: u16, body: &[u8]) -> Result<String, String> {
     Ok(id.to_string())
 }
 
+/// The API credits a "generation created" reply says the request cost (`apiCreditCost`, which
+/// Leonardo fills in for production API keys).
+pub fn credits(body: &[u8]) -> Option<f64> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    [&value, &value["generate"], &value["sdGenerationJob"], &value["data"]].into_iter().find_map(|v| v["apiCreditCost"].as_f64())
+}
+
 /// Where a generation stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -437,6 +444,8 @@ pub fn run(options: &Options, prompt: &str, keys: &Credentials) -> Result<Vec<Ve
     let key = crate::generate::key(keys, SERVICE, "Leonardo")?;
     let (status, body) = crate::generate::post("Leonardo", &create(options, prompt, &key), MAX_JSON_BYTES)?;
     let id = created(status, &body)?;
+    // Leonardo takes the credits when it takes the request, whatever happens to the pictures.
+    crate::spend::record(crate::spend::Entry::now("Leonardo", "image", COUNTS[options.count.min(COUNTS.len() - 1)], credits(&body), "credits"));
     let started = std::time::Instant::now();
     let mut checks = 0;
     crate::generate::note("Step 1 of 3: Leonardo took the request.");

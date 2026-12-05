@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rune_kit::{ScrollBar, ScrollBarStyle};
-use rune::{Color, Cursor, Cx, Drag, El, PayloadHover, PayloadHoverPhase, ImageFilter, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{Color, Cursor, Curve, Cx, Drag, Easing, Transition, El, PayloadHover, PayloadHoverPhase, ImageFilter, Key, KeyEvent, LineFill, Phase, ScrollSpec, Span, SpanBox, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
@@ -64,6 +64,16 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .focus_ring(2.0, 2.0, t.focus)
         .child(text("Unity").font(t.body).color(t.text))
         .on_press(|s: &mut State| s.open_unity_editor()));
+    // New commits found: the way to the update is in sight from every screen.
+    let update = match &s.update {
+        crate::app::UpdateState::Found(found) => Some(el().key("update-chip").role("button").label(format!("Update: {} new commit(s)", found.behind)).focusable(true)
+            .help("A newer CedarHub is in the repository. Opens Settings, where the update is started.")
+            .h(33.0).px(11.0).center().border(2.0, t.accent_hi).fill(t.bar).hover_fill(t.selected)
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(text("Update").font(t.body).color(t.accent_hi))
+            .on_press(|s: &mut State| s.open_settings())),
+        _ => None,
+    };
     let settings = el().key("settings").role("button").label("Settings").focusable(true)
         .h(33.0).px(11.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected)
         .focus_ring(2.0, 2.0, t.focus)
@@ -80,6 +90,7 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(divider(t.line_dim, 22.0))
         .child(project)
         .child(spacer())
+        .children(update)
         .children(unity)
         .child(el().key("chat-toggle").role("button").label("AI chat").focusable(true).checked(s.settings.chat_open)
             .help(if s.settings.chat_open { "Hide the AI chat" } else { "Show the AI chat beside the work" })
@@ -254,7 +265,15 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         .children(s.game_dirs.contains(&r.rel).then(|| game_badge(t, &r.rel)))
         .on_press_tx(move |s: &mut State, tx| {
             s.selected = Some(rel.clone());
-            if is_dir { s.toggle_dir(&rel) } else { s.request(Intent::Open(rel.clone()), tx) }
+            if is_dir {
+                s.toggle_dir(&rel);
+                // The game's own folder also shows the game's page.
+                if s.is_game_dir(&rel) {
+                    s.open_game_page();
+                }
+            } else {
+                s.request(Intent::Open(rel.clone()), tx)
+            }
         })
         .on_key(move |s: &mut State, ev: &KeyEvent, _: &mut Tx| match ev.key {
             Key::Right if is_dir && !open => { s.set_dir_open(&key_rel, true); true }
@@ -516,7 +535,171 @@ fn diagram_pane(doc: &crate::app::Doc, t: &Theme) -> Option<El> {
         .child(col().key("diagram-scroll").w_full().grow(1.0).min_h(0.0).padding(11.0).scroll_xy().child(list).scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal())))
 }
 
-fn editor_panel(s: &State, t: &Theme) -> El {
+/// One card of the game page's dashboard.
+fn game_card(t: &Theme, key: &str, title: &str, body: El) -> El {
+    col().key(format!("game-{key}")).role("group").label(title.to_string()).w_full().padding(16.0).gap(8.0)
+        .border(2.0, t.line).fill(t.panel)
+        .child(text(title.to_uppercase()).font(t.body).color(t.title))
+        .child(body)
+}
+
+/// The game's page: what the game is (fields the user fills in), its screenshots taking turns,
+/// and a dashboard of the project.
+fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> El {
+    let dirty = page.dirty();
+    let name = match s.selected.as_deref() {
+        Some(rel) if !rel.as_os_str().is_empty() => rel.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        _ => s.root.as_ref().map(|r| r.name()).unwrap_or_default(),
+    };
+    let status = if dirty {
+        row().key("game-unsaved").gap(8.0).items_center()
+            .child(el().size(11.0, 11.0).fill(t.accent_hi))
+            .child(text("Unsaved").font(t.body).color(t.accent))
+    } else {
+        row().child(text("Saved").font(t.body).color(t.ink_muted))
+    };
+    let header = row().mx(22.0).h(66.0).gap(11.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.ink))
+        .child(el().shrink().min_w(0.0).child(text(name).key("game-title").font(t.heading).color(t.ink).truncate()))
+        .child(divider(t.ink, 22.0))
+        .child(status)
+        .child(spacer())
+        .child(button(t, "game-revert", "Revert", false, true).disabled(!dirty).opacity(if dirty { 1.0 } else { 0.45 })
+            .help("Drop the unsaved edits of the description").on_press(|s: &mut State| s.revert_game()))
+        .child(button(t, "game-save", "Save", true, true).disabled(!dirty).opacity(if dirty { 1.0 } else { 0.45 })
+            .help("Save the description (Cmd+S)").on_press(|s: &mut State| { s.save_game(); }));
+
+    // Screenshots: three panels; every few seconds each one moves on to the next picture.
+    let mut shots = row().key("game-shots").role("list").label("Screenshots").w_full().gap(11.0);
+    if page.shots.is_empty() {
+        shots = shots.child(el().key("game-shots-none").w_full().h(120.0).px(16.0).center().border(2.0, t.ink_muted)
+            .child(text("No screenshots yet. Put pictures into a screenshots/ folder of the project and they show here, taking turns.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere()));
+    }
+    for panel in 0..crate::app::GamePage::PANELS {
+        let Some(rel) = page.shot(panel) else { continue };
+        let label = rel.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let open = rel.clone();
+        let picture = match s.shot(rel, scale) {
+            Some(image) => el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit),
+            None => el().w_full().h_full().center().child(text("?").font(t.heading).color(t.ink_muted)),
+        };
+        // The picture is keyed by its file, so a turn mounts the new one and unmounts the old
+        // one: both are pinned over the panel and cross while one slides in and one fades out.
+        let picture = el().key(path_key(&format!("game-shot:{panel}"), rel)).role("img").label(format!("Screenshot {label}"))
+            .pin(Some(4.0), Some(4.0), Some(4.0), Some(4.0))
+            .transition(Transition::offset(22.0, 0.0).combined(Transition::opacity()))
+            .transition_motion(Curve::tween(0.6, Easing::EASE_OUT), Curve::tween(0.45, Easing::EASE_IN))
+            .child(picture);
+        shots = shots.child(el().key(format!("game-panel:{panel}")).role("button").label(format!("Open the screenshot {label}")).focusable(true)
+            .grow(1.0).w(0.0).min_w(0.0).h(198.0).fill(t.bar).border(2.0, t.ink).focus_ring(2.0, 2.0, t.focus)
+            .on_press_tx(move |s: &mut State, tx| s.request(Intent::Open(open.clone()), tx))
+            .child(picture));
+    }
+    let shots_note = (!page.shots.is_empty()).then(|| {
+        let from = page.shots[0].parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let turns = if page.turns() { format!(", a new one every {} seconds", crate::app::GamePage::TURN_SECONDS) } else { String::new() };
+        text(format!("{} pictures from {from}/{turns}", page.shots.len())).key("game-shots-note").font(t.body).color(t.ink_muted)
+    });
+
+    // The description.
+    let mut fields = col().key("game-fields").role("group").label("About the game").grow(1.4).w(0.0).min_w(0.0).gap(11.0);
+    for (i, (id, label, hint)) in crate::game::FIELDS.iter().enumerate() {
+        let Some(edit) = page.fields.get(i) else { continue };
+        let tall = matches!(*id, "story" | "core_loop" | "setting" | "art_style");
+        fields = fields.child(col().w_full().gap(4.0)
+            .child(text(label.to_string()).font(t.body).color(t.ink))
+            .child(col().key(format!("game-field-scroll:{id}")).w_full().h(if tall { 99.0 } else { 55.0 }).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(text_input(edit, t.body).key(format!("game-field:{id}")).label(label.to_string()).color(t.ink)
+                    .placeholder(hint.to_string(), t.ink_muted).w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+                    .on_edit(move |s: &mut State| &mut s.game_page.as_mut().expect("the page is open").fields[i]))
+                .scroll_bar_styled(bars(t, true))));
+    }
+
+    // The dashboard.
+    let quiet = |n: usize| if n == 0 { t.muted } else { t.text };
+    let line = |key: &str, name: &str, value: String, color: Color| row().w_full().gap(11.0).items_center()
+        .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.body).color(t.muted).truncate()))
+        .child(text(value).key(format!("game-stat:{key}")).font(t.body).color(color));
+    let k = crate::stats::tracker(&s.tasks, &s.tags, &s.today);
+    let status_colors = [t.muted, t.tags[4], t.accent_hi, t.tags[2]];
+    let parts: Vec<(usize, Color)> = k.by_status.iter().enumerate().map(|(i, (_, n))| (*n, status_colors[i % status_colors.len()])).collect();
+    let mut tasks = col().w_full().gap(6.0)
+        .child(row().w_full().gap(11.0).items_end()
+            .child(text(k.open.to_string()).key("game-stat:open").font(t.display).color(t.text))
+            .child(text(format!("open of {}", k.total)).font(t.body).color(t.muted)))
+        .child(share_bar(t, &parts));
+    for (i, (name, n)) in k.by_status.iter().enumerate() {
+        tasks = tasks.child(row().w_full().gap(8.0).items_center()
+            .child(el().size(11.0, 11.0).fill(status_colors[i % status_colors.len()]))
+            .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.body).color(t.muted)))
+            .child(text(n.to_string()).font(t.body).color(quiet(*n))));
+    }
+    let tasks = tasks
+        .child(line("overdue", "Overdue", k.overdue.to_string(), if k.overdue == 0 { t.muted } else { t.accent_hi }))
+        .child(line("due-soon", "Due in 7 days", k.due_soon.to_string(), quiet(k.due_soon)))
+        .child(line("done-7", "Done in 7 days", k.done_7_days.to_string(), quiet(k.done_7_days)));
+
+    let mut next = col().w_full().gap(4.0);
+    let upcoming = s.next_tasks(3);
+    if upcoming.is_empty() {
+        next = next.child(text("No open tasks.").key("game-next-none").font(t.body).color(t.muted));
+    }
+    for (i, task) in upcoming.iter().enumerate() {
+        let open = task.id.clone();
+        let late = task.due_date.as_deref().is_some_and(|d| d < s.today.as_str());
+        let due = task.due_date.clone().map(|d| if late { format!("{d} overdue") } else { d }).unwrap_or_default();
+        next = next.child(row().key(format!("game-next:{}", i + 1)).role("button").label(format!("Open the task {}", task.title)).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(11.0).items_center().hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .on_press_tx(move |s: &mut State, tx| {
+                s.set_tab(Tab::Tasks);
+                s.request(Intent::Record(Kind::Task, open.clone()), tx)
+            })
+            .child(text(format!("{}.", i + 1)).font(t.body).color(t.muted))
+            .child(el().grow(1.0).min_w(0.0).child(text(task.title.clone()).font(t.body).color(t.text).truncate()))
+            .child(text(due).font(t.body).color(if late { t.accent_hi } else { t.muted })));
+    }
+
+    let unity = match &s.unity {
+        Some(u) => col().w_full().gap(6.0)
+            .child(line("unity-version", "Editor", u.version.clone(), t.text))
+            .child(line("unity-scenes", "Scenes", u.scenes.to_string(), t.text))
+            .child(line("unity-prefabs", "Prefabs", u.prefabs.to_string(), t.text))
+            .child(line("unity-scripts", "Scripts", u.scripts.to_string(), t.text))
+            .child(line("unity-assets", "Files in Assets", format!("{} ({})", u.assets, crate::stats::size(u.bytes)), t.text)),
+        None => col().w_full().child(text("No Unity project found.").font(t.body).color(t.muted)),
+    };
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let month = crate::spend::summary(&s.spending, now.saturating_sub(30 * 24 * 3600));
+    let (requests, results) = month.iter().fold((0, 0), |(a, b), l| (a + l.requests, b + l.results));
+    let documents = s.documents.len();
+    let work = col().w_full().gap(6.0)
+        .child(line("blocks", "Design blocks", s.blocks.len().to_string(), quiet(s.blocks.len())))
+        .child(line("documents", "Design documents", documents.to_string(), quiet(documents)))
+        .child(line("inbox", "Waiting in the Inbox", s.proposals.len().to_string(), if s.proposals.is_empty() { t.muted } else { t.accent_hi }))
+        .child(line("generated", "Generations in 30 days", format!("{requests} requests, {results} results"), quiet(requests as usize)));
+
+    let dashboard = col().key("game-dashboard").role("group").label("Dashboard").grow(1.0).w(0.0).min_w(0.0).gap(11.0)
+        .child(game_card(t, "tasks", "Tasks", tasks))
+        .child(game_card(t, "next", "Next up", next))
+        .child(game_card(t, "unity", "Unity project", unity))
+        .child(game_card(t, "work", "Design and generation", work));
+
+    let body = col().w_full().gap(16.0)
+        .child(shots)
+        .children(shots_note)
+        .child(row().w_full().gap(22.0).items_start().child(fields).child(dashboard));
+    let inner = col().w_full().grow(1.0).min_h(0.0)
+        .child(header)
+        .child(col().key("game-scroll").w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, true)));
+    col().key("game-page").role("group").label("The game").grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
+}
+
+fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
+    if let (true, Some(page)) = (s.game_shown(), s.game_page.as_ref()) {
+        return game_panel(s, t, page, scale);
+    }
     if let Some(asset) = &s.asset {
         return asset_panel(s, asset, t);
     }
@@ -839,7 +1022,7 @@ fn status_bar(s: &State, t: &Theme) -> El {
     // Work in the background shows here from every screen, also when its own panel is hidden.
     {
         use crate::app::Busy;
-        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Remote, "Request from Telegram"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models")];
+        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Remote, "Request from Telegram"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update")];
         if let Some((name, secs)) = names.iter().find_map(|(kind, name)| s.busy(*kind).map(|secs| (*name, secs))) {
             let name = s.remote_status().filter(|_| name.starts_with("Request")).unwrap_or_else(|| name.to_string());
             bar = bar.child(row().key("status-busy").gap(8.0).items_center()
@@ -958,6 +1141,15 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                 .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
                 .child(spacer())
                 .child(button(t, "prompt-to-unity", "Copy", true, false).on_press(|s: &mut State| s.to_unity_confirm())),
+        ),
+        Prompt::Update => (
+            "Update CedarHub",
+            format!("Take the new commits (git pull --ff-only in {}), build a release there and replace {}? It takes a few minutes and writes outside the project: only that app is replaced. CedarHub keeps running; the new build starts when you quit and open it again.",
+                crate::update::REPO, s.update_dest.as_ref().map(|d| d.join("CedarHub.app").display().to_string()).unwrap_or_default()),
+            row().gap(16.0)
+                .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                .child(spacer())
+                .child(button(t, "prompt-update", "Update", true, false).on_press(|s: &mut State| s.update_confirm())),
         ),
         Prompt::ToBlender(rel) => (
             "Import into Blender",
@@ -1309,6 +1501,30 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                     sources = sources.child(pick(format!("gen-via:{}", source.id()), source.label(), job.via == source).on_press(move |s: &mut State| s.gen_via(source)));
                 }
                 options = options.child(group("Source", sources));
+                // The game's style: its words go after every prompt, so concepts look alike.
+                {
+                    let picked = s.game_style().map(|style| style.name.clone());
+                    let mut styles = choices("gen-game-styles", "Game style").child(pick("gen-game-style:none".to_string(), "None", picked.is_none()).on_press(|s: &mut State| s.pick_style("")));
+                    for style in &s.styles {
+                        let name = style.name.clone();
+                        styles = styles.child(pick(format!("gen-game-style:{}", style.name), &style.name, picked.as_deref() == Some(style.name.as_str()))
+                            .help(format!("{} ({})", style.text, style.model))
+                            .on_press(move |s: &mut State| s.pick_style(&name)));
+                    }
+                    let words = boxed_input(t, &job.style_text, "gen-style-text", "Style words: they go after your prompt on Send", "style words, added after every prompt")
+                        .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").style_text);
+                    let name = boxed_input(t, &job.style_name, "gen-style-name", "Name for a new style", "name")
+                        .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").style_name);
+                    let mut keep = row().w_full().gap(8.0).items_center().flex_wrap()
+                        .child(el().w(176.0).child(in_box(t, name).w_full()))
+                        .child(small_button(t, "gen-style-save".to_string(), "Save style", "Keeps the style words, the \"leave out\" text and the Leonardo model with its settings as a new style. A style is never replaced.")
+                            .on_press(|s: &mut State| s.save_style()));
+                    if picked.is_some() {
+                        keep = keep.child(small_button(t, "gen-style-delete".to_string(), if s.style_delete_armed { "Really delete?" } else { "Delete style" }, "Deletes the picked style. Pictures made with it stay.")
+                            .on_press(|s: &mut State| s.delete_style()));
+                    }
+                    options = options.child(group("Game", col().w_full().gap(8.0).child(styles).child(in_box(t, words).w_full()).child(keep)));
+                }
                 match job.via {
                     Via::OpenAi => {
                         let mut sizes = choices("gen-sizes", "Size");
@@ -1391,7 +1607,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                             let mut extra = row().w_full().gap(8.0).items_center().flex_wrap();
                             if limits.seed {
                                 extra = extra.child(el().w(176.0).child(in_box(t, boxed_input(t, &job.seed, "gen-seed", "Seed: the same number with the same prompt and settings gives the same picture", "seed (random)")
-                                    .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").seed))));
+                                    .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").seed)).w_full()));
                             }
                             if limits.tiling {
                                 let on = picked.tiling;
@@ -1722,6 +1938,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text("Settings").font(t.heading).color(t.title))
             .child(spacer())
             .child(text(format!("CedarHub {}", crate::VERSION)).key("settings-version").font(t.body).color(t.muted)))
+        .child(update_row(s, t))
         .child(col().key("settings-scroll").w_full().max_h(704.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(spacer())
             .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
@@ -1729,6 +1946,44 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// Settings: looking for new commits and updating the installed app.
+fn update_row(s: &State, t: &Theme) -> El {
+    use crate::app::{Busy, UpdateState};
+    let installed = s.update_dest.is_some();
+    let mut line = row().key("update-row").w_full().gap(11.0).items_center().flex_wrap();
+    let say = |words: String, color: Color| el().grow(1.0).min_w(220.0).child(text(words).key("update-state").font(t.body).color(color).w_full().wrap_anywhere());
+    let check = || button(t, "update-check", "Check for updates", false, false)
+        .help("Fetches the commits of the repository this build was made from and counts the new ones. Nothing is built or installed.")
+        .on_press(|s: &mut State| s.check_update());
+    line = match &s.update {
+        UpdateState::Idle => line.child(say("Updates come from the repository this app was built from.".to_string(), t.muted)).child(check()),
+        UpdateState::Checking => line.child(el().grow(1.0).min_w(220.0).child(busy(s, t, "update-busy", Busy::Update, "Looking for new commits.", "", t.title))),
+        UpdateState::UpToDate => line.child(say("This is the newest build.".to_string(), t.muted)).child(check()),
+        UpdateState::Found(found) => {
+            let more = if found.behind as usize > found.subjects.len() { " ..." } else { "" };
+            let line = line.child(say(format!("{} new commit(s): {}{more}", found.behind, found.subjects.join("; ")), t.text)).child(check());
+            if installed {
+                line.child(button(t, "update-install", "Update...", true, false).help("Asks first, then takes the new commits, builds and replaces the installed app.").on_press(|s: &mut State| s.ask_update()))
+            } else {
+                line
+            }
+        }
+        UpdateState::Installing => line.child(el().grow(1.0).min_w(220.0).child(busy(s, t, "update-busy", Busy::Update, "Taking the new commits, building and installing. A release build takes a few minutes.", "", t.title))),
+        UpdateState::Installed(lines) => line.child(say(format!("Updated. Quit CedarHub and open it again to use the new build (MCP clients too). {lines}"), t.accent_hi)),
+        UpdateState::Failed(e) => line.child(say(e.clone(), t.accent)).child(check()),
+    };
+    if !installed && !matches!(s.update, UpdateState::Checking) {
+        line = line.child(el().w_full().child(text("This CedarHub runs from the repository, not as an installed app, so there is nothing to replace: take new commits with git pull.").key("update-not-installed").font(t.body).color(t.muted).w_full().wrap_anywhere()));
+    } else if installed {
+        let on = s.settings.update_check;
+        line = line.child(el().key("update-auto").role("button").label("Look for updates when CedarHub starts").focusable(true).checked(on)
+            .h(33.0).px(8.0).center().border(2.0, t.line_dim).fill(if on { t.selected } else { t.bar }).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .child(text(if on { "At start: on" } else { "At start: off" }).font(t.body).color(t.text))
+            .on_press(|s: &mut State| s.toggle_update_check()));
+    }
+    line
 }
 
 /// The Unity editor dialog: connect, pick a tool, write its arguments, confirm, read the answer.
@@ -2429,6 +2684,30 @@ fn share_bar(t: &Theme, parts: &[(usize, Color)]) -> El {
     bar
 }
 
+/// Statistics: what generation cost, per provider, for the last 30 days and in all.
+fn spending(s: &State, t: &Theme) -> El {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut out = col().w_full().gap(8.0);
+    if s.spending.is_empty() {
+        return out.child(text("Nothing generated through a paid provider yet. Requests are counted from this version on.").key("spending-none").font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    for (key, title, since) in [("month", "Last 30 days", now.saturating_sub(30 * 24 * 3600)), ("all", "All time", 0)] {
+        out = out.child(text(title).font(t.body).color(t.muted));
+        let lines = crate::spend::summary(&s.spending, since);
+        if lines.is_empty() {
+            out = out.child(text("Nothing.").font(t.body).color(t.muted));
+        }
+        for line in lines {
+            out = out.child(row().key(format!("spending:{key}:{}", line.provider)).w_full().gap(11.0).items_start()
+                .child(el().w(198.0).child(text(line.provider.clone()).font(t.body).color(t.text).truncate()))
+                .child(el().w(286.0).child(text(format!("{} requests, {} results", line.requests, line.results)).font(t.body).color(t.text).truncate()))
+                .child(el().grow(1.0).min_w(0.0).child(text(line.cost()).font(t.body).color(if line.reported == 0 { t.muted } else { t.accent_hi }).w_full().wrap_anywhere())));
+        }
+    }
+    out.child(text("Only what a provider itself reports is counted: Leonardo names API credits, OpenAI names tokens, and a provider that names nothing is counted by requests only. CedarHub holds no price list, so nothing here is turned into money; the provider's own billing page has the money.")
+        .key("spending-note").font(t.body).color(t.muted).w_full().wrap_anywhere())
+}
+
 fn stat_card(t: &Theme, key: &str, title: &str, body: El) -> El {
     col().key(format!("stats-{key}")).role("group").label(title.to_string()).grow(1.0).w(0.0).min_w(0.0).padding(16.0).gap(11.0)
         .border(2.0, t.line).fill(t.panel)
@@ -2768,6 +3047,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
                 .child(stat_card(t, "tags", "Tags", tags).grow(0.0).w_full()))
             .child(stat_card(t, "blocks", "Design blocks", blocks))
             .child(stat_card(t, "documents", "Documents and Inbox", documents)))
+        .child(row().w_full().child(stat_card(t, "spending", "Generation spending", spending(s, t))))
         .children(unity)
         .child(row().w_full().gap(16.0).items_start()
             .child(stat_card(t, "files", "Files and assets", files))
@@ -3037,7 +3317,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
         None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Generate => (generate_list(s, &t), generate_panel(s, &t)),
-        None => (tree_panel(s, &t), editor_panel(s, &t)),
+        None => (tree_panel(s, &t), editor_panel(s, &t, cx.env().scale)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };

@@ -107,6 +107,10 @@ pub struct Settings {
     pub image_via: String,
     /// The Leonardo model picked last, by its id; empty means the first one.
     pub leonardo_model: String,
+    /// The style preset every concept is asked for with; empty means none.
+    pub gen_style: String,
+    /// The installed app looks for new commits when it starts.
+    pub update_check: bool,
 }
 
 /// The settings key of a provider's model.
@@ -136,6 +140,8 @@ impl Default for Settings {
             telegram_summary_day: String::new(),
             image_via: String::new(),
             leonardo_model: String::new(),
+            gen_style: String::new(),
+            update_check: true,
         }
     }
 }
@@ -210,6 +216,8 @@ impl Settings {
                 "unity_mcp" => s.unity_mcp = value.trim().to_string(),
                 "image_via" => s.image_via = crate::generate::Via::from_id(value.trim()).filter(|via| *via != Default::default()).map(|via| via.id().to_string()).unwrap_or_default(),
                 "leonardo_model" => s.leonardo_model = crate::leonardo::model_index(value.trim()).filter(|i| *i > 0).map(|i| crate::leonardo::MODELS[i].id.to_string()).unwrap_or_default(),
+                "gen_style" => s.gen_style = crate::styles::check_name(&value).unwrap_or_default(),
+                "update_check" => s.update_check = value != "off",
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
                 key => {
@@ -232,7 +240,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -270,6 +278,12 @@ impl Settings {
         }
         if !self.leonardo_model.is_empty() {
             lines.push(format!("leonardo_model = {}", quote(&self.leonardo_model)));
+        }
+        if !self.gen_style.is_empty() {
+            lines.push(format!("gen_style = {}", quote(&self.gen_style)));
+        }
+        if !self.update_check {
+            lines.push("update_check = \"off\"".to_string());
         }
         if self.telegram {
             lines.push("telegram = \"on\"".to_string());

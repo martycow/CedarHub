@@ -266,6 +266,11 @@ fn agent() -> ureq::Agent {
 
 /// Sends `call` as a POST and returns the status and up to `limit` bytes of the reply.
 pub(crate) fn post(provider: &str, call: &Http, limit: u64) -> Result<(u16, Vec<u8>), String> {
+    post_reading(provider, call, limit, "").map(|(status, body, _)| (status, body))
+}
+
+/// [`post`], with the value of the reply header `header` when the reply has it.
+pub(crate) fn post_reading(provider: &str, call: &Http, limit: u64, header: &str) -> Result<(u16, Vec<u8>, Option<String>), String> {
     let mut post = agent().post(&call.url);
     for (name, value) in &call.headers {
         post = post.header(*name, value);
@@ -273,9 +278,18 @@ pub(crate) fn post(provider: &str, call: &Http, limit: u64) -> Result<(u16, Vec<
     let unreachable = |e: ureq::Error| format!("Cannot reach {provider}: {e}");
     let mut response = post.send(call.body.as_str()).map_err(unreachable)?;
     let status = response.status().as_u16();
+    let found = (!header.is_empty()).then(|| response.headers().get(header).and_then(|v| v.to_str().ok()).map(str::to_string)).flatten();
     let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(unreachable)?;
-    Ok((status, body))
+    Ok((status, body, found))
 }
+
+/// The tokens an OpenAI Images reply says the request used (`usage.total_tokens`).
+pub fn image_tokens(body: &[u8]) -> Option<f64> {
+    serde_json::from_slice::<serde_json::Value>(body).ok()?.get("usage")?.get("total_tokens")?.as_f64()
+}
+
+/// The reply header ElevenLabs names a request's cost in, when it sends one.
+const SOUND_COST_HEADER: &str = "character-cost";
 
 /// A GET of `url`, which must be https, with `headers`.
 pub(crate) fn get(provider: &str, url: &str, headers: &[(&'static str, String)], limit: u64) -> Result<(u16, Vec<u8>), String> {
@@ -297,14 +311,25 @@ pub(crate) fn get(provider: &str, url: &str, headers: &[(&'static str, String)],
 pub fn run(request: &Request, keys: &Credentials) -> Result<Vec<Vec<u8>>, String> {
     let what = request.what;
     match (what, request.via) {
-        (What::Model, _) => return crate::blender::generate_model(&request.command, &request.prompt, crate::workspace::MAX_MODEL_BYTES).map(|bytes| vec![bytes]),
+        (What::Model, _) => {
+            let model = crate::blender::generate_model(&request.command, &request.prompt, crate::workspace::MAX_MODEL_BYTES)?;
+            // The generator is the add-on's and says nothing about what a model cost.
+            crate::spend::record(crate::spend::Entry::now("Blender add-on", "model", 1, None, "generations"));
+            return Ok(vec![model]);
+        }
         (What::Image, Via::Leonardo) => return crate::leonardo::run(&request.leonardo, &request.prompt, keys),
         _ => {}
     }
     let key = key(keys, what.service(), what.provider())?;
     note(format!("{} is working on it. It answers once, when the result is ready, and reports no progress.", what.provider()));
-    let (status, body) = post(what.provider(), &http(request, &key), MAX_REPLY_BYTES)?;
-    reply(what, status, &body).map(|bytes| vec![bytes])
+    let (status, body, cost) = post_reading(what.provider(), &http(request, &key), MAX_REPLY_BYTES, SOUND_COST_HEADER)?;
+    let bytes = reply(what, status, &body)?;
+    // Only what the provider itself reports is written down as a cost.
+    crate::spend::record(match what {
+        What::Sound => crate::spend::Entry::now("ElevenLabs", "sound", 1, cost.and_then(|c| c.trim().parse().ok()), "credits"),
+        _ => crate::spend::Entry::now("OpenAI Images", "image", 1, image_tokens(&body), "tokens"),
+    });
+    Ok(vec![bytes])
 }
 
 /// The extension for a picture, from its first bytes; providers send PNG, JPEG or WebP.
