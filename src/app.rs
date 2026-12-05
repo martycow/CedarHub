@@ -1547,6 +1547,13 @@ impl State {
         self.persist_settings();
     }
 
+    /// Settings: picks the skin. The default one is stored as nothing.
+    pub fn set_skin(&mut self, id: &str) {
+        let first = crate::ui::theme::SKINS[0].id;
+        self.settings.skin = if id == first { String::new() } else { crate::ui::theme::skin(id).id.to_string() };
+        self.persist_settings();
+    }
+
     /// Turns wrapping of long lines in the text editors on or off.
     pub fn toggle_wrap(&mut self) {
         self.settings.text_wrap = !self.settings.text_wrap;

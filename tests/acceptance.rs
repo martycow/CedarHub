@@ -2649,18 +2649,24 @@ fn the_telegram_bot_is_tied_by_a_code_and_a_message_waits_in_the_inbox() {
     f.rt.state.keys = Credentials::memory();
 
     // Off by default; switched on with no token it says so and reads nothing.
+    let pick = |f: &mut Fixture, key: &str| {
+        let ((cx, cy), (_, y)) = (f.rt.find("settings-scroll").unwrap(), f.rt.find(key).unwrap());
+        f.rt.wheel_xy(cx, cy, 0.0, cy - y);
+        f.rt.frame(0.5);
+        f.click(key);
+    };
     f.click("settings");
     assert_eq!(f.rt.state.tg_state, BotState::Off);
-    f.click("telegram-toggle");
+    pick(&mut f, "telegram-toggle");
     f.settle("the refusal", |s| matches!(s.tg_state, BotState::Failed(_)));
     assert!(POLLS.lock().unwrap().is_empty());
 
     // The token goes to the credential store only, and the bot starts.
-    f.click("telegram-token");
+    pick(&mut f, "telegram-token");
     for c in "123:secret-token".chars() {
         f.rt.key(KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() });
     }
-    f.click("telegram-token-save");
+    pick(&mut f, "telegram-token-save");
     f.settle("the bot", |s| s.tg_state == BotState::On("cedar_test_bot".to_string()));
     let settings = f.disk("../config/settings.toml");
     assert!(settings.contains("telegram = \"on\"") && !settings.contains("secret-token"));
@@ -2696,12 +2702,6 @@ fn the_telegram_bot_is_tied_by_a_code_and_a_message_waits_in_the_inbox() {
     assert_eq!(sent()[3], (42, "CedarHub: new in the Inbox\nClaude Code: Record wind".to_string()));
 
     // Untie forgets the chat; off stops the reading.
-    let pick = |f: &mut Fixture, key: &str| {
-        let ((cx, cy), (_, y)) = (f.rt.find("settings-scroll").unwrap(), f.rt.find(key).unwrap());
-        f.rt.wheel_xy(cx, cy, 0.0, cy - y);
-        f.rt.frame(0.5);
-        f.click(key);
-    };
     pick(&mut f, "telegram-unpair");
     assert_eq!(f.rt.state.settings.telegram_chat, 0);
     assert_ne!(f.rt.state.tg_code, code);
@@ -3195,4 +3195,27 @@ fn a_card_gives_a_named_character_its_description_and_pictures_and_can_be_switch
     assert_eq!(sent[2].prompt, "The keeper at the gate");
     assert!(sent[2].leonardo.refs.is_empty());
     assert_eq!(ASKS.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_skin_is_picked_in_settings_and_kept_and_the_first_one_is_stored_as_nothing() {
+    use cedarhub::ui::theme::{SKINS, Theme};
+    let mut f = fixture();
+    f.click("settings");
+    for skin in &SKINS {
+        assert!(f.rt.find(&format!("skin:{}", skin.id)).is_some(), "{}", skin.id);
+    }
+    assert_eq!(f.rt.state.settings.skin, "");
+    f.click("skin:reef");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.settings.skin, "reef");
+    assert!(f.disk("../config/settings.toml").contains("skin = \"reef\""));
+    // The window is drawn with the picked skin's colours, and a skin changes only colours.
+    let (cedar, reef) = (Theme::new(2.0, ""), Theme::new(2.0, "reef"));
+    assert!(cedar.bg != reef.bg && cedar.paper != reef.paper && cedar.body.size == reef.body.size);
+    // A name no skin has is the first skin.
+    assert!(Theme::new(2.0, "nothing").bg == cedar.bg);
+    f.click("skin:cedar");
+    assert_eq!(f.rt.state.settings.skin, "");
+    assert!(!f.disk("../config/settings.toml").contains("skin ="));
 }

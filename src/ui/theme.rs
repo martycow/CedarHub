@@ -22,6 +22,45 @@ pub fn snap_size(pt: f32, scale: f32) -> f32 {
     (pt * scale / GRID_PX).round().max(1.0) * GRID_PX / scale
 }
 
+/// A skin: one palette for the whole window. The grid, the font and the frames are the same in
+/// every skin; only the colours change.
+pub struct Skin {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// bg, bar, bar_line, panel, line, line_dim, text, muted, title, paper, ink, ink_muted,
+    /// paper_line, paper_inset, accent, accent_hi, focus, selected, folder, folder_shade and
+    /// the two ridge colours, in the order of [`Theme`]'s fields.
+    pub colors: [&'static str; 22],
+}
+
+/// The skins, the default first. Each is a dark frame around light paper with one hot accent,
+/// in the manner of 16-bit console games; the palettes are CedarHub's own.
+pub const SKINS: [Skin; 6] = [
+    Skin { id: "cedar", label: "Cedar", colors: [
+        "#16292A", "#122222", "#2C4C48", "#1D3838", "#7FA595", "#4A6E66", "#F2E9D4", "#9CC2B2", "#B8E3B4", "#F2E9D4", "#1A1F1E",
+        "#5E6B66", "#E8DCC0", "#F7F0DF", "#B5461C", "#E2662A", "#E8B84A", "#24443F", "#E8C060", "#B8913A", "#3E6E62", "#2F5A52"] },
+    Skin { id: "starport", label: "Starport", colors: [
+        "#171A3E", "#101232", "#2E3478", "#1F2456", "#7FA0F0", "#4A5AA8", "#EEF0FF", "#A8B4F0", "#8FF0E0", "#ECEBFF", "#16172B",
+        "#5A5C80", "#DCDAF5", "#F5F4FF", "#C2267A", "#F0509C", "#FFD84A", "#2C3478", "#FFD060", "#C8962E", "#3A449A", "#2C347C"] },
+    Skin { id: "sunset", label: "Sunset", colors: [
+        "#2C1834", "#221228", "#56305E", "#3A2044", "#E09A8A", "#8E5A6E", "#FFEEDA", "#E4B0A8", "#FFC86A", "#FFEEDA", "#24141C",
+        "#6E5560", "#F5DCC0", "#FFF6E8", "#C8402A", "#F4703A", "#FFE066", "#4E2A58", "#FFC84A", "#C88A2A", "#74386E", "#5A2C5A"] },
+    Skin { id: "reef", label: "Reef", colors: [
+        "#0E2C4A", "#0A213C", "#1E4E78", "#14385C", "#6CC8DC", "#3A7CA0", "#EAFAF4", "#98D4E0", "#9AF0C0", "#E6F6EE", "#10222A",
+        "#4E6A70", "#D0EADC", "#F2FBF6", "#C2382E", "#FF7A5E", "#FFE45A", "#1C4C78", "#FFD45A", "#C89A30", "#2A6C96", "#1E567C"] },
+    Skin { id: "candy", label: "Candy", colors: [
+        "#301A42", "#251436", "#5C3A7E", "#3C2254", "#E4A0E4", "#8E5AA0", "#FFF0FA", "#DCB4E8", "#A0F0D0", "#FFF0F6", "#2A1630",
+        "#74587A", "#F8DCEA", "#FFF8FB", "#C83A8A", "#F860A8", "#FFE65A", "#4E2C6C", "#FFD870", "#C89A3A", "#7848A0", "#5E3884"] },
+    Skin { id: "lava", label: "Lava", colors: [
+        "#2C1616", "#211010", "#5E2A24", "#3A1E1C", "#E49A6A", "#8E5040", "#FFEEDD", "#E4B49A", "#7EE0D0", "#F8EAD8", "#221412",
+        "#6A5248", "#ECD8BE", "#FDF4E8", "#C8381A", "#FF6A2A", "#FFD84A", "#522824", "#FFC04A", "#C8862A", "#7E3A2C", "#602C22"] },
+];
+
+/// The skin with this id, or the first one.
+pub fn skin(id: &str) -> &'static Skin {
+    SKINS.iter().find(|s| s.id == id).unwrap_or(&SKINS[0])
+}
+
 pub struct Theme {
     /// The window scale the text styles were snapped for.
     pub scale: f32,
@@ -63,34 +102,37 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn new(scale: f32) -> Theme {
+    /// The tokens of the skin `skin_id` (an unknown id gives the first skin).
+    pub fn new(scale: f32, skin_id: &str) -> Theme {
         let style = |pt: f32, lh: f32| {
             let size = snap_size(pt, scale);
             TextStyle::new(size, 400.0).family(Family::Named(FAMILY)).lh(lh.max(size.ceil()))
         };
+        let p = &skin(skin_id).colors;
+        let c = |i: usize| hex(p[i]);
         Theme {
             scale,
-            bg: hex("#16292A"),
-            bar: hex("#122222"),
-            bar_line: hex("#2C4C48"),
-            panel: hex("#1D3838"),
-            line: hex("#7FA595"),
-            line_dim: hex("#4A6E66"),
-            text: hex("#F2E9D4"),
-            muted: hex("#9CC2B2"),
-            title: hex("#B8E3B4"),
-            paper: hex("#F2E9D4"),
-            ink: hex("#1A1F1E"),
-            ink_muted: hex("#5E6B66"),
-            paper_line: hex("#E8DCC0"),
-            paper_inset: hex("#F7F0DF"),
-            accent: hex("#B5461C"),
-            accent_hi: hex("#E2662A"),
-            focus: hex("#E8B84A"),
-            selected: hex("#24443F"),
-            folder: hex("#E8C060"),
-            folder_shade: hex("#B8913A"),
-            ridge: [hex("#3E6E62"), hex("#2F5A52")],
+            bg: c(0),
+            bar: c(1),
+            bar_line: c(2),
+            panel: c(3),
+            line: c(4),
+            line_dim: c(5),
+            text: c(6),
+            muted: c(7),
+            title: c(8),
+            paper: c(9),
+            ink: c(10),
+            ink_muted: c(11),
+            paper_line: c(12),
+            paper_inset: c(13),
+            accent: c(14),
+            accent_hi: c(15),
+            focus: c(16),
+            selected: c(17),
+            folder: c(18),
+            folder_shade: c(19),
+            ridge: [c(20), c(21)],
             tags: [hex("#B5461C"), hex("#2F6E62"), hex("#7A5AA8"), hex("#8A6A1E"), hex("#3D6FA8"), hex("#A83D5E"), hex("#5E7A2F"), hex("#5E6B66")],
             small: style(11.0, 11.0),
             body: style(16.5, 22.0),
@@ -121,7 +163,50 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
-    use super::snap_size;
+    use super::{SKINS, snap_size};
+
+    /// How far apart two colours are in lightness, as WCAG counts it (1 to 21).
+    fn contrast(a: &str, b: &str) -> f32 {
+        let lum = |hex: &str| {
+            let v = u32::from_str_radix(&hex[1..], 16).unwrap();
+            let ch = |shift: u32| {
+                let c = ((v >> shift) & 0xff) as f32 / 255.0;
+                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn every_skin_keeps_its_text_readable() {
+        let mut ids: Vec<&str> = SKINS.iter().map(|s| s.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), SKINS.len());
+        for skin in &SKINS {
+            let c = skin.colors;
+            let (bg, bar, panel, line_dim, text, muted, title, paper, ink, ink_muted, inset, accent, accent_hi, focus, selected) =
+                (c[0], c[1], c[3], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[13], c[14], c[15], c[16], c[17]);
+            // Text on the dark frame, on every surface it stands on.
+            for surface in [bg, bar, panel, selected] {
+                assert!(contrast(text, surface) >= 7.0, "{}: text on {surface}", skin.id);
+                assert!(contrast(muted, surface) >= 4.5, "{}: muted on {surface}", skin.id);
+                assert!(contrast(title, surface) >= 4.5, "{}: title on {surface}", skin.id);
+                assert!(contrast(accent_hi, surface) >= 3.0, "{}: accent on {surface}", skin.id);
+                assert!(contrast(focus, surface) >= 3.0, "{}: focus on {surface}", skin.id);
+            }
+            assert!(contrast(line_dim, bg) >= 1.8, "{}: dim lines show", skin.id);
+            // Text on paper.
+            for surface in [paper, inset] {
+                assert!(contrast(ink, surface) >= 7.0, "{}: ink on {surface}", skin.id);
+                assert!(contrast(ink_muted, surface) >= 4.5, "{}: muted ink on {surface}", skin.id);
+                assert!(contrast(accent, surface) >= 4.0, "{}: accent on {surface}", skin.id);
+            }
+            // Paper-coloured text on a primary button.
+            assert!(contrast(paper, accent) >= 4.0, "{}: text on the accent", skin.id);
+        }
+    }
 
     #[test]
     fn sizes_land_on_the_font_grid() {

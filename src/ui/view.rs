@@ -1940,6 +1940,25 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text(mode.label()).font(t.body).color(if on { t.text } else { t.muted }))
             .on_press_tx(move |s: &mut State, tx| s.set_smoothing(mode, tx)));
     }
+    // Skins: each chip carries its own colours, so the choice is seen before it is made.
+    let mut skins = row().key("skins").role("radiogroup").label("Skin").focus_group().gap(8.0).flex_wrap();
+    for skin in &crate::ui::theme::SKINS {
+        let on = crate::ui::theme::skin(&s.settings.skin).id == skin.id;
+        let look = Theme::new(t.scale, skin.id);
+        let id = skin.id;
+        skins = skins.child(row().key(format!("skin:{id}")).role("radio").label(skin.label).focusable(true).checked(on)
+            .h(38.0).pl(6.0).pr(11.0).gap(8.0).items_center()
+            .border(2.0, if on { t.focus } else { t.line_dim })
+            .fill(look.panel)
+            .focus_ring(2.0, 2.0, t.focus)
+            .child(row().a11y_hidden()
+                .child(el().size(11.0, 22.0).fill(look.paper))
+                .child(el().size(11.0, 22.0).fill(look.accent_hi))
+                .child(el().size(11.0, 22.0).fill(look.title))
+                .child(el().size(11.0, 22.0).fill(look.line)))
+            .child(text(skin.label).font(t.body).color(look.text))
+            .on_press(move |s: &mut State| s.set_skin(id)));
+    }
     // Each section is a titled card; the two columns keep the whole dialog in sight.
     let card = |key: &str, title: &str, about: &str, content: El| col().key(key.to_string()).role("group").label(title.to_string()).w_full().border(2.0, t.line)
         .child(row().w_full().h(38.0).px(16.0).gap(11.0).items_center().fill(t.selected)
@@ -1947,6 +1966,9 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(el().grow(1.0).min_w(0.0).child(text(about.to_string()).font(t.body).color(t.muted).truncate())))
         .child(col().w_full().padding(16.0).gap(16.0).child(content));
     let appearance = col().w_full().gap(16.0)
+        .child(col().w_full().gap(8.0)
+            .child(text("Skin").font(t.body).color(t.text))
+            .child(skins))
         .child(col().w_full().gap(8.0)
             .child(text("Font smoothing").font(t.body).color(t.text))
             .child(modes))
@@ -3347,7 +3369,7 @@ fn chat_panel(s: &State, t: &Theme) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let mut t = Theme::new(cx.env().scale);
+    let mut t = Theme::new(cx.env().scale, &s.settings.skin);
     t.window = cx.window_size();
     cx.focus_ring(2.0, 2.0, t.focus);
     let inset = cx.titlebar_inset();
