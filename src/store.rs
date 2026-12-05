@@ -408,7 +408,7 @@ pub fn sort_blocks(blocks: &mut [Block], by: BlockSort, descending: bool, by_tim
     let age = |b: &Block| by_time.iter().position(|id| *id == b.id).unwrap_or(usize::MAX);
     blocks.sort_by(|a, b| {
         let order = match by {
-            BlockSort::Category => a.category.to_lowercase().cmp(&b.category.to_lowercase()),
+            BlockSort::Category => a.category.trim().to_lowercase().cmp(&b.category.trim().to_lowercase()),
             BlockSort::Name => name(a).cmp(&name(b)),
             BlockSort::Status => status(a).cmp(&status(b)),
             BlockSort::Created | BlockSort::Edited => age(a).cmp(&age(b)),

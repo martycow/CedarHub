@@ -2368,7 +2368,20 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         if s.blocks.is_empty() {
             list = list.child(text("No design blocks yet.").font(t.body).color(t.muted));
         }
+        // Ordered by category, the list is in groups, each under its category's name.
+        let grouped = s.block_sort().0 == crate::store::BlockSort::Category;
+        let mut group: Option<String> = None;
         for block in &s.blocks {
+            let category = block.category.trim();
+            if grouped && group.as_deref() != Some(category.to_lowercase().as_str()) {
+                let first = group.is_none();
+                group = Some(category.to_lowercase());
+                let name = if category.is_empty() { "No category" } else { category };
+                let count = s.blocks.iter().filter(|b| b.category.trim().to_lowercase() == category.to_lowercase()).count();
+                list = list.child(row().key(format!("block-group:{name}")).role("heading").label(format!("{name}, {count} blocks")).w_full().pt(if first { 0.0 } else { 11.0 }).pb(4.0).gap(8.0).items_center()
+                    .child(el().grow(1.0).min_w(0.0).child(text(name.to_uppercase()).font(t.body).color(t.title).truncate()))
+                    .child(text(count.to_string()).font(t.body).color(t.muted)));
+            }
             let color = if block.status == "final" { t.title } else { t.muted };
             let body = main(&block.id, &block.title, false).child(tag(t, &block.status, color));
             list = list.child(frame(&block.id, row().child(body)));

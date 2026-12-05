@@ -3230,11 +3230,20 @@ fn the_list_of_blocks_is_ordered_as_picked_and_the_order_is_kept() {
     f.add("Boats");
     let titles = |f: &Fixture| f.rt.state.blocks.iter().map(|b| b.title.clone()).collect::<Vec<_>>();
     assert_eq!(titles(&f), ["Anchor", "Boats", "Combat"], "by category, then title");
+    // Ordered by category the list is in groups; other orders show none.
+    assert!(f.rt.find("block-group:No category").is_some());
+    f.click("record-extra");
+    f.enter("Systems");
+    f.cmd('s');
+    assert_eq!(f.error(), None);
+    assert_eq!(titles(&f), ["Anchor", "Combat", "Boats"]);
+    assert!(f.rt.find("block-group:No category").is_some() && f.rt.find("block-group:Systems").is_some());
 
     // The time a block was made: the first one first, a second press the newest first.
     f.click("block-sort:Created");
     assert_eq!(f.error(), None);
     assert_eq!(titles(&f), ["Combat", "Anchor", "Boats"]);
+    assert!(f.rt.find("block-group:Systems").is_none());
     f.click("block-sort:Created");
     assert_eq!(titles(&f), ["Boats", "Anchor", "Combat"]);
     assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_order, "created desc");
@@ -3247,6 +3256,6 @@ fn the_list_of_blocks_is_ordered_as_picked_and_the_order_is_kept() {
     f.click("block-sort:Name");
     assert_eq!(titles(&f), ["Docks", "Combat", "Boats", "Anchor"]);
     f.click("block-sort:Category");
-    assert_eq!(titles(&f), ["Anchor", "Boats", "Combat", "Docks"]);
+    assert_eq!(titles(&f), ["Anchor", "Combat", "Docks", "Boats"]);
     assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_order, "");
 }
