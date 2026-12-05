@@ -3219,3 +3219,34 @@ fn a_skin_is_picked_in_settings_and_kept_and_the_first_one_is_stored_as_nothing(
     assert_eq!(f.rt.state.settings.skin, "");
     assert!(!f.disk("../config/settings.toml").contains("skin ="));
 }
+
+#[test]
+fn the_list_of_blocks_is_ordered_as_picked_and_the_order_is_kept() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    f.add("Combat");
+    assert!(f.rt.find("block-sorts").is_none(), "one block needs no order");
+    f.add("Anchor");
+    f.add("Boats");
+    let titles = |f: &Fixture| f.rt.state.blocks.iter().map(|b| b.title.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&f), ["Anchor", "Boats", "Combat"], "by category, then title");
+
+    // The time a block was made: the first one first, a second press the newest first.
+    f.click("block-sort:Created");
+    assert_eq!(f.error(), None);
+    assert_eq!(titles(&f), ["Combat", "Anchor", "Boats"]);
+    f.click("block-sort:Created");
+    assert_eq!(titles(&f), ["Boats", "Anchor", "Combat"]);
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_order, "created desc");
+    // A new block takes its place in the order.
+    f.add("Docks");
+    assert_eq!(titles(&f)[0], "Docks");
+
+    f.click("block-sort:Name");
+    assert_eq!(titles(&f), ["Anchor", "Boats", "Combat", "Docks"]);
+    f.click("block-sort:Name");
+    assert_eq!(titles(&f), ["Docks", "Combat", "Boats", "Anchor"]);
+    f.click("block-sort:Category");
+    assert_eq!(titles(&f), ["Anchor", "Boats", "Combat", "Docks"]);
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_order, "");
+}

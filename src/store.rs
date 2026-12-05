@@ -358,6 +358,66 @@ pub struct Block {
     pub version: i64,
 }
 
+/// What the list of blocks is ordered by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockSort {
+    /// By category, then by title: the order blocks are stored and exported in.
+    #[default]
+    Category,
+    Name,
+    Status,
+    /// By the time a block was made.
+    Created,
+    /// By the time a block was last changed.
+    Edited,
+}
+
+impl BlockSort {
+    pub const ALL: [BlockSort; 5] = [BlockSort::Category, BlockSort::Name, BlockSort::Status, BlockSort::Created, BlockSort::Edited];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlockSort::Category => "Category",
+            BlockSort::Name => "Name",
+            BlockSort::Status => "Status",
+            BlockSort::Created => "Created",
+            BlockSort::Edited => "Edited",
+        }
+    }
+
+    /// The order and its direction as the settings keep them: `name`, `edited desc`.
+    pub fn to_setting(self, descending: bool) -> String {
+        if self == BlockSort::Category && !descending {
+            return String::new();
+        }
+        format!("{}{}", self.label().to_lowercase(), if descending { " desc" } else { "" })
+    }
+
+    pub fn from_setting(value: &str) -> (BlockSort, bool) {
+        let mut words = value.split_whitespace();
+        let by = words.next().and_then(|w| BlockSort::ALL.into_iter().find(|s| s.label().eq_ignore_ascii_case(w))).unwrap_or_default();
+        (by, words.next() == Some("desc"))
+    }
+}
+
+/// Orders `blocks`. `by_time` holds the block ids from the oldest to the newest for the two
+/// orders by time (see [`Store::block_ids_by_time`]). Ties fall back to the title.
+pub fn sort_blocks(blocks: &mut [Block], by: BlockSort, descending: bool, by_time: &[String]) {
+    let name = |b: &Block| b.title.to_lowercase();
+    let status = |b: &Block| ["draft", "review", "final"].iter().position(|s| *s == b.status).unwrap_or(0);
+    let age = |b: &Block| by_time.iter().position(|id| *id == b.id).unwrap_or(usize::MAX);
+    blocks.sort_by(|a, b| {
+        let order = match by {
+            BlockSort::Category => a.category.to_lowercase().cmp(&b.category.to_lowercase()),
+            BlockSort::Name => name(a).cmp(&name(b)),
+            BlockSort::Status => status(a).cmp(&status(b)),
+            BlockSort::Created | BlockSort::Edited => age(a).cmp(&age(b)),
+        };
+        let order = if descending { order.reverse() } else { order };
+        order.then_with(|| name(a).cmp(&name(b))).then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// One stored version of a design block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockVersion {
@@ -789,6 +849,16 @@ impl Store {
         let rows = q.query_map([], |r| {
             Ok(Block { id: r.get(0)?, title: r.get(1)?, category: r.get(2)?, status: r.get(3)?, body_md: r.get(4)?, version: r.get(5)? })
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The ids of the blocks from the oldest to the newest: by the time each was made, or
+    /// (`edited`) by the time each was last changed. Blocks of one second keep the order they
+    /// were made in.
+    pub fn block_ids_by_time(&self, edited: bool) -> Result<Vec<String>> {
+        let column = if edited { "updated_at" } else { "created_at" };
+        let mut q = self.conn.prepare(&format!("SELECT b.id FROM block b JOIN entity e ON e.id = b.id ORDER BY e.{column}, e.rowid"))?;
+        let rows = q.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

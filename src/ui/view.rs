@@ -1538,7 +1538,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                         let model = picked.model();
                         let mut models = choices("gen-models", "Model");
                         for (i, m) in leonardo::MODELS.iter().enumerate() {
-                            models = models.child(pick(format!("gen-model:{}", m.id), m.label, i == picked.model).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.model = i)));
+                            models = models.child(pick(format!("gen-model:{}", m.id), m.label, i == picked.model).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.set_model(i))));
                         }
                         options = options.child(group("Model", models));
                         // "Default" leaves a setting out of the request, so the model uses its own.
@@ -1566,14 +1566,16 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                             options = options.child(group("Contrast", contrasts));
                         }
                         let mut sizes = choices("gen-sizes", "Size");
-                        for (i, (w, h)) in leonardo::SIZES.iter().enumerate() {
+                        for (i, (w, h)) in model.sizes().iter().enumerate() {
                             sizes = sizes.child(pick(format!("gen-size:{w}x{h}"), &format!("{w}x{h}"), i == picked.size).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.size = i)));
                         }
                         let limits = model.limits();
                         let own = picked.custom.is_some();
-                        sizes = sizes.child(pick("gen-size:custom".to_string(), "Custom", own)
-                            .help(format!("A size of your own: each side from {} to {}x{}, in steps of {}.", limits.min, limits.max_w, limits.max_h, limits.step))
-                            .on_press(|s: &mut State| s.gen_custom_size()));
+                        if !model.fixed_sizes() {
+                            sizes = sizes.child(pick("gen-size:custom".to_string(), "Custom", own)
+                                .help(format!("A size of your own: each side from {} to {}x{}, in steps of {}.", limits.min, limits.max_w, limits.max_h, limits.step))
+                                .on_press(|s: &mut State| s.gen_custom_size()));
+                        }
                         options = options.child(group("Size", sizes));
                         if own {
                             let (w, h) = request.leonardo.dimensions();
@@ -2382,6 +2384,21 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
             .child(button(t, "block-card", "+ Card", false, false)
                 .help("A card describes one character, object, place or creature once: a block of the category Character, Object, Place or Creature, with an Aliases line and pictures attached with + File. A picture prompt that names it gets the description and the pictures.")
                 .on_press(|s: &mut State| s.new_card())));
+    }
+    if kind == Kind::Block && s.blocks.len() > 1 {
+        let (by, descending) = s.block_sort();
+        let mut sorts = row().key("block-sorts").role("radiogroup").label("Order of the blocks").w_full().pt(8.0).gap(4.0).items_center().flex_wrap()
+            .child(text("Sort").font(t.body).color(t.muted));
+        for sort in crate::store::BlockSort::ALL {
+            let on = by == sort;
+            let label = if on { format!("{} {}", sort.label(), if descending { "v" } else { "^" }) } else { sort.label().to_string() };
+            sorts = sorts.child(el().key(format!("block-sort:{}", sort.label())).role("radio").label(format!("Order by {}", sort.label().to_lowercase())).checked(on).focusable(true)
+                .h(27.0).px(6.0).center().border(2.0, if on { t.accent_hi } else { t.line_dim }).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+                .help("Order the list by this; press again to turn the order around")
+                .child(text(label).font(t.body).color(if on { t.title } else { t.text }))
+                .on_press(move |s: &mut State| s.set_block_sort(sort)));
+        }
+        top = top.child(sorts);
     }
     if kind == Kind::Task && !s.tags.is_empty() {
         // Narrow the board and the list to one tag; a second press shows everything again.

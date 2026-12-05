@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::leonardo::{CONTRASTS, MODELS, Options, SIZES, STYLES};
+use crate::leonardo::{CONTRASTS, MODELS, Options, STYLES};
 
 /// The folder next to `settings.toml` that holds the styles.
 pub const DIR: &str = "styles";
@@ -58,7 +58,7 @@ impl Style {
         options.level = self.level.as_ref().and_then(|l| model.levels.iter().position(|x| x == l));
         options.style = self.look.as_ref().and_then(|l| STYLES.iter().position(|(name, _)| name == l));
         options.contrast = self.contrast.as_ref().and_then(|c| CONTRASTS.iter().position(|x| x == c));
-        match SIZES.iter().position(|size| *size == self.size) {
+        match model.sizes().iter().position(|size| *size == self.size) {
             Some(size) => (options.size, options.custom) = (size, None),
             None => options.custom = Some(self.size),
         }
@@ -163,6 +163,7 @@ pub fn delete(dir: &Path, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::leonardo::SIZES;
 
     #[test]
     fn a_style_is_saved_once_read_back_and_applied() {

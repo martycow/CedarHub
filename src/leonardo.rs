@@ -1,6 +1,7 @@
 //! Concept art from the Leonardo.Ai API: one request starts a generation, the result is asked
 //! for until it is ready, and the pictures are then downloaded. The models, their settings and
-//! the style names come from Leonardo's published API definition (read 2026-12-04).
+//! the style names come from Leonardo's published API definition (read 2026-12-04, checked
+//! again 2026-12-05).
 
 use rune::credentials::Credentials;
 use serde_json::{Value, json};
@@ -40,8 +41,10 @@ pub struct Model {
     pub styles: &'static [usize],
 }
 
-/// Preset styles by name and id. A model takes only some of them.
-pub const STYLES: [(&str, &str); 41] = [
+/// Preset styles by name and id. A model takes only some of them. The API definition lists
+/// more ids than Leonardo's documentation names; those are offered as `Style <start of id>`
+/// until their names are known.
+pub const STYLES: [(&str, &str); 65] = [
     ("3D Render", "debdf72a-91a4-467b-bf61-cc02bdeb69c6"),
     ("Acrylic", "3cbb655a-7ca4-463f-b697-8a03ad67327c"),
     ("Anime General", "b2a54a51-230b-4d4f-ad4e-8409bf58645f"),
@@ -83,17 +86,41 @@ pub const STYLES: [(&str, &str); 41] = [
     ("Unprocessed", "62736842-6e4b-4028-b79a-4f1a1606e893"),
     ("Vibrant", "dee282d3-891f-4f73-ba02-7f8131e5541b"),
     ("Watercolor", "1db308ce-c7ad-4d10-96fd-592fa6b75cc4"),
+    ("Style 726585f5", "726585f5-d231-4a3a-bee9-9a5e5d3df779"),
+    ("Style 5d256598", "5d256598-5671-424c-8152-27943f1000f1"),
+    ("Style 6e13a467", "6e13a467-7dde-415a-8020-0ce2b27bc4e8"),
+    ("Style fed4e15f", "fed4e15f-84b3-4f6e-9b20-9d3a3798eab8"),
+    ("Style 5e931eed", "5e931eed-1ab9-48a0-aad0-ea5c7d13d472"),
+    ("Style e4d8224a", "e4d8224a-d804-4b00-b383-b1f3213b9faf"),
+    ("Style d574325d", "d574325d-1278-43fc-9159-e8ff2154e9f7"),
+    ("Style b220bdb6", "b220bdb6-1378-43fc-9159-e8ff2154e9f7"),
+    ("Style 32b653d2", "32b653d2-8819-4363-bc82-a6466dfcb825"),
+    ("Style 5f611024", "5f611024-668e-41cc-b538-4569a7985cad"),
+    ("Style df2def02", "df2def02-1104-46c8-a857-39292fcd9091"),
+    ("Style aab2fcb9", "aab2fcb9-3600-4039-9c25-a2a26515df5f"),
+    ("Style 1824f984", "1824f984-dc0b-4f72-aa32-0442091d488c"),
+    ("Style 16818741", "16818741-bdbb-474f-a7a8-1e33d706658e"),
+    ("Style bf0b8b5f", "bf0b8b5f-735f-4141-a365-8d8aa78fd147"),
+    ("Style ca934804", "ca934804-ef39-4e1b-af37-608021452444"),
+    ("Style e89ca6f0", "e89ca6f0-7653-4db6-8a24-ded9d1267d84"),
+    ("Style 785d778b", "785d778b-cdd3-4cf5-8ec1-d6e995254077"),
+    ("Style ee13fe69", "ee13fe69-c387-4728-b274-de390a067200"),
+    ("Style d4fb14b9", "d4fb14b9-972b-4215-b461-616a51b6eeb8"),
+    ("Style c9b08088", "c9b08088-f497-4e30-b258-6d535d928cc5"),
+    ("Style 0717967c", "0717967c-1a32-4c67-bc56-b020e97b1b81"),
+    ("Style 39a14739", "39a14739-5d21-420b-a4ef-e8a80978185a"),
+    ("Style 3e645868", "3e645868-7d35-4b8c-974c-10bd8c2de972"),
 ];
 
 /// The models offered, the first one being the default.
-pub const MODELS: [Model; 17] = [
+pub const MODELS: [Model; 36] = [
     Model { id: "phoenix-v1.0", label: "Phoenix 1.0", level: "mode", levels: &["FAST", "QUALITY", "ULTRA"], contrast: true, negative: true, enhance: true, styles: &[0, 3, 4, 6, 7, 8, 9, 15, 16, 18, 20, 21, 23, 25, 26, 30, 31, 32, 33, 35, 36, 37, 39] },
     Model { id: "lucid-origin", label: "Lucid Origin", level: "mode", levels: &["FAST", "ULTRA"], contrast: false, negative: false, enhance: true, styles: &[4, 7, 8, 9, 25, 26, 37, 39] },
     Model { id: "lucid-realism", label: "Lucid Realism", level: "mode", levels: &["FAST", "ULTRA"], contrast: false, negative: false, enhance: true, styles: &[3, 4, 5, 7, 8, 9, 10, 11, 17, 19, 20, 21, 22, 23, 24, 25, 26, 34, 37, 38, 39] },
-    Model { id: "concept-art", label: "Concept Art", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[6, 12] },
-    Model { id: "illustrative-albedo", label: "Illustrative Albedo", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[0, 2, 8, 11, 18, 21, 23, 25, 26, 33, 35, 36] },
-    Model { id: "kino-xl", label: "Cinematic Kino", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[3, 4, 5, 7, 8, 9, 10, 17, 20, 21, 22, 23, 24, 25, 26, 34, 37, 38, 39] },
-    Model { id: "anime-xl", label: "Anime", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[2] },
+    Model { id: "concept-art", label: "Concept Art", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[6, 12, 41, 42, 43, 44, 45, 46] },
+    Model { id: "illustrative-albedo", label: "Illustrative Albedo", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[0, 2, 8, 11, 18, 21, 23, 25, 26, 33, 35, 36, 43, 44, 45, 46] },
+    Model { id: "kino-xl", label: "Cinematic Kino", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[3, 4, 5, 7, 8, 9, 10, 17, 20, 21, 22, 23, 24, 25, 26, 34, 37, 38, 39, 47, 48] },
+    Model { id: "anime-xl", label: "Anime", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[2, 41, 42, 49, 50, 51, 52, 53, 54, 55, 56, 57] },
     Model { id: "lightning-xl", label: "Leonardo Lightning", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[0, 3, 4, 7, 8, 9, 10, 11, 18, 21, 22, 23, 24, 25, 26, 33, 34, 35, 36, 37, 38, 39] },
     Model { id: "flux-dev", label: "FLUX Dev", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 2, 7, 8, 9, 12, 14, 18, 25, 26, 28, 29, 33, 37, 40] },
     Model { id: "flux-schnell", label: "FLUX Schnell", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 2, 7, 8, 9, 12, 14, 18, 25, 26, 28, 29, 33, 37, 40] },
@@ -104,6 +131,25 @@ pub const MODELS: [Model; 17] = [
     Model { id: "bytedance/seedream-5.5", label: "Seedream 5.5", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[] },
     Model { id: "krea/krea-3", label: "Krea 3", level: "quality", levels: &["LOW", "MEDIUM", "HIGH"], contrast: false, negative: false, enhance: false, styles: &[] },
     Model { id: "openai/gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", level: "quality", levels: &["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"], contrast: false, negative: false, enhance: true, styles: &[0, 1, 4, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 39, 40] },
+    Model { id: "phoenix-v0.9", label: "Phoenix 0.9", level: "mode", levels: &["FAST", "QUALITY", "ULTRA"], contrast: true, negative: true, enhance: true, styles: &[0, 3, 4, 6, 7, 8, 9, 15, 16, 18, 20, 21, 23, 25, 26, 30, 31, 32, 33, 35, 36, 37, 39] },
+    Model { id: "graphic-design", label: "Graphic Design", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[13, 14, 15, 16, 25, 58, 59] },
+    Model { id: "lifelike-vision", label: "Lifelike Vision", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[0, 3, 4, 5, 7, 8, 9, 10, 17, 18, 20, 21, 22, 23, 25, 26, 33, 34, 39, 48] },
+    Model { id: "portrait-perfect", label: "Portrait Perfect", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[25, 28, 29, 60, 61, 62, 63, 64] },
+    Model { id: "stock-photography", label: "Stock Photography", level: "mode", levels: &["FAST", "QUALITY"], contrast: true, negative: true, enhance: true, styles: &[25, 37] },
+    Model { id: "flux-kontext-pro", label: "FLUX.1 Kontext", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 40] },
+    Model { id: "flux-kontext-max", label: "FLUX.1 Kontext Max", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 40] },
+    Model { id: "krea/krea-2", label: "Krea 2", level: "quality", levels: &["MEDIUM", "HIGH"], contrast: false, negative: false, enhance: true, styles: &[] },
+    Model { id: "krea-2-turbo", label: "Krea 2 Turbo", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[] },
+    Model { id: "seedream-4.0", label: "Seedream 4.0", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[4, 7, 8, 9, 25, 26, 37, 39] },
+    Model { id: "openai/gpt-image-2.6-sunburst", label: "GPT Image 2.6 Sunburst", level: "quality", levels: &["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"], contrast: false, negative: false, enhance: true, styles: &[0, 1, 4, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 39, 40] },
+    Model { id: "microsoft/mai-image-2.7", label: "MAI Image 2.7", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[] },
+    Model { id: "minimax/h3-image", label: "MiniMax H3 Image", level: "quality", levels: &["STANDARD", "ACCELERATED"], contrast: false, negative: false, enhance: false, styles: &[] },
+    Model { id: "gemini-2.5-flash-image", label: "Nano Banana", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 4, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 39, 40] },
+    Model { id: "nano-banana-2-lite", label: "Nano Banana 2 Lite", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 4, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 39, 40] },
+    Model { id: "nano-banana-2", label: "Nano Banana 2", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 40] },
+    Model { id: "google/nano-banana-2.1", label: "Nano Banana 2.1", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 40] },
+    Model { id: "gemini-image-2", label: "Nano Banana Pro", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[0, 1, 7, 8, 9, 12, 13, 14, 18, 25, 26, 28, 29, 30, 31, 32, 33, 37, 40] },
+    Model { id: "bfl/flux-3-image", label: "FLUX 3", level: "", levels: &[], contrast: false, negative: false, enhance: true, styles: &[] },
 ];
 
 /// The kinds of reference picture a request can carry: the `guidances` key, the name on
@@ -124,6 +170,18 @@ const S0: [&str; 0] = [];
 const S3: [&str; 3] = ["LOW", "MID", "HIGH"];
 const S4: [&str; 4] = ["LOW", "MID", "HIGH", "ULTRA"];
 const S5: [&str; 5] = ["LOW", "MID", "HIGH", "ULTRA", "MAX"];
+
+// Models whose sides are a fixed list take only these pairs.
+/// Nano Banana: the ten sizes of the model, each side one the API definition lists.
+const NB1: [(u32, u32); 10] = [(1024, 1024), (1344, 768), (768, 1344), (1248, 832), (832, 1248), (1184, 864), (864, 1184), (1152, 896), (896, 1152), (1536, 672)];
+/// Nano Banana 2 Lite: the 1K sizes of Leonardo's Nano Banana 2 guide.
+const NB_1K: [(u32, u32); 10] = [(1024, 1024), (1376, 768), (768, 1376), (1264, 848), (848, 1264), (1200, 896), (896, 1200), (1152, 928), (928, 1152), (1584, 672)];
+/// Nano Banana 2, 2.1 and Pro: the 1K, 2K and 4K sizes of Leonardo's guide (the guide for Pro
+/// lists the same sides and no pairs).
+const NB2: [(u32, u32); 30] = [(1024, 1024), (1376, 768), (768, 1376), (1264, 848), (848, 1264), (1200, 896), (896, 1200), (1152, 928), (928, 1152), (1584, 672), (2048, 2048), (2752, 1536), (1536, 2752), (2528, 1696), (1696, 2528), (2400, 1792), (1792, 2400), (2304, 1856), (1856, 2304), (3168, 1344), (4096, 4096), (5504, 3072), (3072, 5504), (5056, 3392), (3392, 5056), (4800, 3584), (3584, 4800), (4608, 3712), (3712, 4608), (6336, 2688)];
+/// FLUX 3: Leonardo publishes the sides but no pairs. These are the pairs the sides form at one
+/// area per step (about 1, 4 and 16 megapixels); each side is one the API definition lists.
+const FLUX3: [(u32, u32); 39] = [(1024, 1024), (1360, 768), (768, 1360), (1248, 832), (832, 1248), (1184, 880), (880, 1184), (1152, 912), (912, 1152), (1216, 864), (864, 1216), (1456, 720), (1568, 672), (2048, 2048), (2736, 1536), (1536, 2736), (2512, 1680), (1680, 2512), (2368, 1776), (1776, 2368), (2288, 1824), (1824, 2288), (2416, 1728), (1728, 2416), (2896, 1456), (3136, 1344), (4096, 4096), (5456, 3072), (3072, 5456), (5024, 3344), (3344, 5024), (4736, 3552), (3552, 4736), (4576, 3664), (3664, 4576), (4848, 3456), (3456, 4848), (5792, 2896), (6256, 2688)];
 
 /// One kind of reference a model takes.
 #[derive(Debug)]
@@ -149,26 +207,48 @@ pub struct Limits {
     pub tiling: bool,
     pub transparency: bool,
     pub refs: &'static [RefSlot],
+    /// The only width and height pairs the model takes; empty when any size inside the limits
+    /// above goes.
+    pub sizes: &'static [(u32, u32)],
 }
 
-const LIMITS: [(&str, Limits); 17] = [
-    ("phoenix-v1.0", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: true, transparency: false, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }] }),
-    ("lucid-origin", Limits { min: 256, max_w: 3840, max_h: 3616, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }] }),
-    ("lucid-realism", Limits { min: 256, max_w: 2496, max_h: 2496, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }] }),
-    ("concept-art", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }] }),
-    ("illustrative-albedo", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }] }),
-    ("kino-xl", Limits { min: 256, max_w: 1536, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }] }),
-    ("anime-xl", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }] }),
-    ("lightning-xl", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }] }),
-    ("flux-dev", Limits { min: 480, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }] }),
-    ("flux-schnell", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }] }),
-    ("flux-pro-2.0", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 4, strengths: &S0 }] }),
-    ("ideogram-v3.0", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[] }),
-    ("ideogram/ideogram-4.6", Limits { min: 256, max_w: 4096, max_h: 4096, step: 32, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 5, strengths: &S0 }] }),
-    ("seedream-4.5", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 6, strengths: &S0 }] }),
-    ("bytedance/seedream-5.5", Limits { min: 256, max_w: 4096, max_h: 4096, step: 16, seed: false, tiling: false, transparency: true, refs: &[RefSlot { kind: 8, max: 10, strengths: &S0 }] }),
-    ("krea/krea-3", Limits { min: 256, max_w: 3200, max_h: 3200, step: 16, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 8, strengths: &S0 }] }),
-    ("openai/gpt-image-2.6-flare", Limits { min: 256, max_w: 3840, max_h: 3840, step: 16, seed: false, tiling: false, transparency: true, refs: &[RefSlot { kind: 8, max: 16, strengths: &S0 }] }),
+const LIMITS: [(&str, Limits); 36] = [
+    ("phoenix-v1.0", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: true, transparency: false, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("lucid-origin", Limits { min: 256, max_w: 3840, max_h: 3616, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }], sizes: &[] }),
+    ("lucid-realism", Limits { min: 256, max_w: 2496, max_h: 2496, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }], sizes: &[] }),
+    ("concept-art", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("illustrative-albedo", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("kino-xl", Limits { min: 256, max_w: 1536, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("anime-xl", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("lightning-xl", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("flux-dev", Limits { min: 480, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }], sizes: &[] }),
+    ("flux-schnell", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 1, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }], sizes: &[] }),
+    ("flux-pro-2.0", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 4, strengths: &S0 }], sizes: &[] }),
+    ("ideogram-v3.0", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[], sizes: &[] }),
+    ("ideogram/ideogram-4.6", Limits { min: 256, max_w: 4096, max_h: 4096, step: 32, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 5, strengths: &S0 }], sizes: &[] }),
+    ("seedream-4.5", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 6, strengths: &S0 }], sizes: &[] }),
+    ("bytedance/seedream-5.5", Limits { min: 256, max_w: 4096, max_h: 4096, step: 16, seed: false, tiling: false, transparency: true, refs: &[RefSlot { kind: 8, max: 10, strengths: &S0 }], sizes: &[] }),
+    ("krea/krea-3", Limits { min: 256, max_w: 3200, max_h: 3200, step: 16, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 8, strengths: &S0 }], sizes: &[] }),
+    ("openai/gpt-image-2.6-flare", Limits { min: 256, max_w: 3840, max_h: 3840, step: 16, seed: false, tiling: false, transparency: true, refs: &[RefSlot { kind: 8, max: 16, strengths: &S0 }], sizes: &[] }),
+    ("phoenix-v0.9", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: true, transparency: false, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("graphic-design", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("lifelike-vision", Limits { min: 256, max_w: 1584, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("portrait-perfect", Limits { min: 256, max_w: 1536, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("stock-photography", Limits { min: 256, max_w: 1536, max_h: 1536, step: 8, seed: true, tiling: true, transparency: true, refs: &[RefSlot { kind: 0, max: 4, strengths: &S5 }, RefSlot { kind: 1, max: 1, strengths: &S4 }, RefSlot { kind: 2, max: 1, strengths: &S3 }, RefSlot { kind: 3, max: 1, strengths: &S3 }, RefSlot { kind: 4, max: 1, strengths: &S3 }, RefSlot { kind: 5, max: 1, strengths: &S3 }, RefSlot { kind: 6, max: 1, strengths: &S3 }, RefSlot { kind: 7, max: 1, strengths: &S3 }], sizes: &[] }),
+    ("flux-kontext-pro", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 4, strengths: &S0 }], sizes: &[] }),
+    ("flux-kontext-max", Limits { min: 256, max_w: 2048, max_h: 2048, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 4, strengths: &S0 }], sizes: &[] }),
+    ("krea/krea-2", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 0, max: 10, strengths: &S5 }], sizes: &[] }),
+    ("krea-2-turbo", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: false, tiling: false, transparency: false, refs: &[], sizes: &[] }),
+    ("seedream-4.0", Limits { min: 256, max_w: 4096, max_h: 4096, step: 8, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 6, strengths: &S0 }], sizes: &[] }),
+    ("openai/gpt-image-2.6-sunburst", Limits { min: 256, max_w: 3840, max_h: 3840, step: 16, seed: false, tiling: false, transparency: true, refs: &[RefSlot { kind: 8, max: 16, strengths: &S0 }], sizes: &[] }),
+    ("microsoft/mai-image-2.7", Limits { min: 768, max_w: 4096, max_h: 4096, step: 16, seed: false, tiling: false, transparency: true, refs: &[RefSlot { kind: 8, max: 5, strengths: &S0 }], sizes: &[] }),
+    ("minimax/h3-image", Limits { min: 480, max_w: 4096, max_h: 4096, step: 16, seed: false, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 16, strengths: &S0 }], sizes: &[] }),
+    ("gemini-2.5-flash-image", Limits { min: 672, max_w: 6336, max_h: 6336, step: 16, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 6, strengths: &S0 }], sizes: &NB1 }),
+    ("nano-banana-2-lite", Limits { min: 672, max_w: 6336, max_h: 6336, step: 16, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 6, strengths: &S0 }], sizes: &NB_1K }),
+    ("nano-banana-2", Limits { min: 672, max_w: 6336, max_h: 6336, step: 16, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 6, strengths: &S0 }], sizes: &NB2 }),
+    ("google/nano-banana-2.1", Limits { min: 672, max_w: 6336, max_h: 6336, step: 16, seed: false, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 14, strengths: &S0 }], sizes: &NB2 }),
+    ("gemini-image-2", Limits { min: 672, max_w: 6336, max_h: 6336, step: 16, seed: true, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 14, strengths: &S0 }], sizes: &NB2 }),
+    ("bfl/flux-3-image", Limits { min: 672, max_w: 6336, max_h: 6336, step: 16, seed: false, tiling: false, transparency: false, refs: &[RefSlot { kind: 8, max: 10, strengths: &S0 }], sizes: &FLUX3 }),
 ];
 
 /// The largest seed sent; every model that takes a seed takes this much.
@@ -179,6 +259,17 @@ pub const MAX_REFS: usize = 6;
 impl Model {
     pub fn limits(&self) -> &'static Limits {
         &LIMITS.iter().find(|(id, _)| *id == self.id).expect("every model has limits").1
+    }
+
+    /// The sizes offered for this model: its own pairs, or [`SIZES`].
+    pub fn sizes(&self) -> &'static [(u32, u32)] {
+        let own = self.limits().sizes;
+        if own.is_empty() { &SIZES } else { own }
+    }
+
+    /// Whether the model takes only the sizes listed for it.
+    pub fn fixed_sizes(&self) -> bool {
+        !self.limits().sizes.is_empty()
     }
 }
 
@@ -201,7 +292,7 @@ pub struct Reference {
 pub struct Options {
     /// An index into [`MODELS`].
     pub model: usize,
-    /// An index into [`SIZES`].
+    /// An index into the model's [`Model::sizes`].
     pub size: usize,
     /// An index into [`COUNTS`].
     pub count: usize,
@@ -230,11 +321,25 @@ impl Options {
         &MODELS[self.model.min(MODELS.len() - 1)]
     }
 
+    /// Picks another model and keeps the size when the new model lists it; a size it does not
+    /// list becomes its first one, or a size of the user's own where the model takes any.
+    pub fn set_model(&mut self, model: usize) {
+        let (w, h) = self.dimensions();
+        self.model = model.min(MODELS.len() - 1);
+        let model = self.model();
+        match model.sizes().iter().position(|size| *size == (w, h)) {
+            Some(size) => (self.size, self.custom) = (size, None),
+            None if model.fixed_sizes() => (self.size, self.custom) = (0, None),
+            None => (self.size, self.custom) = (0, self.custom.map(|_| (w, h))),
+        }
+        self.fit();
+    }
+
     /// Drops every pick the model does not take, so a request never carries one.
     pub fn fit(&mut self) {
         let model = self.model();
         self.model = self.model.min(MODELS.len() - 1);
-        self.size = self.size.min(SIZES.len() - 1);
+        self.size = self.size.min(model.sizes().len() - 1);
         self.count = self.count.min(COUNTS.len() - 1);
         self.level = self.level.filter(|i| *i < model.levels.len());
         self.style = self.style.filter(|i| model.styles.contains(i));
@@ -245,6 +350,9 @@ impl Options {
         self.enhance &= model.enhance;
         let limits = model.limits();
         // A size of the user's own is brought inside what the model takes.
+        if model.fixed_sizes() {
+            self.custom = None;
+        }
         self.custom = self.custom.map(|(w, h)| {
             let snap = |v: u32, max: u32| (v.clamp(limits.min, max) / limits.step * limits.step).max(limits.min.div_ceil(limits.step) * limits.step);
             (snap(w, limits.max_w), snap(h, limits.max_h))
@@ -265,7 +373,8 @@ impl Options {
 
     /// The width and height that go into the request.
     pub fn dimensions(&self) -> (u32, u32) {
-        self.custom.unwrap_or(SIZES[self.size.min(SIZES.len() - 1)])
+        let sizes = self.model().sizes();
+        self.custom.unwrap_or(sizes[self.size.min(sizes.len() - 1)])
     }
 
     /// The strengths a reference of `kind` can have with the picked model; `None` when the
@@ -546,7 +655,15 @@ mod tests {
             assert!(model.styles.iter().all(|i| *i < STYLES.len()), "{}", model.id);
             assert_eq!(model.level.is_empty(), model.levels.is_empty(), "{}", model.id);
             assert_eq!(model_index(model.id).map(|i| MODELS[i].label), Some(model.label));
+            // Every listed size is one the model takes.
+            let limits = model.limits();
+            assert!(model.sizes().iter().all(|(w, h)| *w >= limits.min && *h >= limits.min && *w <= limits.max_w && *h <= limits.max_h && w % limits.step == 0 && h % limits.step == 0), "{}", model.id);
         }
+        // No style id or name is listed twice, and Concept Art offers the eight styles of the API.
+        for (i, (name, id)) in STYLES.iter().enumerate() {
+            assert!(STYLES[..i].iter().all(|(n, d)| n != name && d != id), "{name}");
+        }
+        assert_eq!(MODELS[model_index("concept-art").unwrap()].styles.len(), 8);
         assert!(SIZES.iter().all(|(w, h)| w % 16 == 0 && h % 16 == 0));
     }
 
@@ -573,6 +690,28 @@ mod tests {
         assert_eq!(progress(200, br#"{"generations_by_pk":{"status":"FAILED"}}"#).unwrap_err(), "Leonardo could not make this picture and gave no reason (its content filter, or the settings picked for this model).");
         assert_eq!(result_url("abc-1"), "https://cloud.leonardo.ai/api/rest/v1/generations/abc-1");
         assert!(run(&Options::default(), "x", &Credentials::memory()).unwrap_err().starts_with("No API key for Leonardo"));
+    }
+
+    #[test]
+    fn a_model_with_listed_sizes_sends_only_one_of_them() {
+        let banana = model_index("nano-banana-2").unwrap();
+        let mut options = Options { model: model_index("concept-art").unwrap(), size: 1, custom: Some((1000, 1000)), seed: Some(5), ..Options::default() };
+        // A size the new model does not list becomes its first one, and no size of one's own stays.
+        options.set_model(banana);
+        assert_eq!((options.size, options.custom, options.dimensions()), (0, None, (1024, 1024)));
+        options.size = 99;
+        let body: Value = serde_json::from_str(&create(&options, "a lamp", "k").body).unwrap();
+        assert_eq!((body["model"].as_str(), &body["parameters"]["width"], &body["parameters"]["height"], &body["parameters"]["seed"]), (Some("nano-banana-2"), &json!(6336), &json!(2688), &json!(5)));
+        // A size both models list is kept.
+        options.size = 0;
+        options.set_model(model_index("bfl/flux-3-image").unwrap());
+        assert_eq!((options.dimensions(), options.seed), ((1024, 1024), None));
+        options.set_model(0);
+        assert_eq!((options.size, options.dimensions()), (0, SIZES[0]));
+        for id in ["gemini-2.5-flash-image", "nano-banana-2-lite", "nano-banana-2", "google/nano-banana-2.1", "gemini-image-2", "bfl/flux-3-image"] {
+            let model = &MODELS[model_index(id).unwrap()];
+            assert!(model.fixed_sizes() && model.sizes()[0] == (1024, 1024), "{id}");
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::document;
 use crate::media;
 use crate::model::{self, Mesh};
 use crate::telegram::{self, Call};
-use crate::store::{Action, Block, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Tag, Task};
+use crate::store::{Action, Block, BlockSort, BlockVersion, Document, Kind, Linked, Proposal, Section, Store, Tag, Task};
 use crate::workspace::{self, Delete, MAX_IMAGE_BYTES, MAX_MODEL_BYTES, Root};
 
 /// One visible line of the project tree.
@@ -457,7 +457,8 @@ impl GenJob {
         leonardo.negative = self.negative.text.trim().chars().take(1000).collect();
         leonardo.seed = self.seed.text.trim().parse().ok();
         if leonardo.custom.is_some() {
-            let (w, h) = crate::leonardo::SIZES[leonardo.size.min(crate::leonardo::SIZES.len() - 1)];
+            let sizes = leonardo.model().sizes();
+            let (w, h) = sizes[leonardo.size.min(sizes.len() - 1)];
             let side = |edit: &TextEdit, or: u32| edit.text.trim().parse().unwrap_or(or);
             leonardo.custom = Some((side(&self.width, w), side(&self.height, h)));
         }
@@ -1908,6 +1909,13 @@ impl State {
                 }
             }
         }
+        // The list of blocks in the order picked.
+        let (by, descending) = self.block_sort();
+        let by_time = match (&self.store, by) {
+            (Some(store), BlockSort::Created | BlockSort::Edited) => store.block_ids_by_time(by == BlockSort::Edited).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        crate::store::sort_blocks(&mut blocks, by, descending, &by_time);
         // Cards: the blocks of a card category, each with the pictures attached to it.
         let mut cards = Vec::new();
         if let Some(store) = &self.store {
@@ -2054,6 +2062,20 @@ impl State {
     }
 
     /// Orders the gallery by `sort`; the same order again turns it around.
+    /// What the list of blocks is ordered by, and whether the order is turned around.
+    pub fn block_sort(&self) -> (BlockSort, bool) {
+        BlockSort::from_setting(&self.settings.block_order)
+    }
+
+    /// Orders the list of blocks by `sort`; a second press turns the order around. Only the
+    /// list changes: blocks, documents and exports stay as they are.
+    pub fn set_block_sort(&mut self, sort: BlockSort) {
+        let (by, descending) = self.block_sort();
+        self.settings.block_order = sort.to_setting(by == sort && !descending);
+        self.persist_settings();
+        self.reload_records();
+    }
+
     pub fn set_media_sort(&mut self, sort: media::Sort) {
         self.media_desc = self.media_sort == sort && !self.media_desc;
         self.media_sort = sort;
@@ -3814,7 +3836,7 @@ impl State {
     /// from the listed one.
     pub fn gen_custom_size(&mut self) {
         self.gen_set(|job| {
-            if job.leonardo.custom.take().is_none() {
+            if job.leonardo.custom.take().is_none() && !job.leonardo.model().fixed_sizes() {
                 let (w, h) = job.leonardo.dimensions();
                 job.leonardo.custom = Some((w, h));
                 if job.width.text.trim().is_empty() || job.height.text.trim().is_empty() {
