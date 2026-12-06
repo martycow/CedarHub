@@ -1553,6 +1553,62 @@ fn media_key_row(s: &State, t: &Theme, key: crate::app::MediaKey) -> El {
 }
 
 /// Settings: the Telegram bot's switch, token, state and the chat it is tied to.
+/// Settings: the MCP server other programs start (`cedarhub --mcp`). The server reads these
+/// choices from the settings file at every request.
+fn mcp_settings(s: &State, t: &Theme) -> El {
+    let switch = |key: &str, name: &str, on: bool| el().key(key.to_string()).role("switch").label(name.to_string()).checked(on).focusable(true)
+        .h(33.0).px(11.0).center().border(2.0, if on { t.muted } else { t.line_dim }).fill(if on { t.selected } else { t.bar })
+        .focus_ring(2.0, 2.0, t.focus)
+        .child(text(if on { "On" } else { "Off" }).font(t.body).color(if on { t.text } else { t.muted }));
+    let (on, propose) = (s.settings.mcp, s.settings.mcp_proposals);
+    let note = |words: &str| text(words.to_string()).font(t.body).color(t.muted).w_full().wrap_anywhere();
+    let hidden = s.settings.mcp_hidden();
+    let tools = crate::mcp::tool_names();
+    let group = |key: &str, read: bool| {
+        let mut chips = row().key(key.to_string()).role("group").label(if read { "Tools that only read" } else { "Tools that propose or ask" }).w_full().gap(6.0).flex_wrap();
+        for (name, _) in tools.iter().filter(|(_, r)| *r == read) {
+            let shown = !hidden.contains(name);
+            let pick = name.clone();
+            chips = chips.child(el().key(format!("mcp-tool:{name}")).role("switch").label(format!("The tool {name}")).checked(shown).focusable(true)
+                .h(27.0).px(8.0).center().border(2.0, if shown { t.muted } else { t.line_dim }).fill(if shown { t.selected } else { t.bar })
+                .focus_ring(2.0, 2.0, t.focus)
+                .child(text(name.clone()).font(t.small).color(if shown { t.text } else { t.muted }))
+                .on_press(move |s: &mut State| s.toggle_mcp_tool(&pick)));
+        }
+        chips
+    };
+    let mut out = col().w_full().gap(16.0)
+        .child(row().w_full().gap(11.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text("Server").font(t.body).color(t.text)))
+            .child(switch("mcp-toggle", "MCP server", on).on_press(|s: &mut State| s.toggle_mcp())))
+        .child(note(if on { "On: a client that starts the server gets the tools switched on below." } else { "Off: a client that starts the server gets no tools, and every call is refused." }).key("mcp-state"))
+        .child(row().w_full().gap(11.0).items_center()
+            .child(el().grow(1.0).min_w(0.0).child(text("Proposals and requests").font(t.body).color(t.text)))
+            .child(switch("mcp-proposals", "Proposals and requests through MCP", propose).on_press(|s: &mut State| s.toggle_mcp_proposals())))
+        .child(note(if propose { "On: a client may leave proposals for the Inbox and requests the Telegram bot asks about. Nothing is done before you apply or confirm it." } else { "Off: read-only, unless the client starts the server with --allow-proposals." }))
+        .child(col().w_full().gap(8.0)
+            .child(text(format!("Tools that only read ({})", tools.iter().filter(|(_, r)| *r).count())).font(t.body).color(t.text))
+            .child(group("mcp-tools-read", true)))
+        .child(col().w_full().gap(8.0)
+            .child(text(format!("Tools that propose or ask ({})", tools.iter().filter(|(_, r)| !*r).count())).font(t.body).color(t.text))
+            .child(group("mcp-tools-write", false)))
+        .child(note("A press switches a tool off or on. A client asks for the list when it connects: reconnect it after a change."));
+    out = match (s.mcp_command(), s.mcp_config()) {
+        (Some(command), Some(config)) => {
+            let copy = config.clone();
+            let line = command.clone();
+            out.child(col().w_full().gap(8.0)
+                .child(text("Connect a client to this project").font(t.body).color(t.text))
+                .child(text(command).key("mcp-command").font(t.small).color(t.muted).w_full().wrap_anywhere())
+                .child(row().w_full().gap(8.0).flex_wrap()
+                    .child(button(t, "mcp-copy-command", if s.mcp_copied == 1 { "Copied" } else { "Copy command" }, false, false).on_press_tx(move |s: &mut State, tx| { tx.copy(line.clone()); s.mcp_copied = 1; }))
+                    .child(button(t, "mcp-copy-config", if s.mcp_copied == 2 { "Copied" } else { "Copy JSON config" }, false, false).on_press_tx(move |s: &mut State, tx| { tx.copy(copy.clone()); s.mcp_copied = 2; }))))
+        }
+        _ => out.child(note("Choose a project folder to see the command a client starts the server with.")),
+    };
+    out
+}
+
 fn telegram_settings(s: &State, t: &Theme) -> El {
     use crate::app::BotState;
     let on = s.settings.telegram;
@@ -2245,7 +2301,8 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(card("settings-telegram", "Telegram bot", "Notes and news", telegram_settings(s, t))))
         .child(if narrow { col().w_full() } else { col().grow(1.0).min_w(0.0) }.gap(22.0)
             .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
-            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t))));
+            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t)))
+            .child(card("settings-mcp", "MCP server", "What AI clients may read and ask", mcp_settings(s, t))));
     // The cards can grow past the window, so they scroll between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(row().w_full().gap(16.0).items_end()

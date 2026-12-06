@@ -46,8 +46,8 @@ fn server_info() -> Value {
     json!({ "name": "cedarhub", "title": "CedarHub", "version": env!("CARGO_PKG_VERSION") })
 }
 
-/// The tools, in a fixed order. The first five only read; with `propose`, three more store
-/// proposals for the user.
+/// The tools, in a fixed order: those that only read, then, with `propose`, those that store a
+/// proposal or a request for the user.
 pub fn tools(propose: bool) -> Value {
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: Value| {
         json!({
@@ -77,6 +77,15 @@ pub fn tools(propose: bool) -> Value {
         tool("whats_next", "What to do next", "The three open tasks to take first: overdue ones, then what is in progress, then by priority and due date. Says why each is there.", json!({}), json!([])),
         tool("daily_summary", "Daily summary", "Today in the project: tasks done and added today, what is overdue or due within a week, what waits in the Inbox, and the three tasks to take next.", json!({}), json!([])),
         tool("search_project", "Search the project", "Finds the tasks, design blocks, design documents and text files that hold the words of a question, best match first, each with the line that matched. Read a hit with get_record or read_file.", json!({ "question": { "type": "string", "description": "A question or a few words." } }), json!(["question"])),
+        tool("search_media", "Search media files", "Lists the pictures, sounds, videos and 3D models of the project with their tags, stars and descriptions. Every word of the query must be in a file's name, description or tags; #tag is a tag spelled in full. With no query, every media file. At most 50 files, best rated first.",
+            json!({
+                "query": { "type": "string", "description": "Words and #tags. Every one must match." },
+                "kind": { "type": "string", "enum": ["image", "sound", "video", "model"], "description": "Only files of this kind." },
+                "min_stars": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Only files the user gave at least this many stars." },
+            }), json!([])),
+        tool("media_info", "About one media file", "What the user keeps about one picture, sound, video or model: its size, tags, stars (0 to 3), description and comments and, for a generated file, the prompt and the settings it was made with.", json!({ "path": { "type": "string", "description": "The file path relative to the project root." } }), json!(["path"])),
+        tool("list_tags", "List tags", "The tags in use: those on media files and those on tasks, each with how many files or tasks carry it.", json!({}), json!([])),
+        tool("list_proposals", "List waiting proposals", "The proposals that wait in the user's Inbox (from MCP clients, the Telegram bot and CedarHub's own AI): who sent each, what it would do, and its title. The user applies or rejects them in CedarHub.", json!({}), json!([])),
         tool("unity_status", "Unity project status", "What the Unity project inside the project folder holds, read from its files: editor version, asset counts, build scenes, packages, and what CedarHub has exported into Assets/CedarHub. It does not ask the running editor.", json!({}), json!([])),
     ]);
     if propose {
@@ -116,7 +125,7 @@ pub fn tools(propose: bool) -> Value {
 
 /// The day's summary of the project at `root`, as the `daily_summary` tool gives it.
 pub fn daily_summary(root: &Root) -> Result<String, String> {
-    Server { root: root.clone(), propose: false, client: Default::default() }.daily_summary()
+    Server { root: root.clone(), settings: None, propose: false, client: Default::default() }.daily_summary()
 }
 
 /// A tool failure the client's model can act on.
@@ -127,9 +136,36 @@ fn record_kind(name: &str) -> Option<Kind> {
         .into_iter().find(|(id, _)| *id == name).map(|(_, kind)| kind)
 }
 
+/// What the user set for the server in CedarHub's Settings. Read from `settings.toml` at every
+/// request, so a change there needs no restart of the client's server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// The server is switched off: it lists no tools and runs none.
+    pub off: bool,
+    /// Proposals and requests are allowed even without `--allow-proposals`.
+    pub propose: bool,
+    /// Tools the user switched off, by name.
+    pub hidden: Vec<String>,
+}
+
+impl Policy {
+    pub fn of(settings: &crate::settings::Settings) -> Policy {
+        Policy { off: !settings.mcp, propose: settings.mcp_proposals, hidden: settings.mcp_hidden() }
+    }
+}
+
+/// The names of every tool, with whether it only reads.
+pub fn tool_names() -> Vec<(String, bool)> {
+    tools(true).as_array().into_iter().flatten()
+        .map(|t| (t["name"].as_str().unwrap_or_default().to_string(), t["annotations"]["readOnlyHint"] == json!(true)))
+        .collect()
+}
+
 /// The server for one project root.
 pub struct Server {
     root: Root,
+    /// The settings file the user's choices are read from; `None` for the defaults.
+    settings: Option<std::path::PathBuf>,
     /// The propose tools exist only when the user started the server with them allowed.
     propose: bool,
     /// The client's own name from `initialize`, for the source of a proposal.
@@ -138,7 +174,153 @@ pub struct Server {
 
 impl Server {
     pub fn open(folder: &Path, propose: bool) -> Result<Server, String> {
-        Root::open(folder).map(|root| Server { root, propose, client: Default::default() }).map_err(|e| e.to_string())
+        Root::open(folder).map(|root| Server { root, settings: None, propose, client: Default::default() }).map_err(|e| e.to_string())
+    }
+
+    /// The same server, following the user's choices in the settings file at `path`.
+    pub fn with_settings(mut self, path: Option<std::path::PathBuf>) -> Server {
+        self.settings = path;
+        self
+    }
+
+    fn policy(&self) -> Policy {
+        self.settings.as_deref().map(|path| Policy::of(&crate::settings::Settings::load(path))).unwrap_or_default()
+    }
+
+    /// The tools this server offers now, after the user's choices.
+    fn offered(&self) -> Value {
+        let policy = self.policy();
+        if policy.off {
+            return json!([]);
+        }
+        let mut list = tools(self.propose || policy.propose);
+        list.as_array_mut().expect("a list").retain(|t| !policy.hidden.iter().any(|name| t["name"] == json!(name)));
+        list
+    }
+
+    /// One line a file of the gallery is listed by.
+    fn media_line(item: &crate::media::Item, stars: i64, tags: &[String], description: &str) -> String {
+        let mut line = format!("{} | {} | {}", crate::workspace::slashed(&item.rel), item.kind.label().trim_end_matches('s').to_lowercase(), crate::stats::size(item.bytes));
+        if stars > 0 {
+            line.push_str(&format!(" | {stars} of 3 stars"));
+        }
+        if !tags.is_empty() {
+            line.push_str(&format!(" | tags: {}", tags.join(", ")));
+        }
+        if let Some(first) = description.lines().next().filter(|l| !l.trim().is_empty()) {
+            line.push_str(&format!(" | {}", first.trim().chars().take(160).collect::<String>()));
+        }
+        line
+    }
+
+    fn search_media(&self, args: &Value) -> ToolResult {
+        let query = args.get("query").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+        let kind = match args.get("kind").and_then(Value::as_str) {
+            None => None,
+            Some(name) => Some([("image", crate::media::Kind::Image), ("sound", crate::media::Kind::Sound), ("video", crate::media::Kind::Video), ("model", crate::media::Kind::Model)]
+                .into_iter().find(|(id, _)| *id == name).map(|(_, k)| k).ok_or("kind must be one of: image, sound, video, model")?),
+        };
+        let min = args.get("min_stars").and_then(Value::as_i64).unwrap_or(0).clamp(0, crate::store::MAX_STARS);
+        // A project database older than the tags has none; the files are listed all the same.
+        let store = self.store().ok().flatten();
+        let mut tags: std::collections::BTreeMap<std::path::PathBuf, Vec<String>> = Default::default();
+        for (rel, tag) in store.as_ref().and_then(|s| s.tagged_files().ok()).unwrap_or_default() {
+            tags.entry(rel).or_default().push(tag);
+        }
+        let stars: std::collections::BTreeMap<_, _> = store.as_ref().and_then(|s| s.file_ratings().ok()).unwrap_or_default().into_iter().collect();
+        let (folders, partial) = crate::media::folders(&self.root);
+        let mut found = Vec::new();
+        for folder in folders.iter().filter(|f| f.items > 0) {
+            for item in crate::media::items(&self.root, &folder.rel) {
+                let rated = stars.get(&item.rel).copied().unwrap_or(0);
+                if kind.is_some_and(|k| k != item.kind) || rated < min {
+                    continue;
+                }
+                let mine = tags.get(&item.rel).cloned().unwrap_or_default();
+                // The description is read only when a word is not in the name or a tag.
+                let mut description = None;
+                let matches = query.split_whitespace().all(|word| match word.strip_prefix('#') {
+                    Some(tag) => mine.iter().any(|t| t.to_lowercase() == tag),
+                    None => item.name.to_lowercase().contains(word) || mine.iter().any(|t| t.to_lowercase().contains(word))
+                        || description.get_or_insert_with(|| store.as_ref().and_then(|s| s.file_meta(&item.rel).ok()).unwrap_or_default().description.to_lowercase()).contains(word),
+                });
+                if matches {
+                    found.push((rated, item, mine));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok("No media file matches.\n".to_string());
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.rel.cmp(&b.1.rel)));
+        let total = found.len();
+        let mut out: String = found.into_iter().take(50).map(|(rated, item, mine)| {
+            let description = store.as_ref().and_then(|s| s.file_meta(&item.rel).ok()).unwrap_or_default().description;
+            Server::media_line(&item, rated, &mine, &description) + "\n"
+        }).collect();
+        if total > 50 {
+            out.push_str(&format!("... and {} more. Narrow the query.\n", total - 50));
+        }
+        if partial {
+            out.push_str("The project has more folders than were looked into.\n");
+        }
+        Ok(out)
+    }
+
+    fn media_info(&self, args: &Value) -> ToolResult {
+        let path = args.get("path").and_then(Value::as_str).ok_or("path is required")?;
+        let rel = Server::visible(path)?;
+        let kind = crate::media::kind(path).ok_or(format!("{path} is not a picture, sound, video or model."))?;
+        let bytes = self.root.size(rel).ok_or(format!("No file at {path}. Use search_media or list_files."))?;
+        let mut out = format!("# {}\n\nKind: {}\nSize: {}\n", crate::workspace::slashed(rel), kind.label().trim_end_matches('s').to_lowercase(), crate::stats::size(bytes));
+        let Some(store) = self.store().ok().flatten() else { return Ok(out + "Nothing more is kept about it: the project has no CedarHub database.\n") };
+        let meta = store.file_meta(rel).unwrap_or_default();
+        let tags = store.file_tags(rel).unwrap_or_default();
+        out.push_str(&format!("Stars: {} of 3\nTags: {}\n", meta.rating, if tags.is_empty() { "none".to_string() } else { tags.join(", ") }));
+        if !meta.description.trim().is_empty() {
+            out.push_str(&format!("\nDescription:\n{}\n", meta.description.trim()));
+        }
+        if !meta.prompt.trim().is_empty() {
+            out.push_str(&format!("\nGenerated from the prompt:\n{}\n", meta.prompt.trim()));
+            if !meta.settings.trim().is_empty() {
+                out.push_str(&format!("Made with: {}\n", meta.settings.trim()));
+            }
+        }
+        let comments = store.file_comments(rel).unwrap_or_default();
+        if !comments.is_empty() {
+            out.push_str("\nComments:\n");
+            for c in comments {
+                out.push_str(&format!("- {} | {}\n", c.at, c.body.trim()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn list_tags(&self) -> ToolResult {
+        let Some(store) = self.store()? else { return Ok("No tags: the project has no CedarHub database.\n".to_string()) };
+        let media = store.file_tag_counts().unwrap_or_default();
+        let tasks: Vec<_> = store.tags().map_err(|e| e.to_string())?.into_iter().filter(|t| t.tasks > 0).collect();
+        let mut out = String::from("Media tags (use #tag in search_media):\n");
+        out.push_str(&if media.is_empty() { "none\n".to_string() } else { media.iter().map(|(name, n)| format!("- {name} | {n} files\n")).collect() });
+        out.push_str("\nTask tags:\n");
+        out.push_str(&if tasks.is_empty() { "none\n".to_string() } else { tasks.iter().map(|t| format!("- {} | {} tasks\n", t.name, t.tasks)).collect() });
+        Ok(out)
+    }
+
+    fn list_proposals(&self) -> ToolResult {
+        let Some(store) = self.store()? else { return Ok("Nothing waits: the project has no CedarHub database.\n".to_string()) };
+        let waiting = store.proposals().map_err(|e| e.to_string())?;
+        if waiting.is_empty() {
+            return Ok("Nothing waits in the Inbox.\n".to_string());
+        }
+        Ok(waiting.iter().map(|p| {
+            let what = match p.action {
+                Action::NewTask => "new task",
+                Action::NewBlock => "new block",
+                Action::EditBlock => "block edit",
+            };
+            format!("{} | {what} | {} | from {}\n", p.created_at, p.title, p.source)
+        }).collect())
     }
 
     /// Stores a proposal in the project's inbox. This is the only write the server can make.
@@ -497,12 +679,20 @@ impl Server {
 
     /// Runs one tool; `None` when there is no tool of that name.
     fn call(&self, name: &str, args: &Value, client: &str) -> Option<ToolResult> {
+        let policy = self.policy();
+        if policy.off {
+            return Some(Err("The user switched the CedarHub MCP server off in CedarHub's Settings. Nothing is served until they switch it on there.".to_string()));
+        }
+        if policy.hidden.iter().any(|hidden| hidden == name) && tool_names().iter().any(|(known, _)| known == name) {
+            return Some(Err(format!("The user switched the tool {name} off in CedarHub's Settings.")));
+        }
+        let propose = self.propose || policy.propose;
         Some(match name {
-            "propose_task" if self.propose => self.propose(Action::NewTask, args, client),
-            "propose_block" if self.propose => self.propose(Action::NewBlock, args, client),
-            "propose_block_edit" if self.propose => self.propose(Action::EditBlock, args, client),
-            "add_note" if self.propose => self.add_note(args, client),
-            "move_task" | "export_to_unity" | "generate_concept" | "generate_sound" | "generate_variations" if self.propose => self.request(name, args, client),
+            "propose_task" if propose => self.propose(Action::NewTask, args, client),
+            "propose_block" if propose => self.propose(Action::NewBlock, args, client),
+            "propose_block_edit" if propose => self.propose(Action::EditBlock, args, client),
+            "add_note" if propose => self.add_note(args, client),
+            "move_task" | "export_to_unity" | "generate_concept" | "generate_sound" | "generate_variations" if propose => self.request(name, args, client),
             "project_overview" => self.overview(),
             "list_records" => self.list_records(args),
             "get_record" => self.get_record(args),
@@ -512,6 +702,10 @@ impl Server {
             "daily_summary" => self.daily_summary(),
             "search_project" => self.search(args),
             "unity_status" => self.unity_status(),
+            "search_media" => self.search_media(args),
+            "media_info" => self.media_info(args),
+            "list_tags" => self.list_tags(),
+            "list_proposals" => self.list_proposals(),
             _ => return None,
         })
     }
@@ -547,7 +741,7 @@ impl Server {
             result["_meta"] = json!({ SERVER_KEY: server_info() });
             Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string())
         };
-        let instructions = format!("{INSTRUCTIONS}{}", if self.propose { PROPOSALS } else { "" });
+        let instructions = format!("{INSTRUCTIONS}{}", if self.propose || self.policy().propose { PROPOSALS } else { "" });
         let client_name = |v: Option<&Value>| v.and_then(|c| c.get("name")).and_then(Value::as_str).unwrap_or_default().to_string();
         match method {
             "server/discover" => complete(json!({
@@ -569,7 +763,7 @@ impl Server {
                 }))
             }
             "ping" => complete(json!({})),
-            "tools/list" => complete(json!({ "tools": tools(self.propose), "ttlMs": 3_600_000, "cacheScope": "private" })),
+            "tools/list" => complete(json!({ "tools": self.offered(), "ttlMs": 60_000, "cacheScope": "private" })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -589,7 +783,7 @@ impl Server {
 
 /// Serves `folder` on stdin / stdout until stdin closes. Only protocol messages go to stdout.
 pub fn serve(folder: &Path, propose: bool) -> io::Result<()> {
-    let server = Server::open(folder, propose).map_err(io::Error::other)?;
+    let server = Server::open(folder, propose).map_err(io::Error::other)?.with_settings(crate::settings::default_path());
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -681,7 +875,7 @@ mod tests {
         let v = ask(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let tools = v["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["project_overview", "list_records", "get_record", "list_files", "read_file", "whats_next", "daily_summary", "search_project", "unity_status"]);
+        assert_eq!(names, ["project_overview", "list_records", "get_record", "list_files", "read_file", "whats_next", "daily_summary", "search_project", "search_media", "media_info", "list_tags", "list_proposals", "unity_status"]);
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], true, "{}", tool["name"]);
             assert_eq!(tool["inputSchema"]["type"], "object");
@@ -797,11 +991,11 @@ mod tests {
         let server = Server::open(&dir, true).unwrap();
         let v = ask(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 22);
         for (i, tool) in tools.iter().enumerate() {
             let name = tool["name"].as_str().unwrap();
-            // The nine reading tools come first; the rest store a proposal or a request.
-            assert_eq!(tool["annotations"]["readOnlyHint"], i < 9, "{name}");
+            // The thirteen reading tools come first; the rest store a proposal or a request.
+            assert_eq!(tool["annotations"]["readOnlyHint"], i < 13, "{name}");
             assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
         }
         ask(&server, json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "probe", "version": "1" } } }));
@@ -867,5 +1061,87 @@ mod tests {
         let note = &store.proposals().unwrap()[0];
         assert_eq!((note.action, note.title.as_str(), note.body_md.as_str()), (Action::NewBlock, "Note: Fog idea", "Fog rolls in at dusk."));
         assert_eq!(store.blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn media_tools_give_tags_stars_descriptions_and_what_waits() {
+        let (tmp, server, ..) = project();
+        let dir = tmp.path().join("project");
+        fs::create_dir_all(dir.join("art")).unwrap();
+        for name in ["art/dock.png", "art/gate.png", "art/wind.wav"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let root = Root::open(&dir).unwrap();
+        let store = Store::create(&root).unwrap();
+        let dock = Path::new("art/dock.png");
+        store.tag_file(dock, "night").unwrap();
+        store.tag_file(Path::new("art/wind.wav"), "Night").unwrap();
+        store.set_file_rating(dock, 3).unwrap();
+        store.set_file_description(dock, "The north dock in fog").unwrap();
+        store.set_file_generation(dock, "A dock, pixel art", "Leonardo, Phoenix").unwrap();
+        store.add_file_comment(dock, "Too dark").unwrap();
+        store.add_proposal("Claude Code", Action::NewTask, None, "Record rain", "", "why").unwrap();
+        drop(store);
+
+        let (all, failed) = call(&server, "search_media", json!({}));
+        assert!(!failed);
+        assert_eq!(all.lines().count(), 3);
+        assert!(all.starts_with("art/dock.png | image | 1 B | 3 of 3 stars | tags: night | The north dock in fog"), "{all}");
+        assert_eq!(call(&server, "search_media", json!({ "query": "#night", "kind": "sound" })).0.lines().count(), 1);
+        assert!(call(&server, "search_media", json!({ "query": "fog DOCK" })).0.starts_with("art/dock.png"));
+        assert!(call(&server, "search_media", json!({ "min_stars": 1 })).0.lines().count() == 1);
+        assert!(call(&server, "search_media", json!({ "query": "#nigh" })).0.starts_with("No media file"));
+        assert!(call(&server, "search_media", json!({ "kind": "song" })).1);
+
+        let (info, failed) = call(&server, "media_info", json!({ "path": "art/dock.png" }));
+        assert!(!failed);
+        for part in ["Stars: 3 of 3", "Tags: night", "The north dock in fog", "A dock, pixel art", "Made with: Leonardo, Phoenix", "Too dark"] {
+            assert!(info.contains(part), "{part} in {info}");
+        }
+        assert!(call(&server, "media_info", json!({ "path": "notes/relay.md" })).1);
+        assert!(call(&server, "media_info", json!({ "path": ".cedarhub/x.png" })).1);
+        assert!(call(&server, "media_info", json!({ "path": "../secret.png" })).1);
+
+        let (tags, _) = call(&server, "list_tags", json!({}));
+        assert!(tags.contains("- night | 2 files"), "{tags}");
+        let (waiting, _) = call(&server, "list_proposals", json!({}));
+        assert!(waiting.contains("new task | Record rain | from Claude Code"), "{waiting}");
+        assert_eq!(fs::read(dir.join("art/dock.png")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn the_settings_switch_the_server_and_single_tools_off() {
+        let (tmp, server, ..) = project();
+        let path = tmp.path().join("settings.toml");
+        let server = server.with_settings(Some(path.clone()));
+        let names = |server: &Server| -> Vec<String> {
+            let v = ask(server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+            v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        // No file: everything that reads, nothing that proposes.
+        let read = tool_names().iter().filter(|(_, read)| *read).count();
+        assert_eq!(read, 13);
+        assert_eq!(names(&server).len(), read);
+        // One tool off: not listed, and refused by name.
+        fs::write(&path, "mcp_off = \"read_file,nonsense\"\n").unwrap();
+        assert!(!names(&server).contains(&"read_file".to_string()) && names(&server).len() == read - 1);
+        let (why, failed) = call(&server, "read_file", json!({ "path": "notes/relay.md" }));
+        assert!(failed && why.contains("switched the tool read_file off"), "{why}");
+        assert!(!call(&server, "list_files", json!({})).1);
+        // Proposals from the settings, without the flag.
+
+        fs::write(&path, "mcp_proposals = \"on\"\n").unwrap();
+        assert_eq!(names(&server).len(), tool_names().len());
+        let (said, failed) = call(&server, "propose_task", json!({ "title": "Record rain" }));
+        assert!(!failed && said.contains("stored"), "{said}");
+        // Off: no tools, every call refused, nothing more stored.
+        fs::write(&path, "mcp = \"off\"\nmcp_proposals = \"on\"\n").unwrap();
+        assert!(names(&server).is_empty());
+        for (tool, args) in [("project_overview", json!({})), ("propose_task", json!({ "title": "Second" }))] {
+            let (why, failed) = call(&server, tool, args);
+            assert!(failed && why.contains("switched the CedarHub MCP server off"), "{why}");
+        }
+        let store = Store::open_read_only(&Root::open(&tmp.path().join("project")).unwrap()).unwrap().unwrap();
+        assert_eq!(store.proposals().unwrap().len(), 1);
     }
 }

@@ -3701,3 +3701,48 @@ fn a_generated_picture_keeps_its_prompt_and_settings() {
     store.rename_path(Path::new("generated/a-lamp-in-fog.png"), Path::new("art/lamp.png")).unwrap();
     assert_eq!(store.file_meta(Path::new("art/lamp.png")).unwrap().prompt, "A lamp in fog");
 }
+
+#[test]
+fn settings_manage_the_mcp_server() {
+    let mut f = fixture();
+    f.click("settings");
+    assert!(f.rt.find("settings-mcp").is_some());
+    // The card stands below the fold of the test window, so its switches are pressed by name.
+    let press = |f: &mut Fixture, key: &str| {
+        assert!(f.rt.find(key).is_some(), "no {key}");
+        let key = key.to_string();
+        f.rt.update(move |s, _| match key.as_str() {
+            "mcp-toggle" => s.toggle_mcp(),
+            "mcp-proposals" => s.toggle_mcp_proposals(),
+            "mcp-copy-config" => s.mcp_copied = 2,
+            tool => s.toggle_mcp_tool(tool.trim_start_matches("mcp-tool:")),
+        });
+        f.rt.frame(0.0);
+    };
+    // The command names this project and asks for no flag.
+    let command = f.rt.state.mcp_command().unwrap();
+    assert!(command.contains(" --mcp ") && command.ends_with(&f.root().to_string_lossy().to_string()) || command.ends_with('"'), "{command}");
+    let config: serde_json::Value = serde_json::from_str(&f.rt.state.mcp_config().unwrap()).unwrap();
+    assert_eq!(config["mcpServers"]["cedarhub"]["args"][0], "--mcp");
+    press(&mut f, "mcp-copy-config");
+    assert_eq!(f.rt.state.mcp_copied, 2);
+
+    // Nothing is written while the choices are the usual ones.
+    let saved = |f: &Fixture| fs::read_to_string(f.settings()).unwrap_or_default();
+    assert!(!saved(&f).contains("mcp"));
+    press(&mut f, "mcp-tool:read_file");
+    press(&mut f, "mcp-tool:generate_sound");
+    assert!(saved(&f).contains("mcp_off = \"generate_sound,read_file\""), "{}", saved(&f));
+    press(&mut f, "mcp-proposals");
+    press(&mut f, "mcp-toggle");
+    assert!(saved(&f).contains("mcp = \"off\"") && saved(&f).contains("mcp_proposals = \"on\""));
+    // The server reads the same file.
+    let policy = cedarhub::mcp::Policy::of(&Settings::load(&f.settings()));
+    assert!(policy.off && policy.propose && policy.hidden == ["generate_sound", "read_file"]);
+    // And back.
+    press(&mut f, "mcp-toggle");
+    press(&mut f, "mcp-proposals");
+    press(&mut f, "mcp-tool:read_file");
+    press(&mut f, "mcp-tool:generate_sound");
+    assert!(!saved(&f).contains("mcp"), "{}", saved(&f));
+}

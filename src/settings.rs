@@ -116,6 +116,13 @@ pub struct Settings {
     pub gen_dir: String,
     /// The size of the gallery's tiles: `s`, `l`, or empty for the middle one.
     pub media_tile: String,
+    /// The MCP server (`cedarhub --mcp`) serves its tools. `mcp = "off"` switches it off.
+    pub mcp: bool,
+    /// Proposals and requests are allowed even when the server was started without
+    /// `--allow-proposals`. Off unless the user switches it on.
+    pub mcp_proposals: bool,
+    /// The MCP tools the user switched off: names joined by commas.
+    pub mcp_off: String,
     /// The skin's id (see `ui::theme::SKINS`); empty for the default one.
     pub skin: String,
     /// The colours of the skin the user made: 22 `#RRGGBB` joined by commas, in the order of
@@ -158,6 +165,9 @@ impl Default for Settings {
             block_order: String::new(),
             gen_dir: String::new(),
             media_tile: String::new(),
+            mcp: true,
+            mcp_proposals: false,
+            mcp_off: String::new(),
             update_check: true,
         }
     }
@@ -243,6 +253,9 @@ impl Settings {
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
                 "skin" => s.skin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect(),
                 "update_check" => s.update_check = value != "off",
+                "mcp" => s.mcp = value != "off",
+                "mcp_proposals" => s.mcp_proposals = value == "on",
+                "mcp_off" => s.mcp_off = value.chars().filter(|c| c.is_ascii_lowercase() || matches!(c, '_' | ',')).take(1024).collect(),
                 "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
                 key => {
@@ -255,6 +268,11 @@ impl Settings {
         s
     }
 
+    /// The MCP tools the user switched off.
+    pub fn mcp_hidden(&self) -> Vec<String> {
+        self.mcp_off.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect()
+    }
+
     /// Loads `path`; a missing or unreadable file gives the defaults.
     pub fn load(path: &Path) -> Settings {
         fs::read_to_string(path).map(|t| Settings::parse(&t)).unwrap_or_default()
@@ -265,7 +283,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "gen_dir" | "media_tile")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -324,6 +342,15 @@ impl Settings {
         }
         if !self.update_check {
             lines.push("update_check = \"off\"".to_string());
+        }
+        if !self.mcp {
+            lines.push("mcp = \"off\"".to_string());
+        }
+        if self.mcp_proposals {
+            lines.push("mcp_proposals = \"on\"".to_string());
+        }
+        if !self.mcp_off.is_empty() {
+            lines.push(format!("mcp_off = {}", quote(&self.mcp_off)));
         }
         if self.telegram {
             lines.push("telegram = \"on\"".to_string());

@@ -868,6 +868,9 @@ pub struct State {
     /// files without stars, `Some(n)` those with at least `n`.
     pub media_ratings: HashMap<PathBuf, i64>,
     pub media_stars: Option<i64>,
+    /// Settings: which MCP text was copied last (1 the command, 2 the client entry), so its
+    /// button says so.
+    pub mcp_copied: u8,
     /// Gallery: what is searched for, the files found in the whole project (`None` while the
     /// folder is shown) and every file tag in use with its count.
     pub media_query: TextEdit,
@@ -1082,6 +1085,7 @@ impl State {
             asset_created: String::new(),
             media_ratings: HashMap::new(),
             media_stars: None,
+            mcp_copied: 0,
             file_tag_edit: TextEdit::new(""),
             media_query: TextEdit::new(""),
             media_found: None,
@@ -3972,6 +3976,7 @@ impl State {
     pub fn close_settings(&mut self) {
         self.palette_keep();
         self.palette_armed = None;
+        self.mcp_copied = 0;
         self.commit_ai_fields();
         self.key_edit = TextEdit::new("").secure();
         self.settings_open = false;
@@ -4650,6 +4655,49 @@ impl State {
         self.settings.telegram = !self.settings.telegram;
         self.persist_settings();
         self.tg_restart();
+    }
+
+    /// Settings: the MCP server serves its tools, or none. The server reads the choice itself.
+    pub fn toggle_mcp(&mut self) {
+        self.settings.mcp = !self.settings.mcp;
+        self.persist_settings();
+    }
+
+    /// Settings: proposals and requests through MCP without the `--allow-proposals` flag.
+    pub fn toggle_mcp_proposals(&mut self) {
+        self.settings.mcp_proposals = !self.settings.mcp_proposals;
+        self.persist_settings();
+    }
+
+    /// Settings: switches one MCP tool off or on again.
+    pub fn toggle_mcp_tool(&mut self, name: &str) {
+        let mut hidden = self.settings.mcp_hidden();
+        match hidden.iter().position(|h| h == name) {
+            Some(at) => drop(hidden.remove(at)),
+            None => hidden.push(name.to_string()),
+        }
+        hidden.sort();
+        self.settings.mcp_off = hidden.join(",");
+        self.persist_settings();
+    }
+
+    /// The program and arguments an MCP client starts the server with, for the open project.
+    fn mcp_start(&self) -> Option<(String, String)> {
+        let root = self.root.as_ref()?;
+        let exe = std::env::current_exe().ok()?;
+        Some((exe.to_string_lossy().into_owned(), root.path().to_string_lossy().into_owned()))
+    }
+
+    /// Settings: the command line that starts the MCP server for the open project.
+    pub fn mcp_command(&self) -> Option<String> {
+        let quoted = |s: &str| if s.contains([' ', '"', '\'']) { format!("\"{}\"", s.replace('"', "\\\"")) } else { s.to_string() };
+        self.mcp_start().map(|(exe, folder)| format!("{} --mcp {}", quoted(&exe), quoted(&folder)))
+    }
+
+    /// Settings: the entry for an MCP client's configuration file.
+    pub fn mcp_config(&self) -> Option<String> {
+        let (exe, folder) = self.mcp_start()?;
+        serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "cedarhub": { "command": exe, "args": ["--mcp", folder] } } })).ok()
     }
 
     /// Settings: forgets the chat the bot is tied to. A new code is needed to tie one again.
