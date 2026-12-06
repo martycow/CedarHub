@@ -5,7 +5,7 @@
 //! is part of the request address only; it is never logged, stored in a file or put into an
 //! error message.
 
-use rune::credentials::Credentials;
+use crate::keys::Credentials;
 use serde_json::{Value, json};
 
 use crate::ai::Http;

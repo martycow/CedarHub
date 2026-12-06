@@ -3,7 +3,7 @@
 //! the style names come from Leonardo's published API definition (read 2026-12-04, checked
 //! again 2026-12-05).
 
-use rune::credentials::Credentials;
+use crate::keys::Credentials;
 use serde_json::{Value, json};
 
 use crate::ai::Http;

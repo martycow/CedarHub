@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use rune::credentials::Credentials;
+use crate::keys::Credentials;
 use serde_json::{Value, json};
 
 /// Where LM Studio's local server listens unless the user changed it.

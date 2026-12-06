@@ -61,6 +61,71 @@ pub fn skin(id: &str) -> &'static Skin {
     SKINS.iter().find(|s| s.id == id).unwrap_or(&SKINS[0])
 }
 
+/// The id of the one skin the user makes: its colours are in the settings, not in [`SKINS`].
+pub const CUSTOM: &str = "custom";
+
+/// What each of a skin's 22 colours is for, in the order of [`Skin::colors`].
+pub const NAMES: [&str; 22] = [
+    "Window", "Bars", "Bar line", "Panel", "Line", "Dim line", "Text", "Muted text", "Titles", "Paper", "Ink",
+    "Muted ink", "Paper line", "Paper inset", "Accent", "Bright accent", "Focus", "Selected", "Folder", "Folder shade", "Ridge 1", "Ridge 2",
+];
+
+/// `text` as `#RRGGBB` in capitals when it is such a colour (the `#` may be left out).
+pub fn valid_hex(text: &str) -> Option<String> {
+    let digits = text.trim().trim_start_matches('#');
+    (digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("#{}", digits.to_ascii_uppercase()))
+}
+
+/// The 22 colours of a palette written as `#RRGGBB` joined by commas; `None` when it is not one.
+pub fn parse_palette(text: &str) -> Option<[String; 22]> {
+    let colors: Vec<String> = text.split(',').map(valid_hex).collect::<Option<_>>()?;
+    colors.try_into().ok()
+}
+
+/// How far apart two colours are in lightness, as WCAG counts it (1 to 21).
+pub fn contrast(a: &str, b: &str) -> f32 {
+    let lum = |hex: &str| {
+        let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+        let ch = |shift: u32| {
+            let c = ((v >> shift) & 0xff) as f32 / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Where a palette's text would be hard to read: every pair of colours that stands closer
+/// than the built-in skins allow, as "Text on Panel: 3.1 (needs 7)". Empty for a good palette.
+pub fn issues(c: &[&str; 22]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut need = |front: usize, back: usize, least: f32| {
+        let got = contrast(c[front], c[back]);
+        if got < least {
+            out.push(format!("{} on {}: {got:.1} (needs {least})", NAMES[front], NAMES[back]));
+        }
+    };
+    // Text on the dark frame, on every surface it stands on: window, bars, panel, selected.
+    for surface in [0, 1, 3, 17] {
+        need(6, surface, 7.0);
+        need(7, surface, 4.5);
+        need(8, surface, 4.5);
+        need(15, surface, 3.0);
+        need(16, surface, 3.0);
+    }
+    need(5, 0, 1.8);
+    // Text on paper and on its insets.
+    for surface in [9, 13] {
+        need(10, surface, 7.0);
+        need(11, surface, 4.5);
+        need(14, surface, 4.0);
+    }
+    // Paper-coloured text on a primary button.
+    need(9, 14, 4.0);
+    out
+}
+
 pub struct Theme {
     /// The window scale the text styles were snapped for.
     pub scale: f32,
@@ -104,11 +169,24 @@ pub struct Theme {
 impl Theme {
     /// The tokens of the skin `skin_id` (an unknown id gives the first skin).
     pub fn new(scale: f32, skin_id: &str) -> Theme {
+        Theme::with(scale, &skin(skin_id).colors)
+    }
+
+    /// The tokens of the skin the settings name: the user's own colours for [`CUSTOM`] (when
+    /// `custom` holds a whole palette), else the built-in skin.
+    pub fn of(scale: f32, skin_id: &str, custom: &str) -> Theme {
+        match parse_palette(custom).filter(|_| skin_id == CUSTOM) {
+            Some(own) => Theme::with(scale, &own.each_ref().map(String::as_str)),
+            None => Theme::new(scale, skin_id),
+        }
+    }
+
+    /// The tokens of a palette of 22 `#RRGGBB` colours.
+    pub fn with(scale: f32, p: &[&str; 22]) -> Theme {
         let style = |pt: f32, lh: f32| {
             let size = snap_size(pt, scale);
             TextStyle::new(size, 400.0).family(Family::Named(FAMILY)).lh(lh.max(size.ceil()))
         };
-        let p = &skin(skin_id).colors;
         let c = |i: usize| hex(p[i]);
         Theme {
             scale,
@@ -163,21 +241,7 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
-    use super::{SKINS, snap_size};
-
-    /// How far apart two colours are in lightness, as WCAG counts it (1 to 21).
-    fn contrast(a: &str, b: &str) -> f32 {
-        let lum = |hex: &str| {
-            let v = u32::from_str_radix(&hex[1..], 16).unwrap();
-            let ch = |shift: u32| {
-                let c = ((v >> shift) & 0xff) as f32 / 255.0;
-                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
+    use super::*;
 
     #[test]
     fn every_skin_keeps_its_text_readable() {
@@ -185,27 +249,27 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), SKINS.len());
         for skin in &SKINS {
-            let c = skin.colors;
-            let (bg, bar, panel, line_dim, text, muted, title, paper, ink, ink_muted, inset, accent, accent_hi, focus, selected) =
-                (c[0], c[1], c[3], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[13], c[14], c[15], c[16], c[17]);
-            // Text on the dark frame, on every surface it stands on.
-            for surface in [bg, bar, panel, selected] {
-                assert!(contrast(text, surface) >= 7.0, "{}: text on {surface}", skin.id);
-                assert!(contrast(muted, surface) >= 4.5, "{}: muted on {surface}", skin.id);
-                assert!(contrast(title, surface) >= 4.5, "{}: title on {surface}", skin.id);
-                assert!(contrast(accent_hi, surface) >= 3.0, "{}: accent on {surface}", skin.id);
-                assert!(contrast(focus, surface) >= 3.0, "{}: focus on {surface}", skin.id);
-            }
-            assert!(contrast(line_dim, bg) >= 1.8, "{}: dim lines show", skin.id);
-            // Text on paper.
-            for surface in [paper, inset] {
-                assert!(contrast(ink, surface) >= 7.0, "{}: ink on {surface}", skin.id);
-                assert!(contrast(ink_muted, surface) >= 4.5, "{}: muted ink on {surface}", skin.id);
-                assert!(contrast(accent, surface) >= 4.0, "{}: accent on {surface}", skin.id);
-            }
-            // Paper-coloured text on a primary button.
-            assert!(contrast(paper, accent) >= 4.0, "{}: text on the accent", skin.id);
+            assert_eq!(issues(&skin.colors), Vec::<String>::new(), "{}", skin.id);
+            assert!(skin.id != CUSTOM);
         }
+    }
+
+    #[test]
+    fn a_palette_of_ones_own_is_read_and_checked() {
+        let text = SKINS[1].colors.join(",");
+        let own = parse_palette(&text).unwrap();
+        assert_eq!(own[0], SKINS[1].colors[0]);
+        assert!(Theme::of(2.0, CUSTOM, &text).bg == Theme::new(2.0, "starport").bg);
+        // Not a whole palette, or another skin picked: the built-in colours.
+        assert!(Theme::of(2.0, CUSTOM, "#112233,#445566").bg == Theme::new(2.0, "").bg);
+        assert!(Theme::of(2.0, "reef", &text).bg == Theme::new(2.0, "reef").bg);
+        assert_eq!(valid_hex("a1b2c3").as_deref(), Some("#A1B2C3"));
+        assert_eq!(valid_hex("#12345"), None);
+        assert_eq!(valid_hex("#12345G"), None);
+        // Text in the colour of its surface is named.
+        let mut flat = SKINS[0].colors;
+        flat[6] = flat[3];
+        assert!(issues(&flat).iter().any(|i| i.starts_with("Text on Panel")));
     }
 
     #[test]

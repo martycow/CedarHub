@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rune::credentials::Credentials;
+use crate::keys::Credentials;
 use rune::{FileDialogOptions, FontSmoothing, Image, ImageCache, Latest, Pixels, Player, PlayerState, TextEdit, Tx, Waker};
 
 use crate::ai::{self, Ask, KeyOp, KeyState, Mode, Provider};
@@ -154,6 +154,18 @@ impl AssetKind {
     }
 }
 
+/// The "ghost" of a dragged file or card: a small copy that follows the pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ghost {
+    pub label: String,
+    /// The picture whose thumbnail the ghost shows (a gallery tile).
+    pub thumb: Option<PathBuf>,
+    /// A file (the ghost shows the file icon) and not a task card.
+    pub file: bool,
+    /// How many more files move with it.
+    pub more: usize,
+}
+
 /// A 3D model in the viewer: its triangles, how it is turned and the picture drawn from that.
 pub struct ModelView {
     pub mesh: Mesh,
@@ -270,6 +282,8 @@ pub enum Prompt {
     ToBlender(PathBuf),
     /// Waits for a pick of the folder this file moves into.
     MoveTo(PathBuf),
+    /// Waits for a pick of the folder generated files are saved into.
+    SaveInto,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
 }
@@ -445,6 +459,8 @@ pub struct GenJob {
     pub cards_asked: Vec<String>,
     pub cards_written: Vec<String>,
     pub cast_text: String,
+    /// The prompt as it went on the last Send and the settings in a line: kept with a saved result.
+    pub record: (String, String),
     pub stage: GenStage,
     pub results: Vec<GenResult>,
     /// The result on show, when several pictures came back.
@@ -772,6 +788,8 @@ pub struct State {
     pub drop_status: Option<&'static str>,
     /// Where the pointer is during the drag, in window points.
     pub drag_at: Option<[f32; 2]>,
+    /// What follows the pointer while something is dragged.
+    pub ghost: Option<Ghost>,
     /// The AI chat: its turns (kept in memory only), the message being typed, whether the open
     /// item goes along, and the request on its way.
     pub chat: Vec<ChatTurn>,
@@ -800,6 +818,8 @@ pub struct State {
     pub gen_job: Option<GenJob>,
     /// The media files of `generated/`, newest first, read when the Generate tab opens.
     pub generated: Vec<media::Item>,
+    /// How many of them the list shows; More adds a page.
+    pub generated_shown: usize,
     /// The game's page, once the game's folder was pressed; its pictures, decoded small; the
     /// timer of their turns; and whether the last poll moved them (so the change is animated).
     pub game_page: Option<GamePage>,
@@ -829,6 +849,35 @@ pub struct State {
     pub game_dirs: Vec<PathBuf>,
     /// Gallery: the open file is shown inside Media, with Back.
     pub media_view: bool,
+    /// Settings: the 22 colour fields of the user's own skin, and the built-in skin a second
+    /// press would copy over it.
+    pub palette_edits: Vec<TextEdit>,
+    pub palette_armed: Option<&'static str>,
+    /// The tags of the open picture, sound, video or model, and the field a new one is typed in.
+    pub asset_tags: Vec<String>,
+    pub file_tag_edit: TextEdit,
+    /// What the project database keeps about the open file: stars, description, generation
+    /// record; the description as it is being typed; the comments and the field for a new
+    /// one; and when the file was made, as local text.
+    pub asset_meta: crate::store::FileMeta,
+    pub asset_desc: TextEdit,
+    pub asset_comments: Vec<crate::store::FileComment>,
+    pub comment_edit: TextEdit,
+    pub asset_created: String,
+    /// Gallery: the stars of every rated file, and the stars filter: `Some(0)` shows the
+    /// files without stars, `Some(n)` those with at least `n`.
+    pub media_ratings: HashMap<PathBuf, i64>,
+    pub media_stars: Option<i64>,
+    /// Gallery: what is searched for, the files found in the whole project (`None` while the
+    /// folder is shown) and every file tag in use with its count.
+    pub media_query: TextEdit,
+    pub media_found: Option<Vec<media::Item>>,
+    pub media_tags: Vec<(String, i64)>,
+    /// The tab Back in the viewer returns to, when the file was opened from another tab
+    /// (Generate) and is only shown in Media.
+    pub media_return: Option<Tab>,
+    /// The pictures of the open picture's folder, in the order Previous / Next walk them.
+    pub image_peers: Vec<PathBuf>,
     /// Gallery: folders whose subfolders are hidden.
     pub media_collapsed: std::collections::BTreeSet<PathBuf>,
     /// Gallery: the ticked files; the commands above the tiles act on them.
@@ -979,6 +1028,7 @@ impl State {
             dragging: None,
             drop_status: None,
             drag_at: None,
+            ghost: None,
             chat: Vec::new(),
             chat_edit: TextEdit::new(""),
             chat_attach: false,
@@ -1004,6 +1054,7 @@ impl State {
             gen_runner: crate::generate::run,
             gen_reply: Latest::default(),
             generated: Vec::new(),
+            generated_shown: MEDIA_PAGE,
             game_page: None,
             shots: RefCell::new(HashMap::new()),
             game_tick: Latest::default(),
@@ -1020,6 +1071,22 @@ impl State {
             update_install: Latest::default(),
             game_dirs: Vec::new(),
             media_view: false,
+            media_return: None,
+            palette_edits: Vec::new(),
+            palette_armed: None,
+            asset_tags: Vec::new(),
+            asset_meta: Default::default(),
+            asset_desc: TextEdit::new(""),
+            asset_comments: Vec::new(),
+            comment_edit: TextEdit::new(""),
+            asset_created: String::new(),
+            media_ratings: HashMap::new(),
+            media_stars: None,
+            file_tag_edit: TextEdit::new(""),
+            media_query: TextEdit::new(""),
+            media_found: None,
+            media_tags: Vec::new(),
+            image_peers: Vec::new(),
             media_collapsed: Default::default(),
             media_picked: Default::default(),
             batch_rule: TextEdit::new(""),
@@ -1122,12 +1189,16 @@ impl State {
 
     /// Opens `path` as the project root, closing the current document.
     pub fn set_root(&mut self, path: &Path) {
+        self.save_description();
         match Root::open(path) {
             Ok(root) => {
                 self.settings.last_root = Some(root.path().to_path_buf());
                 self.game_dirs = crate::unity::project_dirs(&root);
                 self.root = Some(root);
                 self.media_view = false;
+                self.media_return = None;
+                self.image_peers.clear();
+                (self.media_found, self.media_query) = (None, TextEdit::new(""));
                 self.media_collapsed.clear();
                 self.media_picked.clear();
                 self.expanded.clear();
@@ -1194,8 +1265,27 @@ impl State {
         self.rebuild_rows();
     }
 
+    /// A drag began: `label` follows the pointer until [`State::drop_ghost`].
+    pub fn lift(&mut self, label: &str, file: Option<&Path>) {
+        let thumb = file.filter(|rel| self.thumbs.borrow().get(*rel).is_some_and(Option::is_some)).map(Path::to_path_buf);
+        let more = file.filter(|rel| self.media_picked.contains(*rel)).map_or(0, |_| self.media_picked.len().saturating_sub(1));
+        self.ghost = Some(Ghost { label: label.to_string(), thumb, file: file.is_some(), more });
+        self.drag_at = None;
+    }
+
+    /// The drag ended, dropped or not.
+    pub fn drop_ghost(&mut self) {
+        (self.ghost, self.drag_at) = (None, None);
+    }
+
     pub fn toggle_dir(&mut self, rel: &Path) {
         self.set_dir_open(rel, !self.expanded.contains(rel));
+    }
+
+    /// Folds every folder of the project tree. The open file stays open.
+    pub fn collapse_tree(&mut self) {
+        self.expanded.clear();
+        self.rebuild_rows();
     }
 
     /// Runs `intent`, first asking what to do with unsaved changes when there are any.
@@ -1266,14 +1356,73 @@ impl State {
             Ok((image, size, bytes)) => {
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.show_asset(Asset { rel: rel.to_path_buf(), name, kind: AssetKind::Image(image), size, bytes });
+                self.image_peers = self.peers_of(rel);
             }
             Err(e) => self.error(e),
+        }
+    }
+
+    /// The pictures in the folder of `rel`: in the gallery's order when that folder is the
+    /// one shown in Media, else by name.
+    fn peers_of(&self, rel: &Path) -> Vec<PathBuf> {
+        let dir = rel.parent().unwrap_or(Path::new(""));
+        // Opened from a search: the walk goes through the pictures found.
+        if let (true, None, Some(found)) = (self.media_view, self.media_return, &self.media_found) {
+            let shown: Vec<PathBuf> = found.iter().filter(|i| i.kind == media::Kind::Image).map(|i| i.rel.clone()).collect();
+            if shown.iter().any(|p| p == rel) {
+                return shown;
+            }
+        }
+        if self.media_view && self.media_return.is_none() && dir == self.media_dir {
+            let shown: Vec<PathBuf> = self.media_items.iter().filter(|i| i.kind == media::Kind::Image).map(|i| i.rel.clone()).collect();
+            if shown.iter().any(|p| p == rel) {
+                return shown;
+            }
+        }
+        let Some(root) = &self.root else { return Vec::new() };
+        media::items(root, dir).into_iter().filter(|i| i.kind == media::Kind::Image).map(|i| i.rel).collect()
+    }
+
+    /// Where the open picture stands among the pictures of its folder: (index, count).
+    pub fn image_place(&self) -> Option<(usize, usize)> {
+        let rel = &self.asset.as_ref().filter(|a| matches!(a.kind, AssetKind::Image(_)))?.rel;
+        let at = self.image_peers.iter().position(|p| p == rel)?;
+        Some((at, self.image_peers.len()))
+    }
+
+    /// Viewer: shows the next (`delta` 1) or the previous (-1) picture of the same folder,
+    /// going round at the ends.
+    pub fn step_image(&mut self, delta: i32, tx: &mut Tx) {
+        let Some((at, count)) = self.image_place() else { return };
+        if count < 2 {
+            return;
+        }
+        let next = self.image_peers[(at as i64 + delta as i64).rem_euclid(count as i64) as usize].clone();
+        let peers = std::mem::take(&mut self.image_peers);
+        self.selected = Some(next.clone());
+        self.request(Intent::Open(next.clone()), tx);
+        // The walk keeps its list, so a file added meanwhile does not shift the place.
+        if self.asset.as_ref().is_some_and(|a| a.rel == next) && peers.contains(&next) {
+            self.image_peers = peers;
         }
     }
 
     fn show_asset(&mut self, asset: Asset) {
         self.blender_busy = None;
         self.blender_reply.cancel();
+        // What was typed about the file shown before is kept.
+        self.save_description();
+        self.asset_tags = self.store.as_ref().and_then(|store| store.file_tags(&asset.rel).ok()).unwrap_or_default();
+        self.asset_meta = self.store.as_ref().and_then(|store| store.file_meta(&asset.rel).ok()).unwrap_or_default();
+        self.asset_comments = self.store.as_ref().and_then(|store| store.file_comments(&asset.rel).ok()).unwrap_or_default();
+        self.asset_desc = TextEdit::new(self.asset_meta.description.as_str());
+        (self.asset_desc.anchor, self.asset_desc.focus) = (0, 0);
+        self.comment_edit = TextEdit::new("");
+        self.asset_created = self.root.as_ref().and_then(|root| root.file_path(&asset.rel).ok()).and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.created().or_else(|_| meta.modified()).ok())
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| crate::store::local_stamp(d.as_secs())).unwrap_or_default();
+        self.file_tag_edit = TextEdit::new("");
         self.asset = Some(asset);
         self.doc = None;
         self.inline.borrow_mut().clear();
@@ -1423,6 +1572,7 @@ impl State {
                 // A new document starts with the caret at its top.
                 (edit.anchor, edit.focus) = (0, 0);
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.save_description();
                 self.doc = Some(Doc { rel: rel.to_path_buf(), name, baseline: edit.text.clone(), edit, disk, crlf });
                 self.asset = None;
                 self.inline.borrow_mut().clear();
@@ -1550,9 +1700,74 @@ impl State {
 
     /// Settings: picks the skin. The default one is stored as nothing.
     pub fn set_skin(&mut self, id: &str) {
-        let first = crate::ui::theme::SKINS[0].id;
-        self.settings.skin = if id == first { String::new() } else { crate::ui::theme::skin(id).id.to_string() };
+        use crate::ui::theme::{CUSTOM, SKINS, parse_palette, skin};
+        // What was typed into the palette so far is kept before the look changes.
+        self.palette_keep();
+        self.palette_armed = None;
+        if id == CUSTOM {
+            // The first time, the user's skin starts as a copy of the one in use.
+            if parse_palette(&self.settings.skin_custom).is_none() {
+                self.settings.skin_custom = skin(&self.settings.skin).colors.join(",");
+            }
+            self.settings.skin = CUSTOM.to_string();
+            self.palette_fill();
+        } else {
+            self.settings.skin = if id == SKINS[0].id { String::new() } else { skin(id).id.to_string() };
+        }
         self.persist_settings();
+    }
+
+    /// Whether the skin in use is the user's own.
+    pub fn skin_is_custom(&self) -> bool {
+        self.settings.skin == crate::ui::theme::CUSTOM && crate::ui::theme::parse_palette(&self.settings.skin_custom).is_some()
+    }
+
+    /// Settings: fills the 22 colour fields from the stored palette.
+    fn palette_fill(&mut self) {
+        self.palette_edits = match crate::ui::theme::parse_palette(&self.settings.skin_custom) {
+            Some(colors) => colors.iter().map(|c| TextEdit::new(c.as_str())).collect(),
+            None => Vec::new(),
+        };
+    }
+
+    /// The user's palette as the colour fields have it now: while Settings is open, a valid
+    /// colour typed into a field shows at once. The stored palette otherwise.
+    pub fn palette_live(&self) -> String {
+        if self.settings_open && self.skin_is_custom() && self.palette_edits.len() == 22 {
+            let stored = crate::ui::theme::parse_palette(&self.settings.skin_custom);
+            let colors: Vec<String> = self.palette_edits.iter().enumerate()
+                .map(|(i, edit)| crate::ui::theme::valid_hex(&edit.text).or_else(|| stored.as_ref().map(|s| s[i].clone())).unwrap_or_default())
+                .collect();
+            return colors.join(",");
+        }
+        self.settings.skin_custom.clone()
+    }
+
+    /// Settings: stores the palette as the fields have it (a field that is not a colour keeps
+    /// the colour it had). Called on Return in a field, on another skin and when Settings closes.
+    pub fn palette_keep(&mut self) {
+        if !(self.settings_open && self.skin_is_custom() && self.palette_edits.len() == 22) {
+            return;
+        }
+        let live = self.palette_live();
+        if live != self.settings.skin_custom && crate::ui::theme::parse_palette(&live).is_some() {
+            self.settings.skin_custom = live;
+            self.persist_settings();
+        }
+        self.palette_fill();
+    }
+
+    /// Settings: replaces the user's palette with the colours of the built-in skin `id`. The
+    /// first press only arms it, the second does it.
+    pub fn palette_copy(&mut self, id: &'static str) {
+        if self.palette_armed != Some(id) {
+            self.palette_armed = Some(id);
+            return;
+        }
+        self.palette_armed = None;
+        self.settings.skin_custom = crate::ui::theme::skin(id).colors.join(",");
+        self.persist_settings();
+        self.palette_fill();
     }
 
     /// Turns wrapping of long lines in the text editors on or off.
@@ -1853,10 +2068,29 @@ impl State {
                 if self.doc.as_ref().is_some_and(|d| d.rel.starts_with(&rel)) {
                     self.doc = None;
                 }
+                // The viewer goes on to the next picture of the walk, or closes.
+                let mut next = None;
                 if self.asset.as_ref().is_some_and(|a| a.rel.starts_with(&rel)) {
+                    if let Some((at, count)) = self.image_place().filter(|(_, count)| *count > 1) {
+                        next = Some(self.image_peers[(at + 1) % count].clone()).filter(|peer| !peer.starts_with(&rel));
+                    }
                     self.asset = None;
+                    let peers: Vec<PathBuf> = std::mem::take(&mut self.image_peers).into_iter().filter(|p| !p.starts_with(&rel)).collect();
+                    match next.clone() {
+                        Some(peer) => {
+                            self.load(&peer);
+                            if self.asset.is_some() {
+                                self.image_peers = peers;
+                            }
+                        }
+                        None => self.close_asset(),
+                    }
                 }
-                self.selected = None;
+                // A file in the Trash keeps no tags here.
+                if let Some(store) = &self.store {
+                    let _ = store.forget_path(&rel);
+                }
+                self.selected = next;
                 self.expanded.retain(|p| !p.starts_with(&rel));
                 self.inline.borrow_mut().clear();
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1866,6 +2100,10 @@ impl State {
             Err(e) => self.error(e),
         }
         self.rebuild_rows();
+        if matches!(self.tab, Tab::Media | Tab::Generate) {
+            self.refresh_media();
+            self.refresh_generated();
+        }
     }
 
     // ── Tasks and design blocks ────────────────────────────────────────────────────────────
@@ -2005,6 +2243,7 @@ impl State {
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        self.media_return = None;
         self.new_title = TextEdit::new("");
         if matches!(tab, Tab::Inbox | Tab::Stats | Tab::Documents) {
             self.reload_records();
@@ -2020,10 +2259,45 @@ impl State {
         }
     }
 
-    /// Reads the files of `generated/` again, newest first.
+    /// Reads the files of the folder results are saved into again, newest first.
     pub fn refresh_generated(&mut self) {
-        self.generated = self.root.as_ref().map(|root| media::items(root, Path::new(GENERATED_DIR))).unwrap_or_default();
+        let dir = self.gen_dir();
+        self.generated = self.root.as_ref().map(|root| media::items(root, &dir)).unwrap_or_default();
         self.generated.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        self.generated_shown = MEDIA_PAGE;
+    }
+
+    /// The project folder generated files are saved into: the one picked in Generate while it
+    /// exists and is not the game's, else `generated`.
+    pub fn gen_dir(&self) -> PathBuf {
+        let picked = workspace::normalize(Path::new(&self.settings.gen_dir)).filter(|rel| !rel.as_os_str().is_empty());
+        match (picked, &self.root) {
+            (Some(rel), Some(root)) if root.path().join(&rel).is_dir() && !self.locked(&rel) && !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) => rel,
+            _ => PathBuf::from(GENERATED_DIR),
+        }
+    }
+
+    /// Generate: opens the list of the project's folders to pick where results are saved.
+    pub fn ask_gen_dir(&mut self) {
+        if self.prompt.is_none() && self.root.is_some() {
+            // The folder list is the one the gallery keeps.
+            self.refresh_media();
+            self.prompt = Some(Prompt::SaveInto);
+        }
+    }
+
+    /// Generate: results are saved into `dir` from now on. Nothing is moved.
+    pub fn set_gen_dir(&mut self, dir: &Path) {
+        if matches!(self.prompt, Some(Prompt::SaveInto)) {
+            self.prompt = None;
+        }
+        if dir.as_os_str().is_empty() || self.refuse_locked(dir) {
+            return;
+        }
+        self.settings.gen_dir = if dir == Path::new(GENERATED_DIR) { String::new() } else { workspace::slashed(dir) };
+        self.persist_settings();
+        self.refresh_generated();
+        self.notice = Some(Notice::Info(format!("Generated files are saved into {}", workspace::slashed(dir))));
     }
 
     // ── Gallery ─────────────────────────────────────────────────────────────────────────────
@@ -2046,14 +2320,222 @@ impl State {
         }
         self.media_items = media::items(&root, &self.media_dir);
         media::sort(&mut self.media_items, self.media_sort, self.media_desc);
-        let here: BTreeSet<&Path> = self.media_items.iter().map(|i| i.rel.as_path()).collect();
+        self.media_tags = self.store.as_ref().and_then(|store| store.file_tag_counts().ok()).unwrap_or_default();
+        self.media_ratings = self.store.as_ref().and_then(|store| store.file_ratings().ok()).unwrap_or_default().into_iter().collect();
+        if self.media_found.is_some() {
+            self.find_media();
+        }
+        let here: BTreeSet<&Path> = self.media_items.iter().chain(&self.generated).chain(self.media_found.iter().flatten()).map(|i| i.rel.as_path()).collect();
         self.thumbs.borrow_mut().retain(|rel, _| here.contains(rel.as_path()));
+    }
+
+    /// Gallery: looks through the media of the whole project for the words in the search
+    /// field. Every word must be in the file's name or in one of its tags; `#word` is a tag
+    /// spelled in full. An empty field shows the folder again.
+    pub fn search_media(&mut self) {
+        self.media_picked.clear();
+        self.media_shown = MEDIA_PAGE;
+        if self.media_query.text.trim().is_empty() {
+            self.media_found = None;
+            return;
+        }
+        self.media_found = Some(Vec::new());
+        self.refresh_media();
+    }
+
+    fn find_media(&mut self) {
+        let words: Vec<String> = self.media_query.text.split_whitespace().map(str::to_lowercase).collect();
+        let Some(root) = self.root.clone() else { return };
+        let mut tags: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for (rel, tag) in self.store.as_ref().and_then(|store| store.tagged_files().ok()).unwrap_or_default() {
+            tags.entry(rel).or_default().push(tag.to_lowercase());
+        }
+        let mut found = Vec::new();
+        for folder in self.media_folders.iter().filter(|f| f.items > 0) {
+            for item in media::items(&root, &folder.rel) {
+                let name = item.name.to_lowercase();
+                let own = tags.get(&item.rel).map_or(&[][..], Vec::as_slice);
+                let hit = |word: &String| match word.strip_prefix('#') {
+                    Some(tag) => own.iter().any(|t| t == tag),
+                    None => name.contains(word.as_str()) || own.iter().any(|t| t.contains(word.as_str())),
+                };
+                if words.iter().all(hit) {
+                    found.push(item);
+                }
+            }
+        }
+        media::sort(&mut found, self.media_sort, self.media_desc);
+        self.media_found = Some(found);
+    }
+
+    /// Gallery: shows every file that carries the tag.
+    pub fn search_tag(&mut self, tag: &str) {
+        self.media_query = TextEdit::new(format!("#{tag}"));
+        self.search_media();
+    }
+
+    /// Gallery: back from the search to the folder.
+    pub fn clear_search(&mut self) {
+        self.media_query = TextEdit::new("");
+        self.search_media();
+    }
+
+    /// Viewer: puts the tag typed in the field on the open file. Tags live in the project
+    /// database, so the file itself is not changed. Spaces become `-`.
+    pub fn add_file_tag(&mut self) {
+        let Some(rel) = self.asset.as_ref().map(|a| a.rel.clone()) else { return };
+        let name = self.file_tag_edit.text.split_whitespace().collect::<Vec<_>>().join("-");
+        if self.db(|store| store.tag_file(&rel, &name)).is_some() {
+            self.file_tag_edit = TextEdit::new("");
+            self.notice = None;
+            self.asset_tags = self.store.as_ref().and_then(|store| store.file_tags(&rel).ok()).unwrap_or_default();
+            self.media_tags = self.store.as_ref().and_then(|store| store.file_tag_counts().ok()).unwrap_or_default();
+        }
+    }
+
+    /// Viewer: the tags to offer for the open file. First the tags the project has that this
+    /// file does not, narrowed to those holding the typed text (12 at most); then the typed
+    /// text as a new tag, when no tag is spelled so.
+    pub fn tag_choices(&self) -> (Vec<String>, Option<String>) {
+        let typed = self.file_tag_edit.text.split_whitespace().collect::<Vec<_>>().join("-");
+        let low = typed.to_lowercase();
+        let has = |name: &str| self.asset_tags.iter().any(|t| t.to_lowercase() == name.to_lowercase());
+        let known = self.media_tags.iter().map(|(name, _)| name).filter(|name| !has(name) && name.to_lowercase().contains(&low)).take(12).cloned().collect();
+        let exists = has(&typed) || self.media_tags.iter().any(|(name, _)| name.to_lowercase() == low);
+        (known, (!typed.is_empty() && !exists).then_some(typed))
+    }
+
+    /// Viewer: puts the picked tag on the open file.
+    pub fn pick_file_tag(&mut self, name: &str) {
+        self.file_tag_edit = TextEdit::new(name);
+        self.add_file_tag();
+    }
+
+    /// Viewer: takes the tag off the open file.
+    pub fn remove_file_tag(&mut self, name: &str) {
+        let Some(rel) = self.asset.as_ref().map(|a| a.rel.clone()) else { return };
+        if self.db(|store| store.untag_file(&rel, name)).is_some() {
+            self.asset_tags.retain(|t| t != name);
+            self.media_tags = self.store.as_ref().and_then(|store| store.file_tag_counts().ok()).unwrap_or_default();
+            // A search by the tag no longer finds this file.
+            if self.media_found.is_some() {
+                self.find_media();
+            }
+        }
+    }
+
+    /// Whether the description of the open file has edits that are not stored yet.
+    pub fn description_dirty(&self) -> bool {
+        self.asset.is_some() && self.asset_desc.text.trim() != self.asset_meta.description
+    }
+
+    /// Viewer: stores the description of the open file when it was changed. Also called when
+    /// the viewer moves on or closes, so what was typed is not lost.
+    pub fn save_description(&mut self) {
+        if !self.description_dirty() {
+            return;
+        }
+        let Some(rel) = self.asset.as_ref().map(|a| a.rel.clone()) else { return };
+        let text = self.asset_desc.text.trim().to_string();
+        if self.db(|store| store.set_file_description(&rel, &text)).is_some() {
+            self.asset_meta.description = text;
+        }
+    }
+
+    /// Viewer: gives the open file `stars` (1 to 3); the same number again takes them away.
+    pub fn set_rating(&mut self, stars: i64) {
+        let Some(rel) = self.asset.as_ref().map(|a| a.rel.clone()) else { return };
+        let stars = if self.asset_meta.rating == stars { 0 } else { stars };
+        if self.db(|store| store.set_file_rating(&rel, stars)).is_some() {
+            self.asset_meta.rating = stars;
+            if stars > 0 { self.media_ratings.insert(rel, stars) } else { self.media_ratings.remove(&rel) };
+        }
+    }
+
+    /// Viewer: adds the typed comment to the open file.
+    pub fn add_comment(&mut self) {
+        let Some(rel) = self.asset.as_ref().map(|a| a.rel.clone()) else { return };
+        let body = self.comment_edit.text.clone();
+        if body.trim().is_empty() {
+            return;
+        }
+        if self.db(|store| store.add_file_comment(&rel, &body)).is_some() {
+            self.comment_edit = TextEdit::new("");
+            self.asset_comments = self.store.as_ref().and_then(|store| store.file_comments(&rel).ok()).unwrap_or_default();
+        }
+    }
+
+    /// Viewer: removes one comment of the open file.
+    pub fn delete_comment(&mut self, id: i64) {
+        if self.db(|store| store.delete_file_comment(id)).is_some() {
+            self.asset_comments.retain(|c| c.id != id);
+        }
+    }
+
+    /// Viewer: asks before the open file is deleted (moved to the Trash).
+    pub fn ask_delete_asset(&mut self) {
+        let (Some(rel), None) = (self.asset.as_ref().map(|a| a.rel.clone()), &self.prompt) else { return };
+        if !self.refuse_locked(&rel) {
+            self.prompt = Some(Prompt::Delete(rel));
+        }
+    }
+
+    /// Gallery: shows only the files with these stars (see [`State::media_stars`]).
+    pub fn set_media_stars(&mut self, stars: Option<i64>) {
+        self.media_stars = stars;
+        self.media_picked.clear();
+        self.media_shown = MEDIA_PAGE;
+    }
+
+    /// How many stars the file has.
+    pub fn stars(&self, rel: &Path) -> i64 {
+        self.media_ratings.get(rel).copied().unwrap_or(0)
+    }
+
+    /// Gallery: the width of a tile's picture, in points.
+    pub fn tile(&self) -> f32 {
+        match self.settings.media_tile.as_str() {
+            "s" => 88.0,
+            "l" => 264.0,
+            _ => THUMB,
+        }
+    }
+
+    /// Gallery: makes the tiles small (`s`), middle (empty) or large (`l`).
+    pub fn set_media_tile(&mut self, size: &str) {
+        if self.settings.media_tile != size {
+            self.settings.media_tile = size.to_string();
+            self.persist_settings();
+            // Thumbnails are decoded for the size they are shown at.
+            self.thumbs.borrow_mut().clear();
+        }
+    }
+
+    /// Gallery: folds every folder that has folders inside, or unfolds them all when some
+    /// are folded already. The project's own row stays open.
+    pub fn fold_media_tree(&mut self) {
+        if !self.media_collapsed.is_empty() {
+            self.media_collapsed.clear();
+            return;
+        }
+        self.media_collapsed = self.media_folders.iter()
+            .filter(|f| !f.rel.as_os_str().is_empty() && self.media_folders.iter().any(|g| g.rel.parent() == Some(f.rel.as_path())))
+            .map(|f| f.rel.clone()).collect();
+    }
+
+    /// The colour of a file tag: the one a task tag of that name has, else one from its letters.
+    pub fn file_tag_color(&self, name: &str) -> i64 {
+        match self.tags.iter().find(|g| g.name.eq_ignore_ascii_case(name)) {
+            Some(known) => known.color,
+            None => name.to_lowercase().bytes().map(i64::from).sum::<i64>() % crate::store::TAG_COLORS,
+        }
     }
 
     pub fn open_media_dir(&mut self, dir: &Path) {
         if self.media_view {
             self.close_asset();
         }
+        (self.media_found, self.media_query) = (None, TextEdit::new(""));
         self.media_picked.clear();
         self.media_dir = dir.to_path_buf();
         self.media_shown = MEDIA_PAGE;
@@ -2089,7 +2571,9 @@ impl State {
 
     /// The media of the shown folder that pass the kind filter.
     pub fn shown_media(&self) -> impl Iterator<Item = &media::Item> {
-        self.media_items.iter().filter(|i| self.media_filter.is_none_or(|k| k == i.kind))
+        self.media_found.as_ref().unwrap_or(&self.media_items).iter()
+            .filter(|i| self.media_filter.is_none_or(|k| k == i.kind))
+            .filter(|i| self.media_stars.is_none_or(|n| if n == 0 { self.stars(&i.rel) == 0 } else { self.stars(&i.rel) >= n }))
     }
 
     /// The small picture of the image `rel`; decoding runs off the UI thread.
@@ -2099,7 +2583,7 @@ impl State {
         }
         let image = self.root.as_ref()
             .and_then(|root| root.read_bytes(rel, MAX_IMAGE_BYTES).ok())
-            .map(|bytes| self.images.load_scaled(bytes, THUMB, scale));
+            .map(|bytes| self.images.load_scaled(bytes, self.tile().max(THUMB), scale));
         self.thumbs.borrow_mut().insert(rel.to_path_buf(), image.clone());
         image
     }
@@ -2157,7 +2641,10 @@ impl State {
 
     /// Gallery: opens the file in its viewer or player, inside Media. Back returns to the tiles.
     pub fn open_media(&mut self, rel: &Path, tx: &mut Tx) {
+        // A file opened from Generate is shown by the viewer in Media; Back returns there.
+        let from = (self.tab == Tab::Generate).then_some(Tab::Generate).or(self.media_return.filter(|_| self.media_view));
         self.tab = Tab::Media;
+        self.media_return = from;
         self.media_view = true;
         self.selected = Some(rel.to_path_buf());
         self.request(Intent::Open(rel.to_path_buf()), tx);
@@ -2165,8 +2652,13 @@ impl State {
 
     /// Closes the open picture, sound, video or model. In Media this returns to the tiles.
     pub fn close_asset(&mut self) {
+        self.save_description();
         self.asset = None;
         self.media_view = false;
+        self.image_peers.clear();
+        if let Some(tab) = self.media_return.take() {
+            self.set_tab(tab);
+        }
         self.blender_busy = None;
         self.blender_reply.cancel();
     }
@@ -2248,6 +2740,9 @@ impl State {
             match root.delete(rel, self.delete) {
                 Ok(()) => {
                     gone += 1;
+                    if let Some(store) = &self.store {
+                        let _ = store.forget_path(rel);
+                    }
                     if self.asset.as_ref().is_some_and(|a| &a.rel == rel) {
                         self.close_asset();
                     }
@@ -3466,6 +3961,7 @@ impl State {
 
     pub fn open_settings(&mut self) {
         self.settings_open = true;
+        self.palette_fill();
         self.load_ai_fields();
         for key in MediaKey::EVERY {
             self.media_keys[key.index()].edit = TextEdit::new("").secure();
@@ -3474,6 +3970,8 @@ impl State {
     }
 
     pub fn close_settings(&mut self) {
+        self.palette_keep();
+        self.palette_armed = None;
         self.commit_ai_fields();
         self.key_edit = TextEdit::new("").secure();
         self.settings_open = false;
@@ -3767,7 +4265,7 @@ impl State {
             seed: TextEdit::new(""), width: TextEdit::new(""), height: TextEdit::new(""),
             style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
             brief: TextEdit::new(""), refs: Vec::new(),
-            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(),
+            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(),
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
     }
@@ -4039,6 +4537,7 @@ impl State {
             request.leonardo.refs.extend(refs);
         }
         let Some(job) = self.gen_job.as_mut() else { return };
+        job.record = (request.prompt.clone(), request.summary());
         let picked = (job.what == crate::generate::What::Image).then_some((job.via, job.leonardo.model));
         self.gen_reply.request((request, self.keys.clone()), move |(request, keys)| runner(&request, &keys));
         if let Some((via, model)) = picked {
@@ -4062,11 +4561,13 @@ impl State {
         (form.stage, form.shown) = (GenStage::Edit, 0);
         let image = what == crate::generate::What::Image;
         let stem = crate::generate::file_stem(&form.prompt.text);
+        let record = form.record.clone();
+        let dir = self.gen_dir();
         let mut saved: Vec<PathBuf> = Vec::new();
         for (_, result) in results.iter().enumerate().filter(|(i, _)| all || *i == shown) {
             let extension = if image { crate::generate::image_extension(&result.bytes) } else { what.extension() };
             // A taken name becomes `name 2.ext`, so several pictures get numbers.
-            match root.create_bytes(Path::new(GENERATED_DIR), &format!("{stem}.{extension}"), &result.bytes) {
+            match root.create_bytes(&dir, &format!("{stem}.{extension}"), &result.bytes) {
                 Ok(rel) => saved.push(rel),
                 Err(e) => {
                     self.error(e);
@@ -4074,12 +4575,18 @@ impl State {
                 }
             }
         }
+        // What each file was made from is kept with it, in the project database.
+        if !record.0.is_empty() {
+            for rel in &saved {
+                self.db(|store| store.set_file_generation(rel, &record.0, &record.1));
+            }
+        }
         if let Some(first) = saved.first().cloned() {
             self.rebuild_rows();
             self.refresh_media();
             self.refresh_generated();
             self.open_media(&first, tx);
-            self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {GENERATED_DIR}", saved.len()) }));
+            self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {}", saved.len(), workspace::slashed(&dir)) }));
         }
     }
 
@@ -4541,8 +5048,12 @@ impl State {
     /// Writes a kept result into `generated/`, as "Save to project" does. Nothing is replaced.
     fn remote_save(&mut self, result: &RemoteResult, bytes: &[u8]) -> String {
         let Some(root) = self.root.clone() else { return "Not saved: no project is open.".to_string() };
-        match root.create_bytes(Path::new(GENERATED_DIR), &Self::remote_name(result.job.clone(), &result.prompt.0, bytes), bytes) {
+        match root.create_bytes(&self.gen_dir(), &Self::remote_name(result.job.clone(), &result.prompt.0, bytes), bytes) {
             Ok(rel) => {
+                let prompt = result.prompt.0.clone();
+                if !prompt.is_empty() {
+                    self.db(|store| store.set_file_generation(&rel, &prompt, "Asked for through MCP, confirmed in Telegram"));
+                }
                 self.rebuild_rows();
                 self.refresh_media();
                 self.refresh_generated();

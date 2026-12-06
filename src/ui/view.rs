@@ -8,7 +8,7 @@ use rune::{Color, Cursor, Curve, Cx, Drag, Easing, Transition, El, PayloadHover,
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
-use crate::app::{AiStage, Asset, AssetKind, CardDrag, MediaDrag, THUMB, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::app::{AiStage, Asset, AssetKind, CardDrag, MediaDrag, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
 use crate::document;
 use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
@@ -17,6 +17,13 @@ use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WID
 /// An element key for a project path: path separators would read as key nesting.
 pub fn path_key(prefix: &str, rel: &Path) -> String {
     format!("{prefix}:{}", rel.to_string_lossy().replace(['/', '\\'], "|"))
+}
+
+/// Remembers where the pointer is during a drag, for the ghost.
+fn track(s: &mut State, hover: &PayloadHover) {
+    if let Some(p) = hover.point() {
+        s.drag_at = Some([p.window_x, p.window_y]);
+    }
 }
 
 fn divider(color: Color, h: f32) -> El {
@@ -168,31 +175,52 @@ fn game_badge(t: &Theme, rel: &std::path::Path) -> El {
         .child(text("GAME · READ ONLY").font(t.small).color(t.accent_hi))
 }
 
-/// The move dialog: the project's folders; a press moves the file there.
-fn move_dialog(s: &State, t: &Theme, rel: &std::path::Path) -> El {
-    let from = rel.parent().unwrap_or(std::path::Path::new(""));
+/// The folder dialog: the project's folders. With a file, a press moves the file there; with
+/// none, a press makes the folder the one generated files are saved into.
+fn move_dialog(s: &State, t: &Theme, rel: Option<&std::path::Path>) -> El {
+    let saving = rel.is_none();
+    let current = s.gen_dir();
+    let from = match rel {
+        Some(rel) => rel.parent().unwrap_or(std::path::Path::new("")),
+        None => current.as_path(),
+    };
     let mut list = col().w_full().gap(2.0).role("listbox").label("Folders").focus_group();
     for f in &s.media_folders {
         let (here, locked) = (f.rel == from, s.locked(&f.rel));
         let depth = f.rel.components().count();
         let name = if depth == 0 { "Project folder".to_string() } else { f.rel.file_name().unwrap_or_default().to_string_lossy().into_owned() };
         let to = f.rel.clone();
-        let off = here || locked;
-        list = list.child(row().key(path_key("move-to", &f.rel)).role("option").label(name.clone()).focusable(!off)
+        // Generated files do not go loose into the project folder itself.
+        let off = here || locked || (saving && depth == 0);
+        list = list.child(row().key(path_key(if saving { "save-into" } else { "move-to" }, &f.rel)).role("option").label(name.clone()).focusable(!off)
             .w_full().h(33.0).pl(8.0 + depth as f32 * 16.0).pr(8.0).gap(8.0).items_center()
             .fill(t.panel).hover_fill(if off { t.panel } else { t.selected }).focus_ring(2.0, -2.0, t.focus).opacity(if off { 0.45 } else { 1.0 })
             .child(layered(&[(icons::FOLDER, t.folder), (icons::FOLDER_SHADE, t.folder_shade)], (11.0, 8.0), 2.0))
             .child(el().grow(1.0).min_w(0.0).child(text(name).font(t.body).color(t.text).truncate()))
-            .children(here.then(|| text("it is here").font(t.body).color(t.muted)))
+            .children(here.then(|| text(if saving { "picked" } else { "it is here" }).font(t.body).color(t.muted)))
             .children(locked.then(|| text("read only").font(t.body).color(t.muted)))
-            .on_press(move |s: &mut State| if !off { s.move_confirm(&to) }));
+            .on_press(move |s: &mut State| if off { } else if saving { s.set_gen_dir(&to) } else { s.move_confirm(&to) }));
     }
+    let usual = std::path::Path::new(crate::app::GENERATED_DIR);
+    if saving && !s.media_folders.iter().any(|f| f.rel == usual) {
+        let here = current == usual;
+        list = list.child(row().key(path_key("save-into", usual)).role("option").label(format!("{} (made on the first save)", crate::app::GENERATED_DIR)).focusable(!here)
+            .w_full().h(33.0).pl(24.0).pr(8.0).gap(8.0).items_center().fill(t.panel).hover_fill(if here { t.panel } else { t.selected }).focus_ring(2.0, -2.0, t.focus).opacity(if here { 0.45 } else { 1.0 })
+            .child(layered(&[(icons::FOLDER, t.folder), (icons::FOLDER_SHADE, t.folder_shade)], (11.0, 8.0), 2.0))
+            .child(el().grow(1.0).min_w(0.0).child(text(crate::app::GENERATED_DIR).font(t.body).color(t.text).truncate()))
+            .child(text(if here { "picked" } else { "made on the first save" }).font(t.body).color(t.muted))
+            .on_press(move |s: &mut State| if !here { s.set_gen_dir(usual) }));
+    }
+    let (title, about) = match rel {
+        Some(rel) => (format!("Move {}", rel.file_name().unwrap_or_default().to_string_lossy()), "Pick the folder it goes into. Nothing is replaced; links from tasks and blocks follow.".to_string()),
+        None => ("Save generated files into".to_string(), format!("Pick the folder new results are saved into; now it is {}. Files saved before stay where they are. A folder is made in the project tree or in Media.", crate::workspace::slashed(&current))),
+    };
     let inner = col().w_full().padding(22.0).gap(16.0)
-        .child(text(format!("Move {}", rel.file_name().unwrap_or_default().to_string_lossy())).font(t.heading).color(t.title))
-        .child(text("Pick the folder it goes into. Nothing is replaced; links from tasks and blocks follow.").font(t.body).color(t.text).w_full().wrap_anywhere())
+        .child(text(title).font(t.heading).color(t.title))
+        .child(text(about).font(t.body).color(t.text).w_full().wrap_anywhere())
         .child(col().key("move-scroll").w_full().max_h(396.0).padding(4.0).border(2.0, t.line_dim).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
-    let dialog = col().key("prompt").role("dialog").label("Move file").w(660.0).max_w(t.window.0 - 44.0)
+    let dialog = col().key("prompt").role("dialog").label(if saving { "Folder for generated files" } else { "Move file" }).w(660.0).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -292,12 +320,20 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         item = item.expanded(open)
             .on_payload_hover(move |s: &mut State, h: &PayloadHover, _| match h.phase() {
                 PayloadHoverPhase::Leave => if s.tree_drop.as_ref() == Some(&leave) { s.tree_drop = None },
-                _ => s.tree_drop = Some(hover.clone()),
+                _ => {
+                    track(s, h);
+                    s.tree_drop = Some(hover.clone());
+                }
             })
             .on_payload_drop_as(move |s: &mut State, file: &MediaDrag, _, _| s.move_media(&file.0, &drop));
     } else if !s.locked(&r.rel) {
+        let (lift, lift_name) = (r.rel.clone(), r.name.clone());
         item = item.drag_payload(MediaDrag(r.rel.clone())).drag_preview_label(r.name.clone())
-            .on_payload_drag_end(|s: &mut State, _, _| s.tree_drop = None);
+            .on_payload_drag_start(move |s: &mut State, _, _| s.lift(&lift_name, Some(&lift)))
+            .on_payload_drag_end(|s: &mut State, _, _| {
+                s.tree_drop = None;
+                s.drop_ghost();
+            });
     }
     if open_here && s.dirty() {
         item = item.child(el().size(8.0, 8.0).fill(t.accent_hi).label("unsaved"));
@@ -335,7 +371,9 @@ fn tree_panel(s: &State, t: &Theme) -> El {
         .child(tool("tree-rename", "Rename", picked, icon(icons::PENCIL, (7.0, 7.0), 2.0, t.text))
             .on_press(|s: &mut State| s.ask_rename()))
         .child(tool("tree-delete", "Delete (Cmd+Backspace)", picked, icon(icons::TRASH, (7.0, 8.0), 2.0, t.text))
-            .on_press(|s: &mut State| s.ask_delete()));
+            .on_press(|s: &mut State| s.ask_delete()))
+        .child(tool("tree-collapse", "Collapse hierarchy: fold every folder", s.rows.iter().any(|r| r.open), icon(icons::COLLAPSE, (7.0, 7.0), 2.0, t.text))
+            .on_press(|s: &mut State| s.collapse_tree()));
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text("PROJECT TREE").font(t.body).color(t.title))
@@ -428,19 +466,36 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
         out.child(paper_button("asset-open-outside".to_string(), "Open outside", &format!("Open the file in the application {} has for it", crate::paths::SYSTEM)).on_press_tx(|s: &mut State, tx| s.open_outside(tx)))
     };
     let back = if s.tab == Tab::Media { "< Back" } else { "Close" };
+    let back_help = match (s.tab == Tab::Media, s.media_return) {
+        (true, Some(Tab::Generate)) => "Back to Generate",
+        (true, _) => "Back to the folder",
+        _ => "Close this file",
+    };
     let mut header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
-        .child(paper_button("asset-close".to_string(), back, if s.tab == Tab::Media { "Back to the folder" } else { "Close this file" }).on_press(|s: &mut State| s.close_asset()))
+        .child(paper_button("asset-close".to_string(), back, back_help).on_press(|s: &mut State| s.close_asset()))
         .child(icon(icons::ASSETS, (11.0, 8.0), 2.0, t.ink))
         .child(el().shrink().min_w(0.0).child(text(a.name.clone()).font(t.heading).color(t.ink).truncate()));
     let body = match &a.kind {
         AssetKind::Image(image) => {
             header = header.child(divider(t.ink, 22.0))
                 .child(text(format!("{} x {} px", a.size[0], a.size[1])).key("asset-size").font(t.body).color(t.ink_muted));
+            // Previous / Next walk the pictures of the same folder.
+            if let Some((at, count)) = s.image_place().filter(|(_, count)| *count > 1) {
+                header = header.child(divider(t.ink, 22.0))
+                    .child(paper_button("asset-prev".to_string(), "<", "Previous picture in this folder (Left)").on_press_tx(|s: &mut State, tx| s.step_image(-1, tx)))
+                    .child(text(format!("{} / {count}", at + 1)).key("asset-place").font(t.body).color(t.ink_muted))
+                    .child(paper_button("asset-next".to_string(), ">", "Next picture in this folder (Right)").on_press_tx(|s: &mut State, tx| s.step_image(1, tx)));
+            }
             // Small pictures are pixel art: scale them up without blur.
             let filter = if a.size[0].max(a.size[1]) <= 256 { ImageFilter::Nearest } else { ImageFilter::Linear };
             col().w_full().grow(1.0).min_h(0.0).padding(22.0)
-                .child(el().key("asset-image").role("img").label(a.name.clone()).w_full().grow(1.0).min_h(0.0)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(filter))
+                .child(el().key("asset-image").role("img").label(a.name.clone()).focusable(true).focus_ring(2.0, 2.0, t.accent_hi).w_full().grow(1.0).min_h(0.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(filter)
+                    .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| match ev.key {
+                        Key::Left => { s.step_image(-1, tx); true }
+                        Key::Right => { s.step_image(1, tx); true }
+                        _ => false,
+                    }))
         }
         AssetKind::Sound(p, _) => col().key("asset-sound").w_full().grow(1.0).min_h(0.0).padding(22.0).gap(22.0).justify_center()
             .child(row().w_full().justify_center().a11y_hidden().gap(6.0).items_end()
@@ -504,7 +559,100 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
         header = header.child(paper_button("asset-to-unity".to_string(), "Export to Unity", "Copy this file into Assets/CedarHub of the Unity project. Asks first; nothing is replaced.").on_press(|s: &mut State| s.ask_to_unity()));
     }
     header = header.child(text(crate::stats::size(a.bytes as u64)).font(t.body).color(t.ink_muted));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(body);
+    if !s.locked(&a.rel) {
+        header = header.child(paper_button("asset-delete".to_string(), "Delete", &format!("Delete this file. Asks first; it moves to {}.", crate::paths::TRASH)).on_press(|s: &mut State| s.ask_delete_asset()));
+    }
+    // What the project keeps about the file: stars, when it was made, a description, what it
+    // was generated from, comments. All of it is in the project database, not in the file.
+    let mut stars = row().key("asset-stars").role("group").label(format!("{} of 3 stars", s.asset_meta.rating)).gap(4.0).items_center();
+    for n in 1..=crate::store::MAX_STARS {
+        let on = s.asset_meta.rating >= n;
+        stars = stars.child(el().key(format!("asset-star:{n}")).role("button").label(format!("{n} of 3 stars; the same again takes the stars away")).focusable(true)
+            .size(27.0, 27.0).center().focus_ring(2.0, 2.0, t.accent_hi)
+            .child(icon(icons::STAR, (7.0, 7.0), 3.0, if on { t.accent } else { t.ink_muted }))
+            .on_press(move |s: &mut State| s.set_rating(n)));
+    }
+    let label = |name: &str| text(name.to_uppercase()).font(t.small).color(t.ink_muted);
+    let mut info = col().key("asset-info").w_full().gap(11.0).pr(11.0)
+        .child(col().gap(4.0).child(label("Stars")).child(stars));
+    if !s.asset_created.is_empty() {
+        info = info.child(col().gap(4.0).child(label("Created")).child(text(s.asset_created.clone()).key("asset-created").font(t.body).color(t.ink)));
+    }
+    let dirty = s.description_dirty();
+    info = info.child(col().w_full().gap(4.0)
+        .child(row().w_full().items_center().child(label("Description")).child(spacer())
+            .children(dirty.then(|| el().key("asset-desc-save").role("button").label("Save the description").focusable(true)
+                .h(22.0).px(6.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("Save").font(t.small).color(t.ink))
+                .on_press(|s: &mut State| s.save_description()))))
+        .child(col().w_full().min_h(88.0).max_h(176.0).padding(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).scroll(ScrollSpec { stick_bottom: false })
+            .child(text_input(&s.asset_desc, t.body).key("asset-desc").label("Description of this file").color(t.ink)
+                .placeholder("What is in it, what it is for. Kept when you move on.".to_string(), t.ink_muted).w_full()
+                .caret(t.accent_hi, t.focus.alpha(0.45))
+                .on_edit(|s: &mut State| &mut s.asset_desc))
+            .scroll_bar_styled(bars(t, true))));
+    if !s.asset_meta.prompt.is_empty() {
+        info = info.child(col().key("asset-generated").w_full().gap(4.0)
+            .child(label("Generated from"))
+            .child(text(s.asset_meta.prompt.clone()).key("asset-prompt").font(t.body).color(t.ink).w_full().wrap_anywhere())
+            .child(text(s.asset_meta.settings.clone()).key("asset-gen-settings").font(t.body).color(t.ink_muted).w_full().wrap_anywhere()));
+    }
+    let mut comments = col().key("asset-comments").role("list").label("Comments").w_full().gap(6.0);
+    for c in &s.asset_comments {
+        let id = c.id;
+        comments = comments.child(col().w_full().gap(2.0).padding(6.0).border(2.0, t.paper_line)
+            .child(row().w_full().items_center()
+                .child(text(c.at.clone()).font(t.small).color(t.ink_muted))
+                .child(spacer())
+                .child(el().key(format!("comment-delete:{id}")).role("button").label("Delete this comment").focusable(true)
+                    .size(18.0, 18.0).center().focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text("x").font(t.small).color(t.ink_muted))
+                    .on_press(move |s: &mut State| s.delete_comment(id))))
+            .child(text(c.body.clone()).font(t.body).color(t.ink).w_full().wrap_anywhere()));
+    }
+    info = info.child(col().w_full().gap(4.0)
+        .child(label(&format!("Comments ({})", s.asset_comments.len())))
+        .child(comments)
+        .child(in_box(t, boxed_input(t, &s.comment_edit, "comment-new", "New comment on this file", "+ comment, Return")
+            .on_edit(|s: &mut State| &mut s.comment_edit)
+            .on_submit(|s: &mut State, _| s.add_comment())).w_full()));
+    let side = col().key("asset-info-scroll").w(308.0).h_full().py(16.0).pl(16.0).border_sides([0.0, 0.0, 0.0, 2.0], t.ink_muted)
+        .scroll(ScrollSpec { stick_bottom: false }).child(info).scroll_bar_styled(bars(t, true));
+    let body = row().w_full().grow(1.0).min_h(0.0).pr(22.0).child(col().grow(1.0).min_w(0.0).h_full().child(body)).child(side);
+    // Tags: kept in the project database, found again by the search in Media.
+    let mut tags = row().key("asset-tags").role("group").label("Tags of this file").mx(22.0).py(8.0).gap(6.0).items_center().flex_wrap()
+        .border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+        .child(text("Tags").font(t.body).color(t.ink_muted));
+    for name in &s.asset_tags {
+        let cut = name.clone();
+        tags = tags.child(row().gap(0.0).items_center()
+            .child(tag_chip(t, name, s.file_tag_color(name)).key(format!("file-tag:{name}")))
+            .child(el().key(format!("file-untag:{name}")).role("button").label(format!("Remove the tag {name}")).focusable(true)
+                .size(22.0, 22.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("x").font(t.small).color(t.ink))
+                .on_press(move |s: &mut State| s.remove_file_tag(&cut))));
+    }
+    tags = tags.child(el().w(176.0).child(in_box(t, boxed_input(t, &s.file_tag_edit, "file-tag-new", "New tag for this file", "+ tag, Return")
+        .on_edit(|s: &mut State| &mut s.file_tag_edit)
+        .on_submit(|s: &mut State, _| s.add_file_tag())).w_full()));
+    // The tags the project has already are offered, narrowed by what is typed; the typed text
+    // itself is offered as a new tag when there is no such tag.
+    let (known, fresh) = s.tag_choices();
+    for name in known {
+        let pick = name.clone();
+        tags = tags.child(el().key(format!("file-tag-pick:{name}")).role("button").label(format!("Add the tag {name}")).focusable(true)
+            .px(6.0).h(22.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(format!("+ {name}")).font(t.small).color(t.ink))
+            .on_press(move |s: &mut State| s.pick_file_tag(&pick)));
+    }
+    if let Some(name) = fresh {
+        let pick = name.clone();
+        tags = tags.child(el().key("file-tag-create").role("button").label(format!("Create the tag {name} and add it")).focusable(true)
+            .px(6.0).h(22.0).center().fill(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(format!("+ new: {name}")).font(t.small).color(t.paper))
+            .on_press(move |s: &mut State| s.pick_file_tag(&pick)));
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(tags).child(body);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
@@ -570,7 +718,7 @@ fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> 
             .help("Save the description (Cmd+S)").on_press(|s: &mut State| { s.save_game(); }));
 
     // Screenshots: three panels; every few seconds each one moves on to the next picture.
-    let mut shots = row().key("game-shots").role("list").label("Screenshots").w_full().gap(11.0);
+    let mut shots = row().key("game-shots").role("list").label("Screenshots").w_full().gap(11.0).animated_changes();
     if page.shots.is_empty() {
         shots = shots.child(el().key("game-shots-none").w_full().h(120.0).px(16.0).center().border(2.0, t.ink_muted)
             .child(text("No screenshots yet. Put pictures into a screenshots/ folder of the project and they show here, taking turns.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere()));
@@ -1098,7 +1246,10 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
         return ai_dialog(s, t);
     }
     if let Prompt::MoveTo(rel) = prompt {
-        return move_dialog(s, t, rel);
+        return move_dialog(s, t, Some(rel));
+    }
+    if *prompt == Prompt::SaveInto {
+        return move_dialog(s, t, None);
     }
     if let Prompt::BatchRename(files) = prompt {
         return batch_dialog(s, t, files.len());
@@ -1120,7 +1271,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                 .child(spacer())
                 .child(button(t, "prompt-delete", "Delete", true, false).on_press(|s: &mut State| s.delete_document_confirm())),
         ),
-        Prompt::BatchRename(_) | Prompt::MoveTo(_) => unreachable!("handled above"),
+        Prompt::BatchRename(_) | Prompt::MoveTo(_) | Prompt::SaveInto => unreachable!("handled above"),
         Prompt::DeleteMany(files) => {
             let how = if s.delete == crate::workspace::Delete::Trash { format!("They move to {}.", crate::paths::TRASH) } else { "This cannot be undone.".to_string() };
             let names: Vec<String> = files.iter().take(6).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
@@ -1733,8 +1884,10 @@ fn generate_panel(s: &State, t: &Theme) -> El {
             let size = result.and_then(|r| r.image.as_ref()).map_or(String::new(), |(_, size)| format!("{}x{}, {}", size[0], size[1], crate::stats::size(bytes)));
             inner = inner.child(row().w_full().gap(11.0).items_center().child(shots).child(text(size).font(t.body).color(t.muted)));
         }
-        let note = format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::app::GENERATED_DIR);
-        let mut buttons = row().w_full().pt(11.0).gap(11.0).child(cancel("Discard")).child(spacer());
+        let note = format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::workspace::slashed(&s.gen_dir()));
+        let mut buttons = row().w_full().pt(11.0).gap(11.0).child(cancel("Discard"))
+            .child(button(t, "gen-dir", "Folder...", false, false).on_press(|s: &mut State| s.ask_gen_dir()))
+            .child(spacer());
         if several {
             buttons = buttons.child(button(t, "gen-keep-all", &format!("Save all {}", job.results.len()), false, false).on_press_tx(|s: &mut State, tx| s.gen_keep(true, tx)));
         }
@@ -1829,7 +1982,29 @@ fn cast_row(s: &State, t: &Theme, job: &crate::app::GenJob) -> Option<El> {
 }
 
 /// The Generate tab's side: what can be generated, and the files generated so far.
-fn generate_list(s: &State, t: &Theme) -> El {
+/// `name` in at most `room` characters: the start, `..` and the end, so a number or an
+/// extension at the end stays in sight.
+pub fn squeeze(name: &str, room: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= room || room < 8 {
+        return name.to_string();
+    }
+    let tail = (room - 2) / 2;
+    let head = room - 2 - tail;
+    format!("{}..{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
+}
+
+/// How long ago, in a few characters.
+fn age(secs: u64) -> String {
+    match secs {
+        0..60 => "now".to_string(),
+        60..3600 => format!("{} min", secs / 60),
+        3600..86_400 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
+    }
+}
+
+fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
     use crate::generate::What;
     let kinds: [(What, &str, &str, &str, usize); 3] = [
         (What::Image, "image", "AI image", "OpenAI, Leonardo", 4),
@@ -1851,22 +2026,42 @@ fn generate_list(s: &State, t: &Theme) -> El {
                 .child(text(about).font(t.body).color(t.muted).truncate()))
             .on_press(move |s: &mut State| s.ask_generate(what)));
     }
-    let mut list = col().key("generated").role("list").label("Generated files").w_full().gap(2.0);
+    let dir = crate::workspace::slashed(&s.gen_dir());
+    let mut list = col().key("generated").role("list").label("Generated files").w_full().gap(4.0);
     if s.generated.is_empty() {
-        list = list.child(text(format!("Saved results appear here, in {}/.", crate::app::GENERATED_DIR)).font(t.body).color(t.muted).w_full().wrap_anywhere());
+        list = list.child(text(format!("Saved results appear here, in {dir}/.")).font(t.body).color(t.muted).w_full().wrap_anywhere());
     }
-    for item in s.generated.iter().take(200) {
+    // A long name keeps its end in sight: that is where files of one prompt differ.
+    // (Departure Mono is 7 px wide at 11 px.)
+    let letter = crate::ui::theme::snap_size(16.5, t.scale) * 7.0 / 11.0;
+    let room = (((s.settings.tree_width as f32) - 116.0) / letter).floor().max(12.0) as usize;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for item in s.generated.iter().take(s.generated_shown) {
         let rel = item.rel.clone();
-        list = list.child(row().key(path_key("generated", &item.rel)).role("button").label(format!("{}, {}", item.name, item.kind.label())).focusable(true)
-            .w_full().h(33.0).px(8.0).gap(8.0).items_center().hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
-            .child(el().grow(1.0).min_w(0.0).child(text(item.name.clone()).font(t.body).color(t.text).truncate()))
-            .child(text(crate::stats::size(item.bytes)).font(t.body).color(t.muted))
+        let picture = match (item.kind == crate::media::Kind::Image).then(|| s.thumb(&item.rel, scale)).flatten() {
+            Some(image) => el().size(44.0, 44.0).fill(t.paper).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
+            None => el().size(44.0, 44.0).center().border(2.0, t.line_dim).child(text(item.kind.label().chars().take(3).collect::<String>().to_uppercase()).font(t.small).color(t.muted)),
+        };
+        list = list.child(row().key(path_key("generated", &item.rel)).role("button").label(format!("{}, {}", item.name, item.kind.label())).help(item.name.clone()).focusable(true)
+            .w_full().h(52.0).px(4.0).gap(8.0).items_center().hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(picture)
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(text(squeeze(&item.name, room)).font(t.body).color(t.text).truncate())
+                .child(text(format!("{} · {}", age(now.saturating_sub(item.modified)), crate::stats::size(item.bytes))).font(t.body).color(t.muted).truncate()))
             .on_press_tx(move |s: &mut State, tx| s.open_media(&rel, tx)));
+    }
+    if s.generated.len() > s.generated_shown {
+        list = list.child(row().w_full().pt(4.0).child(button(t, "generated-more", &format!("More ({} left)", s.generated.len() - s.generated_shown), false, false)
+            .on_press(|s: &mut State| s.generated_shown += crate::app::MEDIA_PAGE)));
     }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0)
         .child(row().w_full().pb(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(text("GENERATE").font(t.body).color(t.title)))
         .child(starts)
-        .child(row().w_full().pt(11.0).pb(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(text("GENERATED").font(t.body).color(t.title)))
+        .child(col().w_full().pt(11.0).pb(8.0).gap(4.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+            .child(row().w_full().gap(8.0).items_center()
+                .child(el().grow(1.0).min_w(0.0).child(text("SAVED IN").font(t.body).color(t.title).truncate()))
+                .child(small_button(t, "generated-folder".to_string(), "Folder...", "Pick the project folder new results are saved into").on_press(|s: &mut State| s.ask_gen_dir())))
+            .child(text(squeeze(&format!("{dir}/"), room + 5)).key("generated-dir").font(t.body).color(t.muted).truncate()))
         .child(col().key("generated-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
@@ -1944,8 +2139,9 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
     }
     // Skins: each chip carries its own colours, so the choice is seen before it is made.
     let mut skins = row().key("skins").role("radiogroup").label("Skin").focus_group().gap(8.0).flex_wrap();
+    let custom = s.skin_is_custom();
     for skin in &crate::ui::theme::SKINS {
-        let on = crate::ui::theme::skin(&s.settings.skin).id == skin.id;
+        let on = !custom && crate::ui::theme::skin(&s.settings.skin).id == skin.id;
         let look = Theme::new(t.scale, skin.id);
         let id = skin.id;
         skins = skins.child(row().key(format!("skin:{id}")).role("radio").label(skin.label).focusable(true).checked(on)
@@ -1961,6 +2157,62 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
             .child(text(skin.label).font(t.body).color(look.text))
             .on_press(move |s: &mut State| s.set_skin(id)));
     }
+    // The one skin the user makes: its chip shows its colours once it exists.
+    {
+        let look = Theme::of(t.scale, crate::ui::theme::CUSTOM, &s.palette_live());
+        let made = crate::ui::theme::parse_palette(&s.settings.skin_custom).is_some();
+        let mut chip = row().key("skin:custom").role("radio").label("Custom: your own colours").focusable(true).checked(custom)
+            .help("Your own skin. The first press copies the skin in use; then every colour can be changed.")
+            .h(38.0).pl(6.0).pr(11.0).gap(8.0).items_center()
+            .border(2.0, if custom { t.focus } else { t.line_dim })
+            .fill(if made { look.panel } else { t.bar })
+            .focus_ring(2.0, 2.0, t.focus);
+        if made {
+            chip = chip.child(row().a11y_hidden()
+                .child(el().size(11.0, 22.0).fill(look.paper))
+                .child(el().size(11.0, 22.0).fill(look.accent_hi))
+                .child(el().size(11.0, 22.0).fill(look.title))
+                .child(el().size(11.0, 22.0).fill(look.line)));
+        }
+        skins = skins.child(chip.child(text("Custom").font(t.body).color(if made { look.text } else { t.muted }))
+            .on_press(|s: &mut State| s.set_skin(crate::ui::theme::CUSTOM)));
+    }
+    // The palette of the user's skin: a field per colour. A valid colour shows at once.
+    let palette = (custom && s.palette_edits.len() == 22).then(|| {
+        let live = s.palette_live();
+        let colors = crate::ui::theme::parse_palette(&live);
+        let mut cells = row().key("palette").role("group").label("Colours of your skin").w_full().gap(8.0).flex_wrap();
+        for (i, name) in crate::ui::theme::NAMES.iter().enumerate() {
+            let typed = crate::ui::theme::valid_hex(&s.palette_edits[i].text);
+            let swatch = match typed.as_deref().and_then(rune::color::hex) {
+                Some(color) => el().size(22.0, 22.0).fill(color).border(2.0, t.line),
+                None => el().size(22.0, 22.0).center().border(2.0, t.accent_hi).child(text("?").font(t.small).color(t.accent_hi)),
+            };
+            cells = cells.child(row().w(286.0).gap(6.0).items_center()
+                .child(swatch.a11y_hidden())
+                .child(el().w(132.0).child(text(*name).font(t.body).color(t.text).truncate()))
+                .child(el().w(110.0).child(in_box(t, boxed_input(t, &s.palette_edits[i], &format!("palette:{i}"), &format!("{name}, as #RRGGBB"), "#RRGGBB")
+                    .on_edit(move |s: &mut State| &mut s.palette_edits[i])
+                    .on_submit(|s: &mut State, _| s.palette_keep())).w_full())));
+        }
+        let mut copies = row().key("palette-copies").w_full().gap(6.0).items_center().flex_wrap().child(text("Start again from").font(t.body).color(t.muted));
+        for skin in &crate::ui::theme::SKINS {
+            let (id, armed) = (skin.id, s.palette_armed == Some(skin.id));
+            let label = if armed { format!("Press again: replace with {}", skin.label) } else { skin.label.to_string() };
+            copies = copies.child(small_button(t, format!("palette-copy:{id}"), &label, &format!("Replace your colours with those of {}. Takes two presses.", skin.label))
+                .on_press(move |s: &mut State| s.palette_copy(id)));
+        }
+        let weak = colors.as_ref().map(|c| crate::ui::theme::issues(&c.each_ref().map(String::as_str))).unwrap_or_default();
+        let mut body = col().key("palette-card").w_full().gap(11.0)
+            .child(text("Your skin: type a colour as #RRGGBB. A valid colour shows at once; Return, another skin or closing Settings keeps it.").font(t.body).color(t.muted).w_full().wrap_anywhere())
+            .child(cells)
+            .child(copies);
+        if !weak.is_empty() {
+            let more = if weak.len() > 4 { format!(" and {} more", weak.len() - 4) } else { String::new() };
+            body = body.child(text(format!("Hard to read: {}{more}.", weak.iter().take(4).cloned().collect::<Vec<_>>().join("; "))).key("palette-weak").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
+        }
+        body
+    });
     // Each section is a titled card; the two columns keep the whole dialog in sight.
     let card = |key: &str, title: &str, about: &str, content: El| col().key(key.to_string()).role("group").label(title.to_string()).w_full().border(2.0, t.line)
         .child(row().w_full().h(38.0).px(16.0).gap(11.0).items_center().fill(t.selected)
@@ -1971,6 +2223,7 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .child(col().w_full().gap(8.0)
             .child(text("Skin").font(t.body).color(t.text))
             .child(skins))
+        .children(palette)
         .child(col().w_full().gap(8.0)
             .child(text("Font smoothing").font(t.body).color(t.text))
             .child(modes))
@@ -2274,16 +2527,19 @@ fn board(s: &State, t: &Theme) -> El {
             // The stripe takes the colour of the first tag.
             let stripe = task.tags.first().map_or(t.ink_muted, |name| t.tags[s.tag_color(name).rem_euclid(t.tags.len() as i64) as usize]);
             // The whole card can be dragged to another column; a plain press still opens it.
-            let (drag_id, start_id) = (task.id.clone(), task.id.clone());
+            let (drag_id, start_id, lift_title) = (task.id.clone(), task.id.clone(), task.title.clone());
             let lifted = s.dragging.as_deref() == Some(task.id.as_str());
             cards = cards.child(col().key(format!("card-box:{}", task.id)).w_full().padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).border_sides([2.0, 2.0, 2.0, 6.0], stripe)
                 .opacity(if lifted { 0.45 } else { 1.0 })
                 .drag_payload(CardDrag(drag_id)).drag_preview_label(task.title.clone())
-                .on_payload_drag_start(move |s: &mut State, _, _| s.dragging = Some(start_id.clone()))
+                .on_payload_drag_start(move |s: &mut State, _, _| {
+                    s.lift(&lift_title, None);
+                    s.dragging = Some(start_id.clone());
+                })
                 .on_payload_drag_end(|s: &mut State, _, _| {
                     s.dragging = None;
                     s.drop_status = None;
-                    s.drag_at = None;
+                    s.drop_ghost();
                 })
                 .child(title).child(marks).child(foot));
         }
@@ -2298,7 +2554,7 @@ fn board(s: &State, t: &Theme) -> El {
                 PayloadHoverPhase::Leave => if s.drop_status == Some(status) { s.drop_status = None },
                 _ => {
                     s.drop_status = Some(status);
-                    s.drag_at = hover.point().map(|p| [p.window_x, p.window_y]);
+                    track(s, hover);
                 }
             })
             .on_payload_drop_as(move |s: &mut State, card: &CardDrag, _, _| s.drop_task(&card.0, status))
@@ -2841,7 +3097,10 @@ fn media_list(s: &State, t: &Theme) -> El {
             .on_press(move |s: &mut State| s.open_media_dir(&open))
             .on_payload_hover(move |s: &mut State, h: &PayloadHover, _| match h.phase() {
                 PayloadHoverPhase::Leave => if s.media_drop.as_ref() == Some(&leave) { s.media_drop = None },
-                _ => s.media_drop = Some(hover.clone()),
+                _ => {
+                    track(s, h);
+                    s.media_drop = Some(hover.clone());
+                }
             })
             .on_payload_drop_as(move |s: &mut State, file: &MediaDrag, _, _| s.move_media(&file.0, &drop)));
     }
@@ -2852,6 +3111,11 @@ fn media_list(s: &State, t: &Theme) -> El {
         .child(row().w_full().pb(8.0).gap(8.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text("FOLDERS").font(t.body).color(t.title))
             .child(spacer())
+            .child(el().key("media-fold-all").role("button").label(if s.media_collapsed.is_empty() { "Collapse hierarchy: fold every folder" } else { "Unfold every folder" })
+                .help(if s.media_collapsed.is_empty() { "Collapse hierarchy: fold every folder" } else { "Unfold every folder" }).focusable(true)
+                .h(33.0).min_w(33.0).px(8.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+                .child(icon(icons::COLLAPSE, (7.0, 7.0), 2.0, t.text))
+                .on_press(|s: &mut State| s.fold_media_tree()))
             .child(small_button(t, "media-new-folder".to_string(), "+", "New folder in the shown folder").on_press(|s: &mut State| s.ask_media_folder())))
         .child(col().key("media-folders-scroll").w_full().grow(1.0).min_h(0.0).pt(8.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
@@ -2879,14 +3143,53 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
         sorts = sorts.child(chip(format!("media-sort:{}", by.label()), &label, on).help("Order by this; press again to turn the order around").on_press(move |s: &mut State| s.set_media_sort(by)));
     }
     let shown: Vec<_> = s.shown_media().collect();
-    let title = if s.media_dir.as_os_str().is_empty() { "Project folder".to_string() } else { s.media_dir.display().to_string() };
-    let header = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+    let searching = s.media_found.is_some();
+    let title = if searching { format!("Found: {}", s.media_query.text.trim()) } else if s.media_dir.as_os_str().is_empty() { "Project folder".to_string() } else { s.media_dir.display().to_string() };
+    // The search goes through the media of the whole project: names and tags.
+    let paper_button = |key: &str, label: &str, help: &str| el().key(key.to_string()).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
+        .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text(label.to_string()).font(t.body).color(t.ink));
+    let mut search = row().key("media-search-row").w_full().gap(8.0).items_center()
+        .child(el().grow(1.0).min_w(0.0).max_w(440.0).child(in_box(t, boxed_input(t, &s.media_query, "media-search", "Search the project's media by name and tag", "Search: words of a name, or #tag")
+            .on_edit(|s: &mut State| &mut s.media_query)
+            .on_submit(|s: &mut State, _| s.search_media())).w_full()))
+        .child(paper_button("media-find", "Find", "Look through the media of the whole project").on_press(|s: &mut State| s.search_media()));
+    if searching {
+        search = search.child(paper_button("media-search-clear", "Clear", "Back to the folder").on_press(|s: &mut State| s.clear_search()));
+    }
+    let mut header = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
         .child(row().w_full().gap(11.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text(title).key("media-title").font(t.heading).color(t.ink).truncate()))
             .child(text(format!("{} files, {}", shown.len(), crate::stats::size(shown.iter().map(|i| i.bytes).sum()))).key("media-count").font(t.body).color(t.ink_muted)))
-        .child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts));
+        .child(search);
+    if !s.media_tags.is_empty() {
+        let mut chips = row().key("media-tags").role("group").label("File tags").w_full().gap(4.0).items_center().flex_wrap()
+            .child(text("Tags").font(t.body).color(t.ink_muted));
+        for (name, count) in s.media_tags.iter().take(40) {
+            let (pick, on) = (name.clone(), s.media_query.text.trim().eq_ignore_ascii_case(&format!("#{name}")) && searching);
+            let mut chip = tag_chip(t, &format!("{name} {count}"), s.file_tag_color(name)).key(format!("media-tag:{name}")).role("button")
+                .label(format!("Show the {count} files tagged {name}")).focusable(true).focus_ring(2.0, 2.0, t.accent_hi);
+            if on {
+                chip = chip.border(2.0, t.ink);
+            }
+            chips = chips.child(chip.on_press(move |s: &mut State| s.search_tag(&pick)));
+        }
+        header = header.child(chips);
+    }
+    // Stars: at least so many, or none at all. Tile size: small, middle, large.
+    let mut stars = row().key("media-stars").role("radiogroup").label("Stars").gap(4.0).items_center().child(text("Stars").font(t.body).color(t.ink_muted))
+        .child(chip("media-stars:any".to_string(), "Any", s.media_stars.is_none()).on_press(|s: &mut State| s.set_media_stars(None)));
+    for (n, label, help) in [(1, "1+", "One star or more"), (2, "2+", "Two stars or more"), (3, "3", "Three stars"), (0, "None", "Files without stars")] {
+        stars = stars.child(chip(format!("media-stars:{n}"), label, s.media_stars == Some(n)).help(help).on_press(move |s: &mut State| s.set_media_stars(Some(n))));
+    }
+    let mut sizes = row().key("media-tiles").role("radiogroup").label("Tile size").gap(4.0).items_center().child(text("Tiles").font(t.body).color(t.ink_muted));
+    for (id, label, help) in [("s", "S", "Small tiles"), ("", "M", "Middle tiles"), ("l", "L", "Large tiles")] {
+        sizes = sizes.child(chip(format!("media-tile:{}", if id.is_empty() { "m" } else { id }), label, s.settings.media_tile == id).help(help).on_press(move |s: &mut State| s.set_media_tile(id)));
+    }
+    let header = header.child(row().w_full().gap(16.0).items_center().flex_wrap().child(kinds).child(spacer()).child(sorts))
+        .child(row().w_full().gap(16.0).items_center().flex_wrap().child(stars).child(spacer()).child(sizes));
     // The file commands act on the ticked tiles. The Unity project is only read, so it gets none.
-    let locked = s.locked(&s.media_dir);
+    let locked = !searching && s.locked(&s.media_dir);
     let picked = s.picked().len();
     let command = |key: &str, label: &str, help: &str, on: bool| el().key(key.to_string()).role("button").label(help.to_string()).help(help.to_string()).focusable(on).disabled(!on)
         .h(27.0).px(8.0).center().border(2.0, t.ink).opacity(if on { 1.0 } else { 0.4 }).focus_ring(2.0, 2.0, t.accent_hi)
@@ -2905,12 +3208,13 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
             .child(command("media-delete", "Delete", "Delete the ticked files", picked > 0).on_press(|s: &mut State| s.ask_media_delete())))
     };
 
+    let tile = s.tile();
     let mut grid = row().key("media-grid").w_full().flex_wrap().gap(11.0);
     for item in shown.iter().take(s.media_shown) {
         let picture = match item.kind {
             crate::media::Kind::Image => match s.thumb(&item.rel, scale) {
-                Some(image) => el().size(THUMB, 99.0).pixels_fit(image.pixels(), SurfaceFit::Fit),
-                None => el().size(THUMB, 99.0).center().child(text("?").font(t.heading).color(t.ink_muted)),
+                Some(image) => el().size(tile, tile * 0.75).pixels_fit(image.pixels(), SurfaceFit::Fit),
+                None => el().size(tile, tile * 0.75).center().child(text("?").font(t.heading).color(t.ink_muted)),
             },
             kind => {
                 let (word, color) = match kind {
@@ -2918,11 +3222,12 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
                     crate::media::Kind::Video => ("VIDEO", t.tags[3]),
                     _ => ("MODEL", t.tags[2]),
                 };
-                el().size(THUMB, 99.0).center().fill(t.paper).border(2.0, color).child(text(word).font(t.body).color(color))
+                el().size(tile, tile * 0.75).center().fill(t.paper).border(2.0, color).child(text(word).font(t.body).color(color))
             }
         };
         let (open, drag, start, pick) = (item.rel.clone(), item.rel.clone(), item.rel.clone(), item.rel.clone());
         let lifted = s.media_drag.as_ref() == Some(&item.rel);
+        let lift_name = item.name.clone();
         let ticked = s.media_picked.contains(&item.rel);
         let face = col().key(path_key("media", &item.rel)).role("button").label(format!("Open {}", item.name)).help("Press to open; drag onto a folder to move it there").focusable(true)
             .w_full().gap(6.0).focus_ring(2.0, 2.0, t.accent_hi)
@@ -2930,18 +3235,26 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
             .child(text(item.name.clone()).font(t.small).color(t.ink).truncate())
             .on_press_tx(move |s: &mut State, tx| s.open_media(&open, tx))
             .drag_payload(MediaDrag(drag)).drag_preview_label(item.name.clone())
-            .on_payload_drag_start(move |s: &mut State, _, _| s.media_drag = Some(start.clone()))
-            .on_payload_drag_end(|s: &mut State, _, _| (s.media_drag, s.media_drop) = (None, None));
+            .on_payload_drag_start(move |s: &mut State, _, _| {
+                s.lift(&lift_name, Some(&start));
+                s.media_drag = Some(start.clone());
+            })
+            .on_payload_drag_end(|s: &mut State, _, _| {
+                (s.media_drag, s.media_drop) = (None, None);
+                s.drop_ghost();
+            });
         let tick = el().key(path_key("media-pick", &item.rel)).role("checkbox").label(format!("Select {}", item.name)).focusable(true).checked(ticked)
             .size(16.0, 16.0).center().border(2.0, t.ink).fill(if ticked { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
             .children(ticked.then(|| icon(icons::CHECK, (8.0, 8.0), 1.0, t.paper)))
             .on_press(move |s: &mut State| s.toggle_pick(&pick));
-        grid = grid.child(col().w(THUMB + 20.0).padding(8.0).gap(6.0).fill(if ticked { t.paper } else { t.paper_inset }).border(2.0, if ticked { t.ink } else { t.ink_muted }).hover_fill(t.paper)
+        grid = grid.child(col().w(tile + 20.0).padding(8.0).gap(6.0).fill(if ticked { t.paper } else { t.paper_inset }).border(2.0, if ticked { t.ink } else { t.ink_muted }).hover_fill(t.paper)
             .opacity(if lifted { 0.45 } else { 1.0 })
             .child(face)
             .child(row().w_full().gap(6.0).items_center()
                 .children((!locked).then_some(tick))
-                .child(text(crate::stats::size(item.bytes)).font(t.small).color(t.ink_muted))));
+                .child(text(crate::stats::size(item.bytes)).font(t.small).color(t.ink_muted))
+                .child(spacer())
+                .children((0..s.stars(&item.rel)).map(|_| icon(icons::STAR, (7.0, 7.0), 1.0, t.accent)))));
     }
     let mut body = col().w_full().gap(16.0).pr(16.0);
     if shown.is_empty() {
@@ -3399,7 +3712,7 @@ fn chat_panel(s: &State, t: &Theme) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let mut t = Theme::new(cx.env().scale, &s.settings.skin);
+    let mut t = Theme::of(cx.env().scale, &s.settings.skin, &s.palette_live());
     t.window = cx.window_size();
     cx.focus_ring(2.0, 2.0, t.focus);
     let inset = cx.titlebar_inset();
@@ -3408,7 +3721,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
         None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
-        None if s.tab == Tab::Generate => (generate_list(s, &t), generate_panel(s, &t)),
+        None if s.tab == Tab::Generate => (generate_list(s, &t, cx.env().scale), generate_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t, cx.env().scale)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
@@ -3417,19 +3730,33 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Statistics has no list beside it.
     let body = if s.tab == Tab::Stats { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
     let body = if s.settings.chat_open { body.child(chat_panel(s, &t)) } else { body };
-    let mut root = col().w_full().h_full().fill(t.bg)
+    // The window itself takes a drag wherever no folder or column does: that is how the ghost
+    // learns where the pointer is. A drop here does nothing.
+    // Pixel text is sharp only at rest on whole pixels: a screen that fades or springs in is
+    // soft for its first frames. So every change lands at once (the screenshots of the game's
+    // page opt out); colours keep their motion.
+    let mut root = col().w_full().h_full().fill(t.bg).instant_changes()
+        .on_payload_hover(|s: &mut State, h: &PayloadHover, _| track(s, h))
+        .on_payload_drop(|_: &mut State, _, _, _| {})
         .child(top_bar(s, &t, inset))
         .child(tabs(s, &t))
         .child(page_header(s, &t))
         .child(body)
         .child(status_bar(s, &t));
-    // The dragged card follows the pointer as a label, set off so it never sits under it.
-    if let (Some(id), Some([x, y])) = (&s.dragging, s.drag_at)
-        && let Some(task) = s.tasks.iter().find(|task| &task.id == id)
-    {
-        root = root.child(el().key("card-ghost").a11y_hidden().pin(Some(x + 14.0), Some(y + 14.0), None, None).max_w(330.0).px(8.0).py(6.0)
-            .fill(t.paper).border(2.0, t.accent_hi)
-            .child(text(task.title.clone()).font(t.body).color(t.ink).truncate()));
+    // What is dragged follows the pointer as a "ghost", set off so it never sits under it.
+    if let (Some(ghost), Some([x, y])) = (&s.ghost, s.drag_at) {
+        let picture = match ghost.thumb.as_ref().and_then(|rel| s.thumb(rel, cx.env().scale)) {
+            Some(image) => el().size(44.0, 44.0).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
+            None if ghost.file => icon(icons::FILE, (11.0, 10.0), 2.0, t.ink),
+            None => icon(icons::CHECK, (8.0, 8.0), 2.0, t.ink),
+        };
+        let mut body = row().gap(8.0).items_center().child(picture)
+            .child(el().shrink().min_w(0.0).child(text(ghost.label.clone()).font(t.body).color(t.ink).truncate()));
+        if ghost.more > 0 {
+            body = body.child(el().px(6.0).h(22.0).center().fill(t.ink).child(text(format!("+{}", ghost.more)).font(t.body).color(t.paper)));
+        }
+        root = root.child(el().key(if ghost.file { "drag-ghost" } else { "card-ghost" }).a11y_hidden().pin(Some(x + 14.0), Some(y + 14.0), None, None)
+            .max_w(330.0).px(8.0).py(6.0).opacity(0.9).fill(t.paper).border(2.0, t.accent_hi).child(body));
     }
     if let Some(prompt) = &s.prompt {
         root = root.child(prompt_dialog(s, &t, prompt));

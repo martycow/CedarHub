@@ -947,7 +947,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cedarhub::ai::{Ask, KeyState, Mode, Provider};
 use cedarhub::app::AiStage;
-use rune::credentials::Credentials;
+use cedarhub::keys::Credentials;
 
 fn stage(s: &State) -> Option<AiStage> {
     s.ai_job.as_ref().map(|j| j.stage.clone())
@@ -2530,7 +2530,7 @@ fn the_prompt_writer_asks_ai_for_a_prompt_for_the_picked_model_and_only_fills_th
     use cedarhub::ai::{Ask, Mode, Provider};
     use cedarhub::app::{AiStage, GenStage};
     use cedarhub::generate::Request;
-    use rune::credentials::Credentials;
+    use cedarhub::keys::Credentials;
     use std::sync::Mutex;
     static ASKS: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
     fn writer(ask: &Ask, _: &Credentials) -> Result<String, String> {
@@ -2617,7 +2617,7 @@ fn the_telegram_bot_is_tied_by_a_code_and_a_message_waits_in_the_inbox() {
     use cedarhub::app::BotState;
     use cedarhub::store::Action;
     use cedarhub::telegram::{Call, Reply, SERVICE, Update};
-    use rune::credentials::Credentials;
+    use cedarhub::keys::Credentials;
     use std::sync::Mutex;
     // What the stand-in Telegram hands out next, and what CedarHub sent to it.
     static INBOX: Mutex<Vec<Update>> = Mutex::new(Vec::new());
@@ -2722,7 +2722,7 @@ fn an_mcp_request_is_asked_in_telegram_and_done_only_after_do_it() {
     use cedarhub::app::BotState;
     use cedarhub::remote::{Job, Press, Verb};
     use cedarhub::telegram::{Call, Reply, SERVICE, Update};
-    use rune::credentials::Credentials;
+    use cedarhub::keys::Credentials;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static INBOX: Mutex<Vec<Update>> = Mutex::new(Vec::new());
@@ -3258,4 +3258,446 @@ fn the_list_of_blocks_is_ordered_as_picked_and_the_order_is_kept() {
     f.click("block-sort:Category");
     assert_eq!(titles(&f), ["Anchor", "Combat", "Docks", "Boats"]);
     assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_order, "");
+}
+
+/// The project for the viewer tests: three pictures in `art`, one in `refs`, and two folders
+/// inside each other.
+fn gallery() -> Fixture {
+    let f = fixture();
+    for dir in ["art", "refs", "deep/inner"] {
+        fs::create_dir_all(f.root().join(dir)).unwrap();
+    }
+    for name in ["art/a dock.png", "art/b gate.png", "art/c lamp.png", "refs/russell.png"] {
+        fs::write(f.root().join(name), TINY_PNG).unwrap();
+    }
+    fs::write(f.root().join("art/readme.txt"), "not a picture").unwrap();
+    f
+}
+
+#[test]
+fn the_viewer_walks_the_pictures_of_a_folder_and_the_tree_folds_at_once() {
+    let mut f = gallery();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    assert!(f.rt.find("tree-collapse").is_some());
+    f.click_path("art");
+    f.click_path("deep");
+    f.click_path("deep/inner");
+    f.click_path("art/b gate.png");
+    assert_eq!(f.rt.state.image_place(), Some((1, 3)), "the text file is not counted");
+    let shown = |f: &Fixture| f.rt.state.asset.as_ref().unwrap().name.clone();
+    f.click("asset-next");
+    assert_eq!(shown(&f), "c lamp.png");
+    f.click("asset-next");
+    assert_eq!(shown(&f), "a dock.png", "after the last comes the first");
+    f.click("asset-prev");
+    assert_eq!(shown(&f), "c lamp.png");
+    // The arrow keys do the same while the picture has the focus.
+    f.click("asset-image");
+    f.rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(shown(&f), "b gate.png");
+    assert_eq!(f.error(), None);
+    // A lone picture has nothing to walk to.
+    f.click_path("refs");
+    f.click_path("refs/russell.png");
+    assert!(f.rt.find("asset-next").is_none() && f.rt.find("asset-prev").is_none());
+
+    // Collapse hierarchy folds every folder; the open file stays.
+    assert!(f.rt.state.rows.iter().any(|r| r.open));
+    f.click("tree-collapse");
+    assert!(f.rt.state.rows.iter().all(|r| !r.open && r.depth == 0));
+    assert_eq!(shown(&f), "russell.png");
+    f.click_path("deep");
+    assert!(f.rt.state.rows.iter().any(|r| r.name == "inner" && !r.open), "folders inside are folded too");
+}
+
+#[test]
+fn a_dragged_file_and_a_dragged_card_show_a_ghost_at_the_pointer() {
+    let mut f = gallery();
+    f.click("tab:Media");
+    f.click("media-folder:art");
+    let centre = |f: &Fixture, key: &str| {
+        let ([x, y, w, h], _) = f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown"));
+        (x + w / 2.0, y + h / 2.0)
+    };
+    let (a, b) = (centre(&f, "media:art|a dock.png"), centre(&f, "media-folder:refs"));
+    assert!(f.rt.state.ghost.is_none());
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(a.0 + 30.0, a.1 + 10.0);
+    f.rt.pointer_move(a.0 + 60.0, a.1 + 40.0);
+    f.rt.frame(0.0);
+    let ghost = f.rt.state.ghost.clone().expect("the tile is lifted");
+    assert_eq!((ghost.label.as_str(), ghost.file, ghost.more), ("a dock.png", true, 0));
+    // Over the tiles, where nothing takes the file, the ghost still follows the pointer.
+    assert!(f.rt.state.drag_at.is_some());
+    let ([x, y, ..], _) = f.rt.presented("drag-ghost").expect("the ghost is drawn");
+    assert!((x - (a.0 + 74.0)).abs() < 2.0 && (y - (a.1 + 54.0)).abs() < 2.0, "{x} {y}");
+    f.rt.pointer_move(b.0, b.1);
+    f.rt.frame(0.0);
+    f.rt.pointer_up(b.0, b.1);
+    f.rt.frame(0.0);
+    assert!(f.rt.state.ghost.is_none() && f.rt.state.drag_at.is_none() && f.rt.find("drag-ghost").is_none());
+    assert!(f.root().join("refs/a dock.png").is_file(), "the drop still moves the file");
+
+    // A drop where nothing takes the file changes nothing.
+    let (a, away) = (centre(&f, "media:art|b gate.png"), centre(&f, "media-title"));
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(a.0 + 30.0, a.1 + 10.0);
+    f.rt.pointer_move(away.0, away.1);
+    f.rt.frame(0.0);
+    assert!(f.rt.find("drag-ghost").is_some());
+    f.rt.pointer_up(away.0, away.1);
+    f.rt.frame(0.0);
+    assert!(f.rt.state.ghost.is_none() && f.root().join("art/b gate.png").is_file());
+    assert_eq!(f.error(), None);
+}
+
+#[test]
+fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::Request;
+    use cedarhub::keys::Credentials;
+    fn fake(_: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = gallery();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Generate");
+    assert_eq!(f.rt.state.gen_dir(), Path::new("generated"));
+    f.click("generated-folder");
+    assert!(f.rt.find(&path_key("save-into", Path::new("generated"))).is_some(), "the usual folder is offered before it exists");
+    f.click(&path_key("save-into", Path::new("art")));
+    assert_eq!(f.error(), None);
+    assert!(f.rt.state.prompt.is_none());
+    assert_eq!(f.rt.state.gen_dir(), Path::new("art"));
+    assert_eq!(Settings::load(&f.settings()).gen_dir, "art");
+    // The list shows what is in that folder.
+    assert_eq!(f.rt.state.generated.len(), 3);
+
+    f.click("gen-start:image");
+    f.click("gen-via:openai");
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    assert!(f.rt.find("gen-dir").is_some(), "the folder can still be changed before Save");
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join("art/a-lamp-in-fog.png").is_file() && !f.root().join("generated").exists());
+    // The saved picture is shown by the viewer in Media; Back returns to Generate.
+    assert_eq!(f.rt.state.tab, Tab::Media);
+    f.click("asset-close");
+    assert_eq!(f.rt.state.tab, Tab::Generate);
+    assert!(f.rt.state.asset.is_none());
+    // The same from the list of saved files.
+    f.click(&path_key("generated", Path::new("art/b gate.png")));
+    assert!(f.rt.state.tab == Tab::Media && f.rt.find("asset-image").is_some());
+    f.click("asset-next");
+    f.click("asset-close");
+    assert_eq!(f.rt.state.tab, Tab::Generate);
+    // A file opened in Media itself goes back to its folder.
+    f.click("tab:Media");
+    f.click("media-folder:art");
+    f.click("media:art|b gate.png");
+    f.click("asset-close");
+    assert!(f.rt.state.tab == Tab::Media && f.rt.find("media-grid").is_some());
+
+    // A picked folder that is gone falls back to the usual one.
+    f.rt.update(|s, _| s.settings.gen_dir = "no/such".to_string());
+    assert_eq!(f.rt.state.gen_dir(), Path::new("generated"));
+    // A long name keeps both ends in sight.
+    assert_eq!(cedarhub::ui::view::squeeze("a-pixel-art-concept-of-russell 12.png", 20), "a-pixel-a..ll 12.png");
+    assert_eq!(cedarhub::ui::view::squeeze("short.png", 20), "short.png");
+}
+
+#[test]
+fn a_picture_gets_tags_and_the_search_finds_it_by_tag_and_by_name() {
+    let mut f = gallery();
+    f.click("tab:Media");
+    f.click("media-folder:art");
+    f.click("media:art|a dock.png");
+    assert!(!f.root().join(".cedarhub").exists());
+    f.click("file-tag-new");
+    f.enter("Night scene");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.asset_tags, ["Night-scene"], "spaces become a dash");
+    f.click("file-tag-new");
+    f.enter("dock");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert!(f.rt.find("file-tag:dock").is_some());
+    f.click("asset-close");
+    f.click("media-folder:refs");
+    f.click("media:refs|russell.png");
+    f.click("file-tag-new");
+    f.enter("night-scene");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.asset_tags, ["Night-scene"], "one tag, however it is typed");
+    // The tags the project has are offered; typing narrows them and offers a new one.
+    assert!(f.rt.find("file-tag-pick:dock").is_some() && f.rt.find("file-tag-pick:Night-scene").is_none());
+    assert!(f.rt.find("file-tag-create").is_none());
+    f.click("file-tag-new");
+    f.enter("ni");
+    assert_eq!(f.rt.state.tag_choices(), (vec![], Some("ni".to_string())));
+    assert!(f.rt.find("file-tag-pick:dock").is_none());
+    f.click("file-tag-create");
+    assert_eq!(f.rt.state.asset_tags, ["ni", "Night-scene"]);
+    f.click("file-untag:ni");
+    f.click("file-tag-new");
+    f.enter("DO");
+    assert_eq!(f.rt.state.tag_choices().0, ["dock"]);
+    f.click("file-tag-pick:dock");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.asset_tags, ["dock", "Night-scene"]);
+    assert!(f.rt.state.file_tag_edit.text.is_empty());
+    f.click("file-untag:dock");
+    f.rt.update(|s, _| s.file_tag_edit = rune::TextEdit::new("Dock"));
+    assert_eq!(f.rt.state.tag_choices().1, None, "a tag spelled so exists");
+    f.rt.update(|s, _| s.file_tag_edit = rune::TextEdit::new(""));
+    f.click("asset-close");
+    assert_eq!(fs::read(f.root().join("refs/russell.png")).unwrap(), TINY_PNG, "the file is not changed by a tag");
+
+    let found = |f: &Fixture| f.rt.state.shown_media().map(|i| i.name.clone()).collect::<Vec<_>>();
+    assert_eq!(f.rt.state.media_tags, [("dock".to_string(), 1), ("Night-scene".to_string(), 2)]);
+    // A tag chip shows its files from the whole project.
+    f.click("media-tag:Night-scene");
+    assert_eq!(found(&f), ["a dock.png", "russell.png"]);
+    assert!(f.rt.find("media-search-clear").is_some());
+    // Words: each must be in the name or in a tag.
+    f.click("media-search");
+    f.rt.update(|s, _| s.media_query = rune::TextEdit::new("gate"));
+    f.click("media-find");
+    assert_eq!(found(&f), ["b gate.png"]);
+    f.rt.update(|s, _| s.media_query = rune::TextEdit::new("night RUSS"));
+    f.click("media-find");
+    assert_eq!(found(&f), ["russell.png"]);
+    f.rt.update(|s, _| s.media_query = rune::TextEdit::new("#dock"));
+    f.click("media-find");
+    assert_eq!(found(&f), ["a dock.png"]);
+    // Opened from the search, the viewer walks what was found.
+    f.click("media-tag:Night-scene");
+    f.click("media:art|a dock.png");
+    assert_eq!(f.rt.state.image_place(), Some((0, 2)));
+    f.click("asset-next");
+    assert_eq!(f.rt.state.asset.as_ref().unwrap().name, "russell.png");
+    f.click("asset-close");
+    assert_eq!(found(&f).len(), 2, "Back returns to what was found");
+    f.click("media-search-clear");
+    assert!(f.rt.state.media_found.is_none());
+
+    // Tags follow a moved file, and a removed tag is gone.
+    f.rt.update(|s, _| s.move_media(Path::new("art/a dock.png"), Path::new("refs")));
+    f.click("media-tag:dock");
+    assert_eq!(f.rt.state.shown_media().map(|i| i.rel.clone()).collect::<Vec<_>>(), [PathBuf::from("refs/a dock.png")]);
+    f.click("media:refs|a dock.png");
+    f.click("file-untag:dock");
+    assert_eq!(f.rt.state.asset_tags, ["Night-scene"]);
+    f.click("asset-close");
+    assert_eq!(found(&f), Vec::<String>::new());
+    assert_eq!(f.error(), None);
+}
+
+#[test]
+fn a_skin_of_ones_own_starts_as_a_copy_and_its_colours_are_typed() {
+    use cedarhub::ui::theme::{SKINS, Theme, parse_palette};
+    let mut f = fixture();
+    f.click("settings");
+    f.click("skin:reef");
+    assert!(f.rt.find("palette").is_none());
+    f.click("skin:custom");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.settings.skin, "custom");
+    let stored = |f: &Fixture| Settings::load(&f.settings());
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[3].colors[0], "it starts as the skin in use");
+    assert!(f.rt.find("palette").is_some() && f.rt.find("palette-weak").is_none());
+
+    // A valid colour shows at once and is kept by Return.
+    f.rt.update(|s, _| s.palette_edits[0] = rune::TextEdit::new("102030"));
+    assert!(Theme::of(2.0, "custom", &f.rt.state.palette_live()).bg == rune::color::hex("#102030").unwrap());
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[3].colors[0], "not stored before Return");
+    f.click("palette:0");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], "#102030");
+    // Something that is not a colour changes nothing.
+    f.rt.update(|s, _| s.palette_edits[1] = rune::TextEdit::new("blue"));
+    f.rt.update(|s, _| s.palette_keep());
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[1], SKINS[3].colors[1]);
+    // Text in the colour of the panel is named as hard to read.
+    let panel = SKINS[3].colors[3];
+    f.rt.update(|s, _| s.palette_edits[6] = rune::TextEdit::new(panel));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("palette-weak").is_some());
+
+    // Another skin and back: the user's colours are still there, kept on the way.
+    f.click("skin:lava");
+    assert_eq!(f.rt.state.settings.skin, "lava");
+    f.click("skin:custom");
+    let own = parse_palette(&stored(&f).skin_custom).unwrap();
+    assert_eq!((own[0].as_str(), own[6].as_str()), ("#102030", panel));
+    // Starting again from a built-in skin takes two presses.
+    f.rt.update(|s, _| s.palette_copy("candy"));
+    assert_eq!(parse_palette(&f.rt.state.settings.skin_custom).unwrap()[0], "#102030");
+    f.rt.update(|s, _| s.palette_copy("candy"));
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[4].colors[0]);
+    assert_eq!(f.error(), None);
+}
+
+/// A screen that is switched to stands whole in the first frame: nothing fades or slides in,
+/// so the pixel text is never drawn half-way.
+#[test]
+fn a_switched_screen_is_whole_at_once() {
+    let mut f = gallery();
+    for (tab, key) in [("Media", "media-folders"), ("Stats", "stats"), ("Files", "tree"), ("Media", "media-search-row")] {
+        let (x, y) = f.rt.find(&format!("tab:{tab}")).unwrap();
+        f.rt.pointer_down(x, y);
+        f.rt.pointer_up(x, y);
+        f.rt.frame(0.016);
+        let (first, opacity) = f.rt.presented(key).unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(opacity, 1.0, "{key} fades in");
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+        let (settled, _) = f.rt.presented(key).unwrap();
+        assert_eq!(first, settled, "{key} moves after its first frame");
+    }
+    // A dialog too.
+    let (x, y) = f.rt.find("settings").unwrap();
+    f.rt.pointer_down(x, y);
+    f.rt.pointer_up(x, y);
+    f.rt.frame(0.016);
+    for key in ["settings-dialog", "settings-version"] {
+        assert_eq!(f.rt.presented(key).unwrap().1, 1.0, "{key} fades in");
+    }
+}
+
+#[test]
+fn media_files_get_stars_a_description_and_comments_and_the_shown_one_can_be_deleted() {
+    let enter = |f: &mut Fixture| {
+        f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        f.rt.frame(0.0);
+    };
+    let mut f = gallery();
+    f.click("tab:Media");
+    // One button folds every folder with folders inside, the next press unfolds them.
+    assert!(f.rt.find("media-folder:deep|inner").is_some());
+    f.click("media-fold-all");
+    assert!(f.rt.find("media-folder:deep|inner").is_none() && f.rt.find("media-folder:deep").is_some());
+    f.click("media-fold-all");
+    assert!(f.rt.find("media-folder:deep|inner").is_some());
+
+    f.click("media-folder:art");
+    // Tiles in three sizes; the choice is kept.
+    assert_eq!(f.rt.state.tile(), 132.0);
+    f.click("media-tile:l");
+    assert_eq!(f.rt.state.tile(), 264.0);
+    assert_eq!(Settings::load(&f.settings()).media_tile, "l");
+    f.click("media-tile:m");
+    assert_eq!(Settings::load(&f.settings()).media_tile, "");
+
+    f.click("media:art|b gate.png");
+    assert!(!f.root().join(".cedarhub").exists(), "looking writes nothing");
+    assert!(f.rt.find("asset-created").is_some() && f.rt.find("asset-generated").is_none());
+    // Stars: a press gives them, the same press again takes them away.
+    f.click("asset-star:2");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.asset_meta.rating, 2);
+    f.click("asset-star:2");
+    assert_eq!(f.rt.state.asset_meta.rating, 0);
+    f.click("asset-star:3");
+    // A description is kept by its Save button, or when the viewer moves on.
+    f.click("asset-desc");
+    f.enter("The north gate at night");
+    assert!(f.rt.state.description_dirty());
+    f.click("asset-desc-save");
+    assert!(!f.rt.state.description_dirty() && f.rt.find("asset-desc-save").is_none());
+    f.click("asset-desc");
+    f.rt.update(|s, _| s.asset_desc = rune::TextEdit::new("The north gate"));
+    f.click("asset-next");
+    assert_eq!(f.rt.state.asset.as_ref().unwrap().name, "c lamp.png");
+    assert_eq!(f.rt.state.asset_meta.rating, 0);
+    f.click("asset-star:1");
+    f.click("asset-prev");
+    assert_eq!(f.rt.state.asset_meta.description, "The north gate");
+    assert_eq!(f.rt.state.asset_meta.rating, 3);
+    // Comments, newest kept in a list; each can be removed.
+    for body in ["Too dark", "Try a warmer lamp"] {
+        f.click("comment-new");
+        f.enter(body);
+        enter(&mut f);
+    }
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.asset_comments.len(), 2);
+    let first = f.rt.state.asset_comments.iter().find(|c| c.body == "Too dark").unwrap().id;
+    f.click(&format!("comment-delete:{first}"));
+    assert_eq!(f.rt.state.asset_comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>(), ["Try a warmer lamp"]);
+    assert_eq!(fs::read(f.root().join("art/b gate.png")).unwrap(), TINY_PNG, "the file itself is not changed");
+    f.click("asset-close");
+
+    // The gallery filters by stars.
+    let shown = |f: &Fixture| f.rt.state.shown_media().map(|i| i.name.clone()).collect::<Vec<_>>();
+    f.click("media-stars:1");
+    assert_eq!(shown(&f), ["b gate.png", "c lamp.png"]);
+    f.click("media-stars:2");
+    assert_eq!(shown(&f), ["b gate.png"]);
+    f.click("media-stars:0");
+    assert_eq!(shown(&f), ["a dock.png"]);
+    f.click("media-stars:any");
+    assert_eq!(shown(&f).len(), 3);
+
+    // Delete in the viewer asks first, then shows the next picture.
+    f.click("media:art|b gate.png");
+    f.click("asset-delete");
+    assert!(f.root().join("art/b gate.png").exists(), "nothing is deleted before the answer");
+    f.click("prompt-delete");
+    assert_eq!(f.error(), None);
+    assert!(!f.root().join("art/b gate.png").exists());
+    assert_eq!(f.rt.state.asset.as_ref().unwrap().name, "c lamp.png");
+    assert_eq!(f.rt.state.image_place(), Some((1, 2)));
+    // What was kept about the deleted file is gone with it.
+    let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
+    assert!(store.file_comments(Path::new("art/b gate.png")).unwrap().is_empty());
+    assert_eq!(store.file_meta(Path::new("art/b gate.png")).unwrap().rating, 0);
+    // The last picture of a folder closes the viewer.
+    f.click("asset-delete");
+    f.click("prompt-delete");
+    f.click("asset-delete");
+    f.click("prompt-delete");
+    assert!(f.rt.state.asset.is_none() && f.rt.find("media-empty").is_some());
+}
+
+#[test]
+fn a_generated_picture_keeps_its_prompt_and_settings() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::Request;
+    use cedarhub::keys::Credentials;
+    fn fake(_: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = gallery();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Generate");
+    f.click("gen-start:image");
+    f.click("gen-via:openai");
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    // The saved picture opens with what made it.
+    assert!(f.rt.find("asset-generated").is_some());
+    assert_eq!(f.rt.state.asset_meta.prompt, "A lamp in fog");
+    assert!(f.rt.state.asset_meta.settings.contains("OpenAI"), "{}", f.rt.state.asset_meta.settings);
+    // It stays with the file when the file is renamed.
+    let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
+    store.rename_path(Path::new("generated/a-lamp-in-fog.png"), Path::new("art/lamp.png")).unwrap();
+    assert_eq!(store.file_meta(Path::new("art/lamp.png")).unwrap().prompt, "A lamp in fog");
 }

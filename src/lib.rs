@@ -11,6 +11,7 @@ pub mod blender;
 pub mod document;
 pub mod cards;
 pub mod game;
+pub mod keys;
 pub mod generate;
 pub mod leonardo;
 pub mod markdown;

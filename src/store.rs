@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 5] = ["
+const MIGRATIONS: [&str; 6] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -162,6 +162,31 @@ CREATE TABLE request (
     args       TEXT NOT NULL,
     state      TEXT NOT NULL DEFAULT 'waiting'
 );
+", "
+-- Version 7: tags on project files (pictures and other media), found again by the search in
+-- Media. The path is the file's, relative to the project, with `/`.
+CREATE TABLE file_tag (
+    rel_path TEXT NOT NULL,
+    tag      TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (rel_path, tag)
+);
+CREATE INDEX file_tag_by_tag ON file_tag (tag);
+-- What the user says about a media file: stars (0 to 3) and a description; for a generated
+-- file also the prompt as it went and the settings of the generation.
+CREATE TABLE file_meta (
+    rel_path    TEXT PRIMARY KEY,
+    rating      INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    prompt      TEXT NOT NULL DEFAULT '',
+    settings    TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE file_comment (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    body       TEXT NOT NULL
+);
+CREATE INDEX file_comment_by_path ON file_comment (rel_path);
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -305,6 +330,37 @@ impl Kind {
 pub const TASK_STATUSES: [(&str, &str); 4] = [("backlog", "Backlog"), ("todo", "To do"), ("doing", "Doing"), ("done", "Done")];
 pub const BLOCK_STATUSES: [(&str, &str); 3] = [("draft", "Draft"), ("review", "Review"), ("final", "Final")];
 /// The local date (`YYYY-MM-DD`) and hour of the day, from SQLite's clock.
+/// A time in seconds since 1970 as local `YYYY-MM-DD HH:MM`.
+pub fn local_stamp(secs: u64) -> Option<String> {
+    let conn = Connection::open_in_memory().ok()?;
+    conn.query_row("SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch', 'localtime')", params![secs as i64], |r| r.get(0)).ok()
+}
+
+/// The most stars a file can have.
+pub const MAX_STARS: i64 = 3;
+/// The longest description or comment of a file, in characters.
+pub const MAX_FILE_TEXT: usize = 4000;
+
+/// What the project database keeps about one media file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileMeta {
+    /// 0 to [`MAX_STARS`].
+    pub rating: i64,
+    pub description: String,
+    /// For a generated file: the prompt as it went, and the provider, model and settings.
+    pub prompt: String,
+    pub settings: String,
+}
+
+/// A comment on a media file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileComment {
+    pub id: i64,
+    /// Local `YYYY-MM-DD HH:MM`.
+    pub at: String,
+    pub body: String,
+}
+
 pub fn local_clock() -> Option<(String, u32)> {
     let conn = Connection::open_in_memory().ok()?;
     conn.query_row("SELECT date('now', 'localtime'), CAST(strftime('%H', 'now', 'localtime') AS INTEGER)", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()
@@ -1051,9 +1107,143 @@ impl Store {
         Ok(self.conn.query_row("SELECT rel_path FROM file_ref WHERE id = ?1", params![id], |r| r.get::<_, String>(0)).optional()?.map(PathBuf::from))
     }
 
+    /// The tags of the project file `rel`, by name.
+    pub fn file_tags(&self, rel: &Path) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare("SELECT tag FROM file_tag WHERE rel_path = ?1 ORDER BY lower(tag)")?;
+        let rows = q.query_map(params![crate::workspace::slashed(rel)], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Puts the tag on the file. The same rules as for a task's tag; a tag is spelled the way
+    /// it was first written.
+    pub fn tag_file(&self, rel: &Path, name: &str) -> Result<()> {
+        let name = name.trim().trim_start_matches('#').trim();
+        if name.is_empty() || name.chars().count() > MAX_TAG_CHARS || name.chars().any(|c| c.is_control() || c == ',' || c.is_whitespace()) {
+            return Err(StoreError::Invalid(format!("A file tag is 1 to {MAX_TAG_CHARS} characters, without commas and spaces")));
+        }
+        let known: Option<String> = self.conn.query_row("SELECT tag FROM file_tag WHERE tag = ?1 LIMIT 1", params![name], |r| r.get(0)).optional()?;
+        self.conn.execute("INSERT OR IGNORE INTO file_tag (rel_path, tag) VALUES (?1, ?2)", params![crate::workspace::slashed(rel), known.as_deref().unwrap_or(name)])?;
+        Ok(())
+    }
+
+    /// Takes the tag off the file.
+    pub fn untag_file(&self, rel: &Path, name: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM file_tag WHERE rel_path = ?1 AND tag = ?2", params![crate::workspace::slashed(rel), name])?;
+        Ok(())
+    }
+
+    /// Every file tag in use with the number of files that carry it, by name.
+    pub fn file_tag_counts(&self) -> Result<Vec<(String, i64)>> {
+        let mut q = self.conn.prepare("SELECT min(tag), count(*) FROM file_tag GROUP BY lower(tag) ORDER BY lower(tag)")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every tagged file with its tags: (path, tag) pairs.
+    pub fn tagged_files(&self) -> Result<Vec<(PathBuf, String)>> {
+        let mut q = self.conn.prepare("SELECT rel_path, tag FROM file_tag ORDER BY rel_path")?;
+        let rows = q.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets the tags, stars, description and comments of the deleted file or folder `rel`.
+    pub fn forget_path(&self, rel: &Path) -> Result<()> {
+        let path = crate::workspace::slashed(rel);
+        for table in ["file_tag", "file_meta", "file_comment"] {
+            self.conn.execute(&format!("DELETE FROM {table} WHERE rel_path = ?1 OR substr(rel_path, 1, length(?1) + 1) = ?1 || '/'"), params![path])?;
+        }
+        Ok(())
+    }
+
+    /// The stars, the description and the generation record of the file `rel`; empty when
+    /// nothing was stored.
+    pub fn file_meta(&self, rel: &Path) -> Result<FileMeta> {
+        let found = self.conn.query_row("SELECT rating, description, prompt, settings FROM file_meta WHERE rel_path = ?1", params![crate::workspace::slashed(rel)],
+            |r| Ok(FileMeta { rating: r.get(0)?, description: r.get(1)?, prompt: r.get(2)?, settings: r.get(3)? })).optional()?;
+        Ok(found.unwrap_or_default())
+    }
+
+    fn meta_row(&self, rel: &Path) -> Result<String> {
+        let path = crate::workspace::slashed(rel);
+        self.conn.execute("INSERT OR IGNORE INTO file_meta (rel_path) VALUES (?1)", params![path])?;
+        Ok(path)
+    }
+
+    /// Gives the file 0 to [`MAX_STARS`] stars.
+    pub fn set_file_rating(&self, rel: &Path, stars: i64) -> Result<()> {
+        if !(0..=MAX_STARS).contains(&stars) {
+            return Err(StoreError::Invalid(format!("A file has 0 to {MAX_STARS} stars")));
+        }
+        let path = self.meta_row(rel)?;
+        self.conn.execute("UPDATE file_meta SET rating = ?2 WHERE rel_path = ?1", params![path, stars])?;
+        Ok(())
+    }
+
+    pub fn set_file_description(&self, rel: &Path, text: &str) -> Result<()> {
+        if text.chars().count() > MAX_FILE_TEXT {
+            return Err(StoreError::Invalid(format!("A description is up to {MAX_FILE_TEXT} characters")));
+        }
+        let path = self.meta_row(rel)?;
+        self.conn.execute("UPDATE file_meta SET description = ?2 WHERE rel_path = ?1", params![path, text.trim()])?;
+        Ok(())
+    }
+
+    /// Records what a generated file was made from: the prompt as it went and the settings.
+    pub fn set_file_generation(&self, rel: &Path, prompt: &str, settings: &str) -> Result<()> {
+        let path = self.meta_row(rel)?;
+        self.conn.execute("UPDATE file_meta SET prompt = ?2, settings = ?3 WHERE rel_path = ?1", params![path, prompt, settings])?;
+        Ok(())
+    }
+
+    /// The stars of every rated file.
+    pub fn file_ratings(&self) -> Result<Vec<(PathBuf, i64)>> {
+        let mut q = self.conn.prepare("SELECT rel_path, rating FROM file_meta WHERE rating > 0")?;
+        let rows = q.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The comments on the file, oldest first.
+    pub fn file_comments(&self, rel: &Path) -> Result<Vec<FileComment>> {
+        let mut q = self.conn.prepare("SELECT id, strftime('%Y-%m-%d %H:%M', created_at, 'localtime'), body FROM file_comment WHERE rel_path = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![crate::workspace::slashed(rel)], |r| Ok(FileComment { id: r.get(0)?, at: r.get(1)?, body: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_file_comment(&self, rel: &Path, body: &str) -> Result<()> {
+        let body = body.trim();
+        if body.is_empty() || body.chars().count() > MAX_FILE_TEXT {
+            return Err(StoreError::Invalid(format!("A comment is 1 to {MAX_FILE_TEXT} characters")));
+        }
+        self.conn.execute(&format!("INSERT INTO file_comment (rel_path, created_at, body) VALUES (?1, {NOW}, ?2)"), params![crate::workspace::slashed(rel), body])?;
+        Ok(())
+    }
+
+    pub fn delete_file_comment(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM file_comment WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Follows a rename of the file or folder `old` to `new`, so references keep pointing at
     /// the same files. A reference already at a new path is left alone.
     pub fn rename_path(&self, old: &Path, new: &Path) -> Result<()> {
+        let mut q = self.conn.prepare("SELECT DISTINCT rel_path FROM file_tag")?;
+        let tagged: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for path in tagged {
+            if let Ok(rest) = Path::new(&path).strip_prefix(old) {
+                let moved = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+                self.conn.execute("UPDATE OR IGNORE file_tag SET rel_path = ?2 WHERE rel_path = ?1", params![path, crate::workspace::slashed(&moved)])?;
+            }
+        }
+        for table in ["file_meta", "file_comment"] {
+            let mut q = self.conn.prepare(&format!("SELECT DISTINCT rel_path FROM {table}"))?;
+            let known: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for path in known {
+                if let Ok(rest) = Path::new(&path).strip_prefix(old) {
+                    let moved = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+                    self.conn.execute(&format!("UPDATE OR IGNORE {table} SET rel_path = ?2 WHERE rel_path = ?1"), params![path, crate::workspace::slashed(&moved)])?;
+                }
+            }
+        }
         let mut q = self.conn.prepare("SELECT id, rel_path FROM file_ref")?;
         let refs: Vec<(String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         for (id, path) in refs {

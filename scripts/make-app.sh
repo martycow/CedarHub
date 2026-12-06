@@ -33,8 +33,22 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# An ad-hoc signature: enough for this Mac to run the bundle. It is not a Developer ID, so the
-# app is for the machine that built it.
-codesign --force --sign - "$app" >/dev/null 2>&1 || echo "note: codesign failed; the app still runs on this Mac" >&2
+# Signed with the identity of scripts/make-signing-identity.sh when this Mac has it: then every
+# build is the same application to the Keychain, and its "Always Allow" lasts over updates.
+# Otherwise an ad-hoc signature: enough for this Mac to run the bundle, but new with every
+# build. Neither is a Developer ID, so the app is for the machine that built it.
+identity="CedarHub Local Signing"
+signed=""
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$identity\""; then
+    if codesign --force --sign "$identity" "$app" >/dev/null 2>&1; then
+        signed="signed as $identity"
+    else
+        echo "note: could not sign as \"$identity\" (codesign was not let at the key?); using an ad-hoc signature" >&2
+    fi
+fi
+if [ -z "$signed" ]; then
+    signed="ad-hoc signature"
+    codesign --force --sign - "$app" >/dev/null 2>&1 || echo "note: codesign failed; the app still runs on this Mac" >&2
+fi
 
-echo "$app ($("$app/Contents/MacOS/CedarHub" --version))"
+echo "$app ($("$app/Contents/MacOS/CedarHub" --version), $signed)"

@@ -2,7 +2,7 @@
 //! all of it; the reply is bytes that the user looks at before they become a project file.
 
 use base64::Engine;
-use rune::credentials::Credentials;
+use crate::keys::Credentials;
 use serde_json::{Value, json};
 
 use crate::ai::Http;
@@ -144,6 +144,19 @@ impl Request {
         match self.image_via() {
             Some(Via::Leonardo) => "cloud.leonardo.ai (Leonardo API), paid from the credits of your Leonardo key. The pictures stay private in your Leonardo library",
             _ => self.what.destination(),
+        }
+    }
+
+    /// The provider, the model and the settings in one line, kept with a saved result.
+    pub fn summary(&self) -> String {
+        match (self.what, self.via) {
+            (What::Image, Via::Leonardo) => {
+                let leave_out = if self.leonardo.negative.is_empty() { String::new() } else { format!(", leave out: {}", self.leonardo.negative) };
+                format!("Leonardo {}, {}{leave_out}", self.leonardo.model().label, self.leonardo.summary())
+            }
+            (What::Image, _) => format!("OpenAI {}, {}", self.model(), self.size),
+            (What::Sound, _) => format!("ElevenLabs {}, {}", self.model(), if self.seconds == 0 { "length auto".to_string() } else { format!("{} s", self.seconds) }),
+            (What::Model, _) => format!("Blender MCP generate_3d ({})", self.command),
         }
     }
 
