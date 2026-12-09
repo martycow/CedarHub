@@ -3,8 +3,9 @@
 ## AI Usage Disclaimer
 
 ```PlainText
-CedarHub was created using Claude Code. Even though it was made by AI and has AI pictures/sounds/models generators, the author urges you NOT to use AI-generated art in final
-version of the game. The purpose of AI art generators are only for CONCEPTING!
+CedarHub was created using Claude Code. Even though it was made by AI and 
+has AI art generators, the author urges you NOT to use AI-generated art in final
+version of the game. The purpose of AI art generators are only for CONCEPTING and PROTOTYPING!
 ```
 
 ## What it is
