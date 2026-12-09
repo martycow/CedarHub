@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 7] = ["
+const MIGRATIONS: [&str; 8] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -206,6 +206,14 @@ CREATE TABLE IF NOT EXISTS file_comment (
 CREATE INDEX IF NOT EXISTS file_comment_by_path ON file_comment (rel_path);
 -- A task can stand under one other task (its parent), which itself stands under none.
 ALTER TABLE task ADD COLUMN parent_id TEXT REFERENCES task (id) ON DELETE CASCADE;
+", "
+-- Version 9: a task has a short number (#12), which a commit message can name, and may be a
+-- milestone of the timeline. Existing tasks are numbered in the order they were made.
+ALTER TABLE task ADD COLUMN number INTEGER;
+ALTER TABLE task ADD COLUMN milestone INTEGER NOT NULL DEFAULT 0;
+UPDATE task SET number = (
+    SELECT count(*) FROM task o JOIN entity oe ON oe.id = o.id JOIN entity me ON me.id = task.id
+    WHERE oe.created_at < me.created_at OR (oe.created_at = me.created_at AND o.id <= task.id));
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -399,6 +407,11 @@ pub struct Task {
     /// The task this one stands under. A task with a parent has no tasks under it. Set when
     /// the task is made ([`Store::add_subtask`]), not by `save_task`.
     pub parent: Option<String>,
+    /// The short number of the task, from 1 in the order tasks were made: `#12` in a commit
+    /// message names it. Never reused.
+    pub number: i64,
+    /// A milestone of the timeline. Changed with [`Store::set_milestone`].
+    pub milestone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -772,7 +785,7 @@ impl Store {
         let mut q = self.conn.prepare(
             "SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date, e.created_at, t.done_at,
                     (SELECT group_concat(name, char(31)) FROM (SELECT g.name FROM task_tag x JOIN tag g ON g.name = x.tag WHERE x.task_id = t.id ORDER BY lower(g.name))),
-                    t.parent_id
+                    t.parent_id, coalesce(t.number, 0), t.milestone
              FROM task t JOIN entity e ON e.id = t.id
              ORDER BY t.status = 'done', t.priority DESC, e.created_at, t.id",
         )?;
@@ -789,9 +802,27 @@ impl Store {
                 done_at: r.get(7)?,
                 tags: tags.map(|t| t.split('\u{1f}').map(str::to_string).collect()).unwrap_or_default(),
                 parent: r.get(9)?,
+                number: r.get(10)?,
+                milestone: r.get::<_, i64>(11)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The date `days` days from `date`, `YYYY-MM-DD`.
+    pub fn date_from(&self, date: &str, days: i64) -> Result<String> {
+        Ok(self.conn.query_row("SELECT coalesce(date(?1, ?2), '')", params![date, format!("{days:+} days")], |r| r.get(0))?)
+    }
+
+    /// How many days `b` is after `a`.
+    pub fn days_between(&self, a: &str, b: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT coalesce(cast(julianday(?2) - julianday(?1) AS INTEGER), 0)", params![a, b], |r| r.get(0))?)
+    }
+
+    /// Makes a task a milestone of the timeline, or an ordinary task again.
+    pub fn set_milestone(&self, id: &str, on: bool) -> Result<()> {
+        self.conn.execute("UPDATE task SET milestone = ?2 WHERE id = ?1", params![id, on as i64])?;
+        Ok(())
     }
 
     /// Today's date where the user is, `YYYY-MM-DD`, for telling overdue tasks.
@@ -902,7 +933,7 @@ impl Store {
         let title = check_title(title)?;
         let tx = self.conn.unchecked_transaction()?;
         let id = self.new_entity(Kind::Task)?;
-        self.conn.execute("INSERT INTO task (id, title) VALUES (?1, ?2)", params![id, title])?;
+        self.conn.execute("INSERT INTO task (id, title, number) VALUES (?1, ?2, (SELECT coalesce(max(number), 0) + 1 FROM task))", params![id, title])?;
         tx.commit()?;
         Ok(id)
     }
@@ -919,7 +950,7 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         let id = self.new_entity(Kind::Task)?;
-        self.conn.execute("INSERT INTO task (id, title, parent_id) VALUES (?1, ?2, ?3)", params![id, title, parent])?;
+        self.conn.execute("INSERT INTO task (id, title, parent_id, number) VALUES (?1, ?2, ?3, (SELECT coalesce(max(number), 0) + 1 FROM task))", params![id, title, parent])?;
         tx.commit()?;
         Ok(id)
     }
@@ -1433,6 +1464,7 @@ mod tests {
         assert_eq!(s.linked("t").unwrap()[0].title, "Block");
         let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(s.tasks().unwrap().iter().map(|t| t.number).collect::<Vec<_>>(), [1], "an older task gets a number");
         // The cascade from the rebuilt entity table still works.
         s.delete("b").unwrap();
         assert!(s.blocks().unwrap().is_empty() && s.linked("t").unwrap().is_empty());
@@ -1469,6 +1501,11 @@ mod tests {
 
         let mut t = s.tasks().unwrap().into_iter().find(|t| t.id == a).unwrap();
         assert!(t.done_at.is_none() && !t.created_at.is_empty());
+        // Tasks are numbered in the order they are made, and a number is not given twice.
+        assert_eq!(s.tasks().unwrap().iter().map(|t| (t.title.as_str(), t.number, t.milestone)).collect::<Vec<_>>(), [("Record wind", 1, false), ("Sketch the gate", 2, false)]);
+        s.set_milestone(&b, true).unwrap();
+        assert!(s.tasks().unwrap()[1].milestone);
+        assert_eq!((s.date_from("2026-12-30", 3).unwrap(), s.days_between("2026-12-30", "2027-01-02").unwrap()), ("2027-01-02".to_string(), 3));
         t.status = "done".to_string();
         s.save_task(&t).unwrap();
         assert!(s.tasks().unwrap().into_iter().find(|t| t.id == a).unwrap().done_at.is_some());

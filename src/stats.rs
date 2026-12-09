@@ -221,7 +221,7 @@ mod tests {
     use super::*;
 
     fn task(title: &str, status: &str, due: Option<&str>, created: &str, done: Option<&str>, tags: &[&str]) -> Task {
-        Task { id: title.to_string(), title: title.to_string(), status: status.to_string(), notes_md: String::new(), priority: if title == "a" { 3 } else { 0 }, due_date: due.map(str::to_string), created_at: format!("{created}T10:00:00Z"), done_at: done.map(|d| format!("{d}T10:00:00Z")), tags: tags.iter().map(|t| t.to_string()).collect() , parent: None }
+        Task { id: title.to_string(), title: title.to_string(), status: status.to_string(), notes_md: String::new(), priority: if title == "a" { 3 } else { 0 }, due_date: due.map(str::to_string), created_at: format!("{created}T10:00:00Z"), done_at: done.map(|d| format!("{d}T10:00:00Z")), tags: tags.iter().map(|t| t.to_string()).collect() , parent: None, number: 0, milestone: false }
     }
 
     #[test]

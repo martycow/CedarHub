@@ -90,18 +90,91 @@ pub enum Tab {
     Media,
     /// Everything that generates media with AI: pictures, 3D models, sounds.
     Generate,
+    /// The dev log: what happened on each day (tasks, commits, generated files). Read-only.
+    Log,
 }
+
+/// One day of the dev log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Day {
+    /// `YYYY-MM-DD`, local.
+    pub date: String,
+    /// Tasks marked done and tasks made on the day: (number, title, id).
+    pub done: Vec<(i64, String, String)>,
+    pub added: Vec<(i64, String, String)>,
+    pub commits: Vec<crate::gitlog::Commit>,
+    /// Files of the folder generated media is saved into that were written on the day.
+    pub generated: Vec<PathBuf>,
+    /// The day's note, `devlog/<date>.md`, when it exists.
+    pub note: Option<PathBuf>,
+}
+
+impl Day {
+    /// The day as Markdown: the start of its note.
+    pub fn markdown(&self) -> String {
+        let mut out = format!("# Dev log {}\n", self.date);
+        let tasks = |list: &[(i64, String, String)]| list.iter().map(|(n, title, _)| format!("- #{n} {title}\n")).collect::<String>();
+        if !self.done.is_empty() {
+            out.push_str(&format!("\n## Done\n\n{}", tasks(&self.done)));
+        }
+        if !self.added.is_empty() {
+            out.push_str(&format!("\n## New tasks\n\n{}", tasks(&self.added)));
+        }
+        if !self.commits.is_empty() {
+            out.push_str("\n## Commits\n\n");
+            for c in &self.commits {
+                out.push_str(&format!("- `{}` {} ({})\n", c.hash, c.subject, c.time));
+            }
+        }
+        if !self.generated.is_empty() {
+            out.push_str("\n## Generated\n\n");
+            for rel in &self.generated {
+                out.push_str(&format!("- {}\n", workspace::slashed(rel)));
+            }
+        }
+        out.push_str("\n## Notes\n\n");
+        out
+    }
+}
+
+/// The folder the notes of the dev log are written into.
+pub const LOG_DIR: &str = "devlog";
+/// How many days back the dev log looks.
+pub const LOG_DAYS: i64 = 30;
+
+/// How the tasks are shown while none is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskView {
+    #[default]
+    Board,
+    Timeline,
+}
+
+/// The timeline: its first day, how many days it spans, and a row per task with a due date:
+/// (task, the day its bar starts, the day it is due), days counted from the first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Timeline {
+    pub start: String,
+    pub days: i64,
+    pub today: i64,
+    pub rows: Vec<(Task, i64, i64)>,
+    /// Open tasks without a due date: they have no place on the line.
+    pub undated: usize,
+}
+
+/// The longest span the timeline draws, in days.
+pub const TIMELINE_DAYS: i64 = 126;
 
 impl Tab {
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log)
     }
 
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate => None,
+            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -804,6 +877,15 @@ pub struct State {
     pub tags: Vec<Tag>,
     pub tag_filter: Option<String>,
     pub tag_edit: TextEdit,
+    /// The commits of the game's repository as read last, newest first, the repository they
+    /// came from, and what reads them (a stand-in in tests).
+    pub commits: Vec<crate::gitlog::Commit>,
+    pub repo: Option<PathBuf>,
+    pub git_reader: fn(&Path, Option<&str>) -> Result<Vec<crate::gitlog::Commit>, String>,
+    /// The days of the dev log, newest first.
+    pub log: Vec<Day>,
+    /// Tasks without an open task: the board or the timeline.
+    pub task_view: TaskView,
     /// The project's files as read last, for the palette, the search and the `[[...]]` links;
     /// and the links found in the texts: (from, to).
     pub project: crate::find::Files,
@@ -1073,6 +1155,11 @@ impl State {
             tags: Vec::new(),
             tag_filter: None,
             tag_edit: TextEdit::new(""),
+            commits: Vec::new(),
+            repo: None,
+            git_reader: crate::gitlog::read,
+            log: Vec::new(),
+            task_view: TaskView::Board,
             project: Default::default(),
             wiki: Vec::new(),
             links_stale: true,
@@ -2406,6 +2493,147 @@ impl State {
         if tab == Tab::Generate {
             self.refresh_generated();
         }
+        if tab == Tab::Tasks {
+            self.refresh_commits();
+        }
+        if tab == Tab::Log {
+            self.reload_records();
+            self.refresh_log();
+        }
+    }
+
+    // ── Commits, the dev log and the timeline ───────────────────────────────────────────────
+
+    /// Reads the newest commits of the game's repository again. Only `git log` runs.
+    pub fn refresh_commits(&mut self) {
+        self.repo = self.root.as_ref().and_then(crate::gitlog::locate);
+        self.commits = Vec::new();
+        if let Some(repo) = self.repo.clone() {
+            match (self.git_reader)(&repo, None) {
+                Ok(commits) => self.commits = commits,
+                Err(e) => self.error(e),
+            }
+        }
+    }
+
+    /// The commits whose message names the task `#number`, newest first.
+    pub fn task_commits(&self, number: i64) -> Vec<&crate::gitlog::Commit> {
+        self.commits.iter().filter(|c| number > 0 && c.tasks.contains(&number)).collect()
+    }
+
+    /// Builds the dev log: every day of the last [`LOG_DAYS`] on which a task was made or
+    /// done, a commit was made or a generated file was saved, newest first. Only reads.
+    pub fn refresh_log(&mut self) {
+        self.refresh_commits();
+        self.log.clear();
+        let Some(root) = self.root.clone() else { return };
+        let since = self.store.as_ref().and_then(|store| store.date_after(-LOG_DAYS).ok())
+            .or_else(|| crate::store::Store::in_memory().ok().and_then(|store| store.date_after(-LOG_DAYS).ok())).unwrap_or_default();
+        let mut days: Vec<Day> = Vec::new();
+        fn day<'a>(days: &'a mut Vec<Day>, date: &str) -> &'a mut Day {
+            match days.iter().position(|d| d.date == date) {
+                Some(at) => &mut days[at],
+                None => {
+                    days.push(Day { date: date.to_string(), ..Day::default() });
+                    days.last_mut().unwrap()
+                }
+            }
+        }
+        if let Some(store) = &self.store {
+            for task in &self.tasks {
+                let entry = (task.number, task.title.clone(), task.id.clone());
+                if let Ok(date) = store.local_date(&task.created_at) && date.as_str() >= since.as_str() {
+                    day(&mut days, &date).added.push(entry.clone());
+                }
+                if let Some(Ok(date)) = task.done_at.as_deref().filter(|_| task.status == "done").map(|at| store.local_date(at)) && date.as_str() >= since.as_str() {
+                    day(&mut days, &date).done.push(entry);
+                }
+            }
+        }
+        for commit in &self.commits {
+            if commit.day.as_str() >= since.as_str() {
+                day(&mut days, &commit.day).commits.push(commit.clone());
+            }
+        }
+        let mut made = media::items(&root, &self.gen_dir());
+        made.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name)));
+        for item in made {
+            if let Some(date) = crate::store::local_stamp(item.modified).and_then(|stamp| stamp.split(' ').next().map(str::to_string)) && date.as_str() >= since.as_str() {
+                day(&mut days, &date).generated.push(item.rel);
+            }
+        }
+        for d in &mut days {
+            let rel = Path::new(LOG_DIR).join(format!("{}.md", d.date));
+            d.note = root.size(&rel).map(|_| rel);
+        }
+        days.sort_by(|a, b| b.date.cmp(&a.date));
+        self.log = days;
+    }
+
+    /// The dev log: opens the day's note, `devlog/<date>.md`. A day without one gets it first,
+    /// filled with what the log shows for the day; an existing note is never changed here.
+    pub fn open_log_note(&mut self, date: &str, tx: &mut Tx) {
+        let (Some(root), Some(day)) = (self.root.clone(), self.log.iter().find(|d| d.date == date).cloned()) else { return };
+        let rel = match day.note.clone() {
+            Some(rel) => rel,
+            None => {
+                let dir = Path::new(LOG_DIR);
+                let made = if root.list(dir).is_err() { root.create_dir(Path::new(""), LOG_DIR).map(|_| ()) } else { Ok(()) };
+                match made.and_then(|()| root.create_file(dir, &format!("{date}.md"))).and_then(|rel| root.write_text(&rel, &day.markdown()).map(|()| rel)) {
+                    Ok(rel) => rel,
+                    Err(e) => return self.error(e),
+                }
+            }
+        };
+        self.rebuild_rows();
+        self.go(&crate::find::Ref::File(rel), tx);
+    }
+
+    /// The date `offset` days after `start`, and its weekday (0 is Monday).
+    pub fn day_of(&self, start: &str, offset: i64) -> (String, i64) {
+        let date = self.store.as_ref().and_then(|store| store.date_from(start, offset).ok()).unwrap_or_else(|| start.to_string());
+        let weekday = self.store.as_ref().and_then(|store| store.days_between("2024-01-01", &date).ok()).unwrap_or(0).rem_euclid(7);
+        (date, weekday)
+    }
+
+    /// Shows the board or the timeline.
+    pub fn set_task_view(&mut self, view: TaskView) {
+        self.task_view = view;
+    }
+
+    /// Makes the open task a milestone of the timeline, or an ordinary task again. Written
+    /// at once, like the status.
+    pub fn toggle_milestone(&mut self) {
+        let Some(id) = self.task_draft.as_ref().map(|d| d.id.clone()) else { return };
+        let on = !self.tasks.iter().any(|t| t.id == id && t.milestone);
+        self.db(|store| store.set_milestone(&id, on));
+        self.reload_records();
+    }
+
+    /// The timeline of the tasks that have a due date, by that date. It starts a week before
+    /// the earlier of today and the first due date (but not more than four weeks back from
+    /// today) and ends a week after the last one, [`TIMELINE_DAYS`] at most. A bar runs from
+    /// the day the task was made to the day it is due.
+    pub fn timeline(&self) -> Timeline {
+        let Some(store) = &self.store else { return Timeline::default() };
+        let days_between = |a: &str, b: &str| store.days_between(a, b).unwrap_or(0);
+        let mut dated: Vec<&Task> = self.tasks.iter().filter(|t| self.tag_filter.as_ref().is_none_or(|f| t.tags.contains(f))).filter(|t| t.due_date.as_deref().is_some_and(crate::store::valid_date)).collect();
+        dated.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| b.milestone.cmp(&a.milestone)).then_with(|| a.number.cmp(&b.number)));
+        let undated = self.tasks.iter().filter(|t| self.tag_filter.as_ref().is_none_or(|f| t.tags.contains(f))).filter(|t| t.due_date.is_none() && t.status != "done").count();
+        let (Some(first), Some(last)) = (dated.first().and_then(|t| t.due_date.clone()), dated.last().and_then(|t| t.due_date.clone())) else {
+            return Timeline { undated, ..Timeline::default() };
+        };
+        let floor = store.date_from(&self.today, -28).unwrap_or_default();
+        let early = if first.as_str() < self.today.as_str() { first } else { self.today.clone() };
+        let start = store.date_from(if early.as_str() < floor.as_str() { &floor } else { &early }, -7).unwrap_or_default();
+        let end = if last.as_str() > self.today.as_str() { last } else { self.today.clone() };
+        let days = (days_between(&start, &end) + 8).clamp(28, TIMELINE_DAYS);
+        let rows = dated.into_iter().filter_map(|task| {
+            let due = days_between(&start, task.due_date.as_deref()?);
+            let made = store.local_date(&task.created_at).map(|d| days_between(&start, &d)).unwrap_or(due);
+            (0..days).contains(&due).then(|| (task.clone(), made.clamp(0, due), due))
+        }).collect();
+        Timeline { today: days_between(&start, &self.today), start, days, rows, undated }
     }
 
     /// Reads the files of the folder results are saved into again, newest first.
@@ -4043,7 +4271,7 @@ impl State {
     /// the line that matched. In insert mode only things a link can name.
     pub fn palette_results(&self) -> Vec<Found> {
         use crate::find::{self, Ref};
-        const TABS: [(Tab, &str); 8] = [(Tab::Files, "Files"), (Tab::Media, "Media"), (Tab::Generate, "Generate"), (Tab::Tasks, "Tasks"), (Tab::Blocks, "Blocks"), (Tab::Documents, "GDD"), (Tab::Inbox, "Inbox"), (Tab::Stats, "Stats")];
+        const TABS: [(Tab, &str); 9] = [(Tab::Files, "Files"), (Tab::Media, "Media"), (Tab::Generate, "Generate"), (Tab::Tasks, "Tasks"), (Tab::Blocks, "Blocks"), (Tab::Documents, "GDD"), (Tab::Inbox, "Inbox"), (Tab::Log, "Log"), (Tab::Stats, "Stats")];
         let words = find::words(&self.palette_query.text);
         let mut out: Vec<Found> = Vec::new();
         if !self.palette_insert {
@@ -4579,7 +4807,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate => None,
+            Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }

@@ -22,6 +22,7 @@ pub mod spend;
 pub mod styles;
 pub mod update;
 pub mod find;
+pub mod gitlog;
 pub mod media;
 pub mod model;
 pub mod paths;
@@ -137,6 +138,12 @@ fn records_scene(s: &mut State, tab: app::Tab) {
     if let Some((kind, id)) = first {
         s.open_record(kind, &id);
     }
+}
+
+/// Commits for the pictures of the dev log.
+#[cfg(debug_assertions)]
+fn sample_commits() -> Vec<gitlog::Commit> {
+    gitlog::parse("a41c9e2\u{1f}2026-12-09 18:40\u{1f}Dana\u{1f}Gate collider follows the hinge #1\u{1f}\u{1e}7be0d15\u{1f}2026-12-09 15:12\u{1f}Dana\u{1f}Relay tower: first blockout #2\u{1f}\u{1e}c03f7aa\u{1f}2026-12-09 11:05\u{1f}Dana\u{1f}Lamp oil drains while the keeper walks\u{1f}\u{1e}")
 }
 
 /// The app without its state: tests give it a state with [`App::init`].
@@ -325,6 +332,35 @@ pub fn build() -> App<State> {
                 scene(s, false, false, false);
                 s.ask_palette(false);
                 s.palette_query = rune::TextEdit::new("lamp");
+            }),
+            // The dev log and the timeline, with stand-in commits and due dates.
+            ("log", |s| {
+                records_scene(s, app::Tab::Tasks);
+                s.set_tab(app::Tab::Log);
+                let today = s.today.clone();
+                let commits: Vec<gitlog::Commit> = sample_commits().into_iter().map(|mut c| { c.day = today.clone(); c }).collect();
+                (s.repo, s.commits) = (Some(std::path::PathBuf::from("Game")), commits.clone());
+                if !s.log.iter().any(|d| d.date == today) {
+                    s.log.insert(0, app::Day { date: today.clone(), ..Default::default() });
+                }
+                s.log.iter_mut().filter(|d| d.date == today).for_each(|d| d.commits = commits.clone());
+            }),
+            ("timeline", |s| {
+                records_scene(s, app::Tab::Tasks);
+                let ids: Vec<String> = s.tasks.iter().map(|t| t.id.clone()).collect();
+                for (i, id) in ids.iter().enumerate() {
+                    s.open_record(store::Kind::Task, id);
+                    let due = s.day_of(&s.today.clone(), [9, 4, 16, 23, -3, 30][i % 6]).0;
+                    if let Some(d) = s.task_draft.as_mut() {
+                        d.extra = rune::TextEdit::new(due);
+                    }
+                    s.save_record(store::Kind::Task);
+                    if i == 2 {
+                        s.toggle_milestone();
+                    }
+                }
+                s.task_draft = None;
+                s.set_task_view(app::TaskView::Timeline);
             }),
             ("graph", |s| {
                 scene(s, false, false, false);

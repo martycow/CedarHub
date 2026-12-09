@@ -3949,3 +3949,60 @@ fn the_palette_finds_and_does_and_links_lead_both_ways() {
     assert!(f.rt.state.doc.as_ref().unwrap().edit.text.starts_with("[[relay]]# Night watch"));
     assert!(fs::read_to_string(f.root().join("notes/watch.md")).unwrap().starts_with("# Night watch"));
 }
+
+#[test]
+fn commits_name_tasks_the_log_tells_the_day_and_the_timeline_shows_due_dates() {
+    let mut f = fixture();
+    // A stand-in for git: two commits of today, one names task #1 and one names both.
+    fs::create_dir_all(f.root().join(".git")).unwrap();
+    f.rt.state.git_reader = |_, _| {
+        let today = cedarhub::store::local_stamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).unwrap();
+        let day = today.split(' ').next().unwrap().to_string();
+        Ok(cedarhub::gitlog::parse(&format!("abc1234\u{1f}{day} 14:05\u{1f}Dana\u{1f}Fix the gate collider #1\u{1f}\u{1e}def5678\u{1f}{day} 09:00\u{1f}Dana\u{1f}Lamp oil\u{1f}Part of #1 and #2.\u{1e}")))
+    };
+    f.click("tab:Tasks");
+    let gate = f.add("Fix the gate");
+    f.click("task-board");
+    let lamp = f.add("Lamp oil");
+    assert_eq!(f.rt.state.tasks.iter().map(|t| t.number).collect::<Vec<_>>(), [1, 2]);
+
+    // The open task lists the commits that name its number.
+    f.rt.update(|s, _| s.set_tab(Tab::Tasks));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("task-commit:def5678").is_some() && f.rt.find("task-commit:abc1234").is_none(), "task #2 is named by one commit");
+    assert_eq!(f.rt.state.task_commits(1).len(), 2);
+
+    // A due date puts it on the timeline; a milestone is a mark of its own.
+    let due = f.rt.state.day_of(&f.rt.state.today.clone(), 5).0;
+    f.rt.update(|s, _| s.task_draft.as_mut().unwrap().extra = rune::TextEdit::new(due.clone()));
+    f.cmd('s');
+    f.click("task-milestone");
+    assert!(f.rt.state.tasks.iter().any(|t| t.id == lamp && t.milestone));
+    f.click("task-board");
+    assert!(f.rt.find("board").is_some() && f.rt.find(&format!("card-number:{gate}")).is_some());
+    f.click("task-view:timeline");
+    let line = f.rt.state.timeline();
+    assert_eq!((line.rows.len(), line.undated), (1, 1));
+    assert_eq!(line.rows[0].2 - line.today, 5, "due five days after today");
+    assert!(f.rt.find(&format!("milestone:{lamp}")).is_some() && f.rt.find("timeline-today").is_some());
+    f.click(&format!("timeline:{lamp}"));
+    assert_eq!(f.rt.state.task_draft.as_ref().map(|d| d.id.clone()), Some(lamp.clone()));
+
+    // The dev log: today's tasks and commits; a commit leads to the task it names.
+    f.click("tab:Log");
+    let today = f.rt.state.today.clone();
+    let day = f.rt.state.log.first().cloned().expect("today is in the log");
+    assert_eq!((day.date.as_str(), day.added.len(), day.done.len(), day.commits.len()), (today.as_str(), 2, 0, 2));
+    assert!(f.rt.find("commit-task:def5678:2").is_some());
+    // The day's note is made once from what the day shows, then only opened.
+    f.click(&format!("log-note:{today}"));
+    assert_eq!(f.error(), None);
+    let note = PathBuf::from(format!("devlog/{today}.md"));
+    assert_eq!((f.rt.state.tab, f.rt.state.doc.as_ref().map(|d| d.rel.clone())), (Tab::Files, Some(note.clone())));
+    let text = fs::read_to_string(f.root().join(&note)).unwrap();
+    assert!(text.starts_with(&format!("# Dev log {today}\n\n## New tasks\n\n- #1 Fix the gate\n- #2 Lamp oil\n\n## Commits\n\n- `abc1234` Fix the gate collider #1 (14:05)\n")) && text.ends_with("## Notes\n\n"), "{text}");
+    fs::write(f.root().join(&note), "mine").unwrap();
+    f.click("tab:Log");
+    f.click(&format!("log-note:{today}"));
+    assert_eq!(fs::read_to_string(f.root().join(&note)).unwrap(), "mine", "an existing note is never rewritten");
+}

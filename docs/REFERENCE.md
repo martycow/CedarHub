@@ -21,7 +21,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window on the left half of the screen (full height of the work area) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 194 passed, 3 ignored |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 197 passed, 3 ignored |
 | `cargo test real_blender_mcp -- --ignored --nocapture` | Starts the Blender MCP server and asks for the add-on status (read-only) | not run yet |
 | `CEDARHUB_BLENDER_SAMPLE=<model> cargo test real_blender -- --ignored --nocapture` | Converts one `.blend` / `.fbx` with the installed Blender and reads the result | passed with Blender 5.3.0 on a `.blend` and an `.fbx` |
 | `cargo test real_update_check -- --ignored --nocapture` | Fetches from the remote of this checkout and counts the commits the build does not have | answered `behind: 0` on 2026-12-05 |
@@ -33,7 +33,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
 | (README screenshots) | The three pictures in `docs/screenshots/` are `--snap --scale 2` pictures of the scenes `doc`, `board` and `document` on a sample folder, with the status bar (which shows the folder's path) cut off | made 2026-12-09 |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`, `palette`, `graph`; `model` opens the first 3D model of `<folder>`, `media` its gallery and `game` the game's page; `generate` opens the Generate tab on a Leonardo picture, `generated` the first saved picture inside Generate, `cards` the same form with a card its brief names, `waiting` the same tab with a generation in work, and `confirm` a confirmation with a long text; `tasks`, `board`, `calendar` (an open task with subtasks and the due date's calendar), `picker` (an open task with the tag picker), `picture` (the picture picker over the open file), `tags` (the tag editor), `stats`, `chat`, `blocks`, `presets`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`, `palette`, `graph`, `log`, `timeline`; `model` opens the first 3D model of `<folder>`, `media` its gallery and `game` the game's page; `generate` opens the Generate tab on a Leonardo picture, `generated` the first saved picture inside Generate, `cards` the same form with a card its brief names, `waiting` the same tab with a generation in work, and `confirm` a confirmation with a long text; `tasks`, `board`, `calendar` (an open task with subtasks and the due date's calendar), `picker` (an open task with the tag picker), `picture` (the picture picker over the open file), `tags` (the tag editor), `stats`, `chat`, `blocks`, `presets`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 ## The macOS app and its updates
 
@@ -91,6 +91,16 @@ Keys: `Cmd+K` search and commands, `Cmd+Shift+K` insert a link, `Cmd+O` choose f
 - **Inserting a link:** `[[ ]]` in the formatting bar, `Cmd+Shift+K`, or "Insert a link" in the palette: the same field lists blocks, tasks, documents and files, and a pick puts `[[name]]` at the caret as one undoable edit (a file by its name while no other file has it, else by its path). Like typing, nothing is written before Save.
 - **Link graph:** "Graph" in the links row, or "Link graph" in the palette: one diagram (drawn with `rune-mermaid`) of the `[[...]]` links and the links made with "+ Link" and "+ File", one line per pair, the first 80. Read-only: nodes cannot be pressed or moved.
 - Verified by unit tests (`src/find.rs`) and an acceptance test (palette, search hit with its line, links both ways, the graph, inserting a link) and by headless pictures. Not looked at in a real window.
+
+## Commits, the dev log and the timeline (user request 2026-12-09)
+
+- **Task numbers:** every task has a short number, `#1` upwards in the order tasks were made, never given twice (`task.number`, schema version 9; the tasks of an older database are numbered by age when the project is opened). It shows on the card, in the open task and on the timeline.
+- **Commits of the game (`src/gitlog.rs`):** CedarHub runs the user's own `git log` (the newest 400 commits of the checked-out branch) in the repository of the project: the project folder when it holds `.git`, else the first folder directly inside it that does, the Unity project first. Nothing is fetched and the repository is never written to. A commit whose message (first line or body) has `#12` belongs to task 12; `#12` inside a longer word or number does not count. An open task lists its commits (hash, day, time, first line; eight, then a count). Commits are read when Tasks or the dev log opens. Nothing changes a task's status on its own.
+- **Dev log (the Log tab):** a card per day of the last 30 days on which something happened, newest first: tasks marked done, tasks made, commits (with a chip per task a commit names), and files written into the folder generated media is saved into. A task, a commit's task and a file open on a press. Read-only, counted when the tab opens and on Refresh. Generated files are told by the file's date, so a file copied in later counts on that day.
+- **The day's note:** "Write note" makes `devlog/<date>.md` from what the card shows (headings Done, New tasks, Commits, Generated, then an empty Notes) and opens it in Files; from then on the button is "Open note" and only opens it. An existing note is never rewritten.
+- **Timeline:** "Timeline" next to "Board" in Tasks shows the tasks that have a due date on a line of days (11 pt a day, a label at every Monday, up to 126 days, starting a week before the earlier of today and the first due date but at most five weeks back). A bar runs from the day the task was made to its due date; a late one is in the accent colour, a done one faint; today is a marked column. The tag filter applies; subtasks with a due date have rows of their own. A press on a name opens the task. Tasks without a due date are counted under the chart.
+- **Milestones:** the "Milestone" switch of an open task (written at once, `task.milestone`). A milestone stands on the timeline as one filled mark on its due date and is marked on its card. It is a task like any other everywhere else. Not done: dragging a bar to change a date, dependencies between tasks, a zoom.
+- Verified by unit tests (`src/gitlog.rs`, `src/store.rs`) and an acceptance test with a stand-in for git, and by headless pictures. Not verified: the real `git log` on the Cedar Station repository (the parser is tested on the format the command asks for), and a real window.
 
 ## Unity project (Stage 5)
 
@@ -206,6 +216,6 @@ Keys: `Cmd+K` search and commands, `Cmd+Shift+K` insert a link, `Cmd+O` choose f
 
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/media.rs`, `src/model.rs`, `src/presets.rs`, `src/unity.rs`, `src/blender.rs`, `src/generate.rs`, `src/leonardo.rs`, `src/mcp_client.rs`, `src/styles.rs`, `src/spend.rs`, `src/update.rs`, `src/game.rs`, `src/cards.rs`, `src/keys.rs`, `src/find.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
-- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Media, Tasks, Blocks, GDD, Inbox and Statistics screens).
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/media.rs`, `src/model.rs`, `src/presets.rs`, `src/unity.rs`, `src/blender.rs`, `src/generate.rs`, `src/leonardo.rs`, `src/mcp_client.rs`, `src/styles.rs`, `src/spend.rs`, `src/update.rs`, `src/game.rs`, `src/cards.rs`, `src/keys.rs`, `src/find.rs`, `src/gitlog.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
+- `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Media, Generate, Tasks, Blocks, GDD, Inbox, Log and Statistics screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.

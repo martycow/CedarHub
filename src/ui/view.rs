@@ -118,7 +118,7 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
 type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
 
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 8] = [
+    let entries: [TabEntry; 9] = [
         ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
         ("Media", icons::ASSETS, (11.0, 8.0), Some(Tab::Media)),
         ("Generate", icons::SPARK, (9.0, 9.0), Some(Tab::Generate)),
@@ -126,6 +126,7 @@ fn tabs(s: &State, t: &Theme) -> El {
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("GDD", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
         ("Inbox", icons::FILE, (11.0, 10.0), Some(Tab::Inbox)),
+        ("Log", icons::FILE, (11.0, 10.0), Some(Tab::Log)),
         ("Stats", icons::ASSETS, (11.0, 8.0), Some(Tab::Stats)),
     ];
     let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
@@ -163,6 +164,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Documents => ("GDD", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Stats => ("Statistics", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
+        Tab::Log => ("Dev log", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Media => ("Media", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Generate => ("Generate with AI", icon(icons::SPARK, (9.0, 9.0), 3.0, t.title)),
     };
@@ -2780,7 +2782,11 @@ fn board(s: &State, t: &Theme) -> El {
                 .size(22.0, 22.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
                 .child(text(label.to_string()).font(t.small).color(t.ink));
             let (open, left, right) = (task.id.clone(), task.id.clone(), task.id.clone());
-            let mut marks = row().w_full().gap(4.0).items_center().flex_wrap();
+            let mut marks = row().w_full().gap(4.0).items_center().flex_wrap()
+                .child(text(format!("#{}", task.number)).key(format!("card-number:{}", task.id)).font(t.small).color(t.ink_muted));
+            if task.milestone {
+                marks = marks.child(text("MILESTONE").font(t.small).color(t.accent));
+            }
             for name in &task.tags {
                 marks = marks.child(tag_chip(t, name, s.tag_color(name)));
             }
@@ -2847,7 +2853,175 @@ fn board(s: &State, t: &Theme) -> El {
                 .child(text(tasks.len().to_string()).key(format!("column-count:{status}")).font(t.body).color(t.paper)))
             .child(col().key(format!("column-scroll:{status}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(cards).scroll_bar_styled(bars(t, true))));
     }
-    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, columns))
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, col().w_full().grow(1.0).min_h(0.0).child(task_view_switch(s, t)).child(columns)))
+}
+
+/// Board or Timeline: how the tasks are shown while none is open.
+fn task_view_switch(s: &State, t: &Theme) -> El {
+    use crate::app::TaskView;
+    let chip = |view: TaskView, name: &str| {
+        let on = s.task_view == view;
+        el().key(format!("task-view:{}", name.to_lowercase())).role("radio").label(name.to_string()).checked(on).focusable(true)
+            .h(27.0).px(11.0).center().border(2.0, t.ink).fill(if on { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(name.to_string()).font(t.body).color(if on { t.paper } else { t.ink }))
+            .on_press(move |s: &mut State| s.set_task_view(view))
+    };
+    row().key("task-views").role("radiogroup").label("View").w_full().px(16.0).pt(11.0).gap(4.0).items_center()
+        .child(chip(TaskView::Board, "Board")).child(chip(TaskView::Timeline, "Timeline"))
+}
+
+/// The timeline: the tasks that have a due date on a line of days, a bar from the day a task
+/// was made to the day it is due, milestones as filled marks, today as a column.
+fn timeline_panel(s: &State, t: &Theme) -> El {
+    const DAY: f32 = 11.0;
+    const NAMES: f32 = 264.0;
+    let line = s.timeline();
+    let frame = |inner: El| col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, col().w_full().grow(1.0).min_h(0.0).child(task_view_switch(s, t)).child(inner)));
+    if line.rows.is_empty() {
+        return frame(col().key("timeline-empty").w_full().grow(1.0).center().padding(22.0)
+            .child(text("No task has a due date yet. Give a task a due date and it stands on the timeline; a milestone is a task marked \"Milestone\".").font(t.body).color(t.ink_muted).max_w(550.0).wrap_anywhere()));
+    }
+    let width = line.days as f32 * DAY;
+    // The head: a label at every Monday, the day of the month, and the month where it changes.
+    let store_day = |offset: i64| s.day_of(&line.start, offset);
+    let mut head = row().w(width).h(33.0);
+    let mut at = 0;
+    while at < line.days {
+        let (date, weekday) = store_day(at);
+        let to_monday = (7 - weekday) % 7;
+        if to_monday > 0 {
+            head = head.child(el().w(to_monday.min(line.days - at) as f32 * DAY));
+            at += to_monday;
+            continue;
+        }
+        let label = if date.get(8..10).is_some_and(|d| d <= "07") || at < 7 { format!("{}-{}", &date[5..7], &date[8..10]) } else { date[8..10].to_string() };
+        head = head.child(el().w(7.0 * DAY).h_full().border_sides([0.0, 0.0, 0.0, 2.0], t.paper_line).pl(4.0).items_center().child(text(label).font(t.small).color(t.ink_muted)));
+        at += 7;
+    }
+    let mut names = col().w(NAMES).child(el().h(33.0).pl(8.0).items_center().child(text("TASK").font(t.small).color(t.ink_muted)));
+    let mut tracks = col().w(width).child(head);
+    for (task, made, due) in &line.rows {
+        let done = task.status == "done";
+        let late = !done && *due < line.today;
+        let color = if done { t.ink_muted } else if late { t.accent } else { t.ink };
+        let open = task.id.clone();
+        names = names.child(row().key(format!("timeline:{}", task.id)).role("button").label(format!("Open {}", task.title)).focusable(true)
+            .w_full().h(33.0).px(8.0).gap(8.0).items_center().hover_fill(t.paper_inset).focus_ring(2.0, -2.0, t.accent_hi)
+            .child(text(format!("#{}", task.number)).font(t.small).color(t.ink_muted))
+            .child(text(task.title.clone()).font(t.body).color(color).truncate())
+            .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Task, open.clone()), tx)));
+        // The bar ends in the due day; a milestone is one tall filled mark on its day.
+        let bar = if task.milestone {
+            row().w_full().h_full().items_center().child(el().w(*due as f32 * DAY))
+                .child(el().key(format!("milestone:{}", task.id)).size(DAY, 22.0).fill(if done { t.ink_muted } else { t.accent }).border(2.0, t.ink))
+                .child(text(task.due_date.clone().unwrap_or_default()).font(t.small).color(t.ink_muted).ml(6.0))
+        } else {
+            row().w_full().h_full().items_center().child(el().w(*made as f32 * DAY))
+                .child(el().w((*due - *made + 1) as f32 * DAY).h(11.0).fill(if done { t.paper_line } else { color }))
+                .child(text(if late { format!("late {}", task.due_date.clone().unwrap_or_default()) } else { task.due_date.clone().unwrap_or_default() }).font(t.small).color(if late { t.accent } else { t.ink_muted }).ml(6.0))
+        };
+        tracks = tracks.child(el().w(width).h(33.0).border_sides([2.0, 0.0, 0.0, 0.0], t.paper_line).child(bar));
+    }
+    // Today: one column through every row.
+    let today = (0..line.days).contains(&line.today).then(|| el().key("timeline-today").a11y_hidden().pin(Some(line.today as f32 * DAY), Some(0.0), None, Some(0.0)).w(DAY).fill(t.accent_hi.alpha(0.3)));
+    let chart = row().key("timeline").role("list").label(format!("Timeline, {} tasks", line.rows.len())).padding(16.0)
+        .child(names.border_sides([0.0, 2.0, 0.0, 0.0], t.ink_muted))
+        .child(el().w(width).child(tracks).children(today));
+    let mut foot = String::from("The marked column is today. A bar runs from the day a task was made to its due date.");
+    if line.undated > 0 {
+        foot.push_str(&format!(" {} open tasks have no due date and are not shown.", line.undated));
+    }
+    frame(col().w_full().grow(1.0).min_h(0.0)
+        .child(col().key("timeline-scroll").w_full().grow(1.0).min_h(0.0).scroll_xy().child(chart).scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal()))
+        .child(text(foot).key("timeline-foot").font(t.small).color(t.ink_muted).px(16.0).py(8.0).w_full().wrap_anywhere()))
+}
+
+/// The dev log: a card per day with what was done, added, committed and generated.
+fn log_panel(s: &State, t: &Theme) -> El {
+    let frame = |inner: El| col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.panel, inner));
+    if s.root.is_none() {
+        return frame(col().w_full().grow(1.0).center().child(text("Choose a project folder first.").font(t.body).color(t.muted)));
+    }
+    let source = match &s.repo {
+        Some(repo) => format!("Commits from {}", repo.display()),
+        None => "No git repository in the project folder: the log shows tasks and generated files only.".to_string(),
+    };
+    let head = row().w_full().gap(11.0).items_center()
+        .child(text(format!("The last {} days. {source}", crate::app::LOG_DAYS)).key("log-source").font(t.small).color(t.muted).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere())
+        .child(button(t, "log-refresh", "Refresh", false, false).on_press(|s: &mut State| s.refresh_log()));
+    let mut days = col().key("log").role("list").label("Days").w_full().gap(16.0);
+    if s.log.is_empty() {
+        days = days.child(text("Nothing happened in these days: no task made or done, no commit, no generated file.").key("log-empty").font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    for day in &s.log {
+        let section = |name: &str, count: usize| text(format!("{name} ({count})")).font(t.small).color(t.ink_muted);
+        let mut card = col().key(format!("log-day:{}", day.date)).role("group").label(day.date.clone()).w_full().padding(16.0).gap(8.0).fill(t.paper).border(2.0, t.ink_muted);
+        let date = day.date.clone();
+        card = card.child(row().w_full().gap(11.0).items_center()
+            .child(text(if day.date == s.today { format!("{}  today", day.date) } else { day.date.clone() }).font(t.heading).color(t.ink))
+            .child(spacer())
+            .child(el().key(format!("log-note:{}", day.date)).role("button").label(if day.note.is_some() { "Open the day's note" } else { "Write the day's note" }).focusable(true)
+                .help("devlog/<date>.md: made from what this day shows, then yours to edit. An existing note is only opened.")
+                .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(if day.note.is_some() { "Open note" } else { "Write note" }).font(t.body).color(t.ink))
+                .on_press_tx(move |s: &mut State, tx| s.open_log_note(&date, tx))));
+        for (name, list) in [("DONE", &day.done), ("NEW TASKS", &day.added)] {
+            if list.is_empty() {
+                continue;
+            }
+            card = card.child(section(name, list.len()));
+            for (number, title, id) in list {
+                let open = id.clone();
+                card = card.child(row().key(format!("log-task:{}:{id}", name.to_lowercase())).role("link").label(format!("Open {title}")).focusable(true)
+                    .w_full().min_h(22.0).gap(8.0).items_center().hover_fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text(format!("#{number}")).font(t.small).color(t.ink_muted))
+                    .child(text(title.clone()).font(t.body).color(t.ink).truncate())
+                    .on_press_tx(move |s: &mut State, tx| s.go(&crate::find::Ref::Record(Kind::Task, open.clone()), tx)));
+            }
+        }
+        if !day.commits.is_empty() {
+            card = card.child(section("COMMITS", day.commits.len()));
+            for c in &day.commits {
+                card = card.child(commit_line(s, t, c));
+            }
+        }
+        if !day.generated.is_empty() {
+            card = card.child(section("GENERATED", day.generated.len()));
+            let mut files = row().w_full().gap(8.0).flex_wrap();
+            for rel in day.generated.iter().take(12) {
+                let open = rel.clone();
+                files = files.child(el().key(path_key("log-file", rel)).role("link").label(format!("Open {}", crate::workspace::slashed(rel))).focusable(true)
+                    .h(27.0).px(6.0).center().max_w(275.0).border(2.0, t.ink_muted).fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text(rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).font(t.small).color(t.ink).truncate())
+                    .on_press_tx(move |s: &mut State, tx| s.go(&crate::find::Ref::File(open.clone()), tx)));
+            }
+            if day.generated.len() > 12 {
+                files = files.child(text(format!("+{} more", day.generated.len() - 12)).font(t.small).color(t.ink_muted));
+            }
+            card = card.child(files);
+        }
+        days = days.child(card);
+    }
+    frame(col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0).child(head)
+        .child(col().key("log-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(days.pr(11.0)).scroll_bar_styled(bars(t, false))))
+}
+
+/// One commit on paper: its hash, time and first line, and the tasks its message names.
+fn commit_line(s: &State, t: &Theme, c: &crate::gitlog::Commit) -> El {
+    let mut line = row().key(format!("commit:{}", c.hash)).w_full().min_h(22.0).gap(8.0).items_center()
+        .child(text(c.hash.clone()).font(t.small).color(t.accent))
+        .child(text(c.time.clone()).font(t.small).color(t.ink_muted))
+        .child(text(c.subject.clone()).font(t.body).color(t.ink).shrink().min_w(0.0).truncate());
+    for number in &c.tasks {
+        if let Some(task) = s.tasks.iter().find(|x| x.number == *number) {
+            let open = task.id.clone();
+            line = line.child(el().key(format!("commit-task:{}:{number}", c.hash)).role("link").label(format!("Open the task {}", task.title)).focusable(true)
+                .h(22.0).px(4.0).center().border(2.0, t.ink_muted).fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(format!("#{number}")).font(t.small).color(t.ink))
+                .on_press_tx(move |s: &mut State, tx| s.go(&crate::find::Ref::Record(Kind::Task, open.clone()), tx)));
+        }
+    }
+    line
 }
 
 /// The list of tasks or blocks, with the field that adds one.
@@ -3190,7 +3364,31 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
                 .child(list.grow(1.0).w(0.0).min_w(0.0).child(in_box(t, new_sub).w(330.0).max_w(330.0)))
         }
     });
-    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).children(subtasks).child(links);
+    let tracked = s.tasks.iter().find(|x| x.id == id).filter(|_| kind == Kind::Task).map(|task| {
+        let found = s.task_commits(task.number);
+        let mut list = col().key("task-commits").role("list").label("Commits").grow(1.0).w(0.0).min_w(0.0).gap(2.0);
+        for c in found.iter().take(8) {
+            list = list.child(row().key(format!("task-commit:{}", c.hash)).w_full().min_h(22.0).gap(8.0).items_center()
+                .child(text(c.hash.clone()).font(t.small).color(t.accent))
+                .child(text(format!("{} {}", c.day, c.time)).font(t.small).color(t.ink_muted))
+                .child(text(c.subject.clone()).font(t.body).color(t.ink).shrink().min_w(0.0).truncate()));
+        }
+        if found.is_empty() {
+            list = list.child(el().min_h(27.0).items_center().child(text(if s.repo.is_some() { format!("None yet. A commit whose message has #{} shows here.", task.number) } else { format!("No git repository in the project folder. This task is #{}.", task.number) }).font(t.small).color(t.ink_muted)));
+        } else if found.len() > 8 {
+            list = list.child(text(format!("+{} older", found.len() - 8)).font(t.small).color(t.ink_muted));
+        }
+        row().key("task-track").w_full().gap(11.0).items_start()
+            .child(el().h(27.0).center().child(label("Commits")))
+            .child(list)
+            .child(el().key("task-number").h(27.0).px(6.0).center().child(text(format!("#{}", task.number)).font(t.body).color(t.ink_muted)))
+            .child(el().key("task-milestone").role("switch").label("Milestone").checked(task.milestone).focusable(true)
+                .help("A milestone stands on the timeline as a filled mark on its due date")
+                .h(27.0).px(8.0).center().border(2.0, t.ink).fill(if task.milestone { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("Milestone").font(t.body).color(if task.milestone { t.paper } else { t.ink }))
+                .on_press(|s: &mut State| s.toggle_milestone()))
+    });
+    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).children(subtasks).children(tracked).child(links);
 
     let body = unwrapped(s, text_input(&d.body, t.body).key("record-body").label(if kind == Kind::Task { "Notes" } else { "Body" }).color(t.ink))
         .placeholder(match kind {
@@ -4204,15 +4402,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
+        None if s.tab == Tab::Log => (el(), log_panel(s, &t)),
         None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Generate => (generate_list(s, &t, cx.env().scale), generate_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t, cx.env().scale)),
+        Some(Kind::Task) if s.task_draft.is_none() && s.task_view == crate::app::TaskView::Timeline => (record_list(s, &t, Kind::Task), timeline_panel(s, &t)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };
     let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0);
     // Statistics has no list beside it.
-    let body = if s.tab == Tab::Stats { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
+    let body = if matches!(s.tab, Tab::Stats | Tab::Log) { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
     let body = if s.settings.chat_open { body.child(chat_panel(s, &t)) } else { body };
     // The window itself takes a drag wherever no folder or column does: that is how the ghost
     // learns where the pointer is. A drop here does nothing.
@@ -4287,7 +4487,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);
