@@ -1,12 +1,3 @@
----
-category: product
-owner: marty
-created_at: 2026-12-02
-last_verified: 2026-12-09
-source_of_truth: what CedarHub is, what it can do today, and how to build, run and install it
-guard: none
----
-
 # CedarHub
 
 A desktop tool for one or two people who are making the game **Cedar Station**. It keeps the project's files, design texts, tasks and generated media in one window, drawn in the manner of a 16-bit console game.
