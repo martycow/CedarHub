@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 9] = ["
+const MIGRATIONS: [&str; 10] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -240,6 +240,15 @@ CREATE TABLE board_edge (
     b INTEGER NOT NULL REFERENCES board_item (id) ON DELETE CASCADE,
     PRIMARY KEY (a, b),
     CHECK (a < b)
+);
+", "
+-- Version 11: an order of the blocks set by hand (within their category), and a page of
+-- text per category of blocks, keyed by the category's name in lower case.
+ALTER TABLE block ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE category_page (
+    name       TEXT PRIMARY KEY,
+    body_md    TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
 );
 "];
 
@@ -492,10 +501,12 @@ pub enum BlockSort {
     Created,
     /// By the time a block was last changed.
     Edited,
+    /// By category, then in the order set by hand (dragging a block up or down).
+    Custom,
 }
 
 impl BlockSort {
-    pub const ALL: [BlockSort; 5] = [BlockSort::Category, BlockSort::Name, BlockSort::Status, BlockSort::Created, BlockSort::Edited];
+    pub const ALL: [BlockSort; 6] = [BlockSort::Category, BlockSort::Custom, BlockSort::Name, BlockSort::Status, BlockSort::Created, BlockSort::Edited];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -504,6 +515,7 @@ impl BlockSort {
             BlockSort::Status => "Status",
             BlockSort::Created => "Created",
             BlockSort::Edited => "Edited",
+            BlockSort::Custom => "Custom",
         }
     }
 
@@ -523,7 +535,8 @@ impl BlockSort {
 }
 
 /// Orders `blocks`. `by_time` holds the block ids from the oldest to the newest for the two
-/// orders by time (see [`Store::block_ids_by_time`]). Ties fall back to the title.
+/// orders by time (see [`Store::block_ids_by_time`]), and in the order set by hand for
+/// [`BlockSort::Custom`] (see [`Store::block_ids_by_position`]). Ties fall back to the title.
 pub fn sort_blocks(blocks: &mut [Block], by: BlockSort, descending: bool, by_time: &[String]) {
     let name = |b: &Block| b.title.to_lowercase();
     let status = |b: &Block| ["draft", "review", "final"].iter().position(|s| *s == b.status).unwrap_or(0);
@@ -534,6 +547,8 @@ pub fn sort_blocks(blocks: &mut [Block], by: BlockSort, descending: bool, by_tim
             BlockSort::Name => name(a).cmp(&name(b)),
             BlockSort::Status => status(a).cmp(&status(b)),
             BlockSort::Created | BlockSort::Edited => age(a).cmp(&age(b)),
+            // The categories stay in their groups; inside a group the hand-set order counts.
+            BlockSort::Custom => a.category.trim().to_lowercase().cmp(&b.category.trim().to_lowercase()).then_with(|| age(a).cmp(&age(b))),
         };
         let order = if descending { order.reverse() } else { order };
         order.then_with(|| name(a).cmp(&name(b))).then_with(|| a.id.cmp(&b.id))
@@ -1041,6 +1056,41 @@ impl Store {
             Ok(Block { id: r.get(0)?, title: r.get(1)?, category: r.get(2)?, status: r.get(3)?, body_md: r.get(4)?, version: r.get(5)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The ids of the blocks in the order set by hand. Blocks never moved stand by title.
+    pub fn block_ids_by_position(&self) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare("SELECT id FROM block ORDER BY position, lower(title), id")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Writes the order set by hand: `ids` from the first to the last. Blocks not named keep
+    /// their place numbers.
+    pub fn set_block_positions(&self, ids: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (n, id) in ids.iter().enumerate() {
+            tx.execute("UPDATE block SET position = ?2 WHERE id = ?1", params![id, n as i64 + 1])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The page of a category of blocks (Markdown), empty when none was written.
+    pub fn category_page(&self, name: &str) -> Result<String> {
+        let page = self.conn.query_row("SELECT body_md FROM category_page WHERE name = ?1", params![name.trim().to_lowercase()], |r| r.get(0)).optional()?;
+        Ok(page.unwrap_or_default())
+    }
+
+    /// Writes the page of a category of blocks; an empty page is removed.
+    pub fn save_category_page(&self, name: &str, body: &str) -> Result<()> {
+        let key = name.trim().to_lowercase();
+        if body.trim().is_empty() {
+            self.conn.execute("DELETE FROM category_page WHERE name = ?1", params![key])?;
+        } else {
+            self.conn.execute(&format!("INSERT INTO category_page (name, body_md, updated_at) VALUES (?1, ?2, {NOW}) ON CONFLICT (name) DO UPDATE SET body_md = excluded.body_md, updated_at = excluded.updated_at"), params![key, body])?;
+        }
+        Ok(())
     }
 
     /// The ids of the blocks from the oldest to the newest: by the time each was made, or

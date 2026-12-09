@@ -965,7 +965,9 @@ fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
             None => &mut s.scratch,
         })
         // Return in a field without `on_submit` goes to the default button; an editor types a newline.
-        .on_submit(|s: &mut State, _| if let Some(doc) = s.doc.as_mut() { doc.edit.insert("\n") });
+        .on_submit(|s: &mut State, _| if let Some(doc) = s.doc.as_mut() { doc.edit.insert("\n") })
+        // A pasted screenshot becomes a file in attachments/ and an image line.
+        .on_input_paste(|s: &mut State, content, _| s.paste_picture(content));
     let field = if live_preview(&doc.name, &doc.edit) { decorated(field, &doc.edit, &doc.rel, t, s) } else { field };
     let tools = s.can_format();
     // Room under the last line, so the floating toolbar never hides it.
@@ -1458,6 +1460,19 @@ fn duck_dialog(s: &State, t: &Theme) -> El {
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// What a block of the list carries while it is dragged: its id.
+struct BlockDrag(String);
+
+/// The status of a design block in the list: Draft is quiet, Review stands out in the hot
+/// accent, Final is filled.
+fn status_tag(t: &Theme, status: &str) -> El {
+    match status {
+        "final" => el().px(4.0).py(3.0).fill(t.title).border(2.0, t.title).child(text("FINAL").font(t.small).color(t.panel)),
+        "review" => tag(t, "review", t.accent_hi),
+        other => tag(t, other, t.muted),
+    }
 }
 
 /// What a thing of a board carries while it is dragged: its id.
@@ -3341,23 +3356,64 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         if s.blocks.is_empty() {
             list = list.child(text("No design blocks yet.").font(t.body).color(t.muted));
         }
-        // Ordered by category, the list is in groups, each under its category's name.
-        let grouped = s.block_sort().0 == crate::store::BlockSort::Category;
+        // Ordered by category (or by hand, which keeps the categories), the list is in
+        // groups, each under its category's name: the chevron folds a group, the name opens
+        // the category's page.
+        let by = s.block_sort().0;
+        let grouped = matches!(by, crate::store::BlockSort::Category | crate::store::BlockSort::Custom);
+        let custom = by == crate::store::BlockSort::Custom;
         let mut group: Option<String> = None;
         for block in &s.blocks {
             let category = block.category.trim();
-            if grouped && group.as_deref() != Some(category.to_lowercase().as_str()) {
+            let key = category.to_lowercase();
+            if grouped && group.as_deref() != Some(key.as_str()) {
                 let first = group.is_none();
-                group = Some(category.to_lowercase());
+                group = Some(key.clone());
                 let name = if category.is_empty() { "No category" } else { category };
-                let count = s.blocks.iter().filter(|b| b.category.trim().to_lowercase() == category.to_lowercase()).count();
-                list = list.child(row().key(format!("block-group:{name}")).role("heading").label(format!("{name}, {count} blocks")).w_full().pt(if first { 0.0 } else { 11.0 }).pb(4.0).gap(8.0).items_center()
-                    .child(el().grow(1.0).min_w(0.0).child(text(name.to_uppercase()).font(t.body).color(t.title).truncate()))
-                    .child(text(count.to_string()).font(t.body).color(t.muted)));
+                let count = s.blocks.iter().filter(|b| b.category.trim().to_lowercase() == key).count();
+                let folded = s.block_group_folded(&key);
+                let page = format!("{}{key}", crate::app::CATEGORY_PAGE);
+                let here = open == Some(page.as_str());
+                let (fold, go) = (key.clone(), page.clone());
+                list = list.child(row().key(format!("block-group:{name}")).role("heading").label(format!("{name}, {count} blocks")).w_full().pt(if first { 0.0 } else { 11.0 }).pb(4.0).gap(4.0).items_center()
+                    .child(el().key(format!("block-fold:{name}")).role("button").label(format!("{} {name}", if folded { "Unfold" } else { "Fold" })).checked(!folded).focusable(true)
+                        .size(22.0, 27.0).center().focus_ring(2.0, -2.0, t.focus)
+                        .child(if folded { icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 3.0, t.muted) } else { icon(icons::CHEVRON_DOWN, (5.0, 3.0), 3.0, t.muted) })
+                        .on_press(move |s: &mut State| s.toggle_block_group(&fold)))
+                    .child(row().key(format!("block-page:{name}")).role("link").label(format!("Open the page of {name}")).help("The page of this category: an overview in text and pictures").focusable(true)
+                        .grow(1.0).min_w(0.0).h(27.0).px(4.0).gap(8.0).items_center()
+                        .border(2.0, if here { t.focus } else { t.focus.alpha(0.0) }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+                        .child(el().grow(1.0).min_w(0.0).child(text(name.to_uppercase()).font(t.body).color(t.title).truncate()))
+                        .child(text(count.to_string()).font(t.body).color(t.muted))
+                        .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Block, go.clone()), tx))));
             }
-            let color = if block.status == "final" { t.title } else { t.muted };
-            let body = main(&block.id, &block.title, false).child(tag(t, &block.status, color));
-            list = list.child(frame(&block.id, row().child(body)));
+            if grouped && s.block_group_folded(&key) {
+                continue;
+            }
+            let mut body = main(&block.id, &block.title, false).child(status_tag(t, &block.status));
+            if custom {
+                let (id, lift) = (block.id.clone(), block.title.clone());
+                body = body.drag_payload(BlockDrag(id)).drag_preview_label(block.title.clone())
+                    .on_payload_drag_start(move |s: &mut State, _, _| s.lift(&lift, None))
+                    .on_payload_drag_end(|s: &mut State, _, _| s.drop_ghost());
+            }
+            let mut item = frame(&block.id, row().child(body));
+            if custom {
+                // In the hand-set order a block is dragged onto another of its category: it lands
+                // above it when dropped on its upper half, below on its lower half.
+                let target = block.id.clone();
+                item = item
+                    .on_payload_hover(|s: &mut State, hover: &PayloadHover, _| track(s, hover))
+                    .on_payload_drop_as(move |s: &mut State, moved: &BlockDrag, at, _| {
+                        s.move_block(&moved.0, &target, at.y > at.h / 2.0);
+                        s.drop_ghost();
+                    });
+                if open == Some(block.id.as_str()) {
+                    item = item.child(small_button(t, "block-up".to_string(), "^", "Move this block up in its category").on_press(|s: &mut State| s.step_block(-1)))
+                        .child(small_button(t, "block-down".to_string(), "v", "Move this block down in its category").on_press(|s: &mut State| s.step_block(1)));
+                }
+            }
+            list = list.child(item);
         }
     }
     let mut top = col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
@@ -3418,6 +3474,9 @@ fn choice(t: &Theme, key: String, label: &str, on: bool) -> El {
 
 /// The editor of the open task or block.
 fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
+    if let Some(d) = s.draft(kind).filter(|d| kind == Kind::Block && d.id.starts_with(crate::app::CATEGORY_PAGE)) {
+        return category_panel(s, t, d);
+    }
     let Some(d) = s.draft(kind) else {
         let hint = match kind {
             Kind::Task => "Add a task or select one.",
@@ -3655,7 +3714,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         }, t.ink_muted)
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(move |s: &mut State| draft_field(s, kind, 1))
-        .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"));
+        .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"))
+        .on_input_paste(|s: &mut State, content, _| s.paste_picture(content));
     // Pictures are looked up from the project folder.
     let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
     let viewport = scroll_text(s, t, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
@@ -3663,6 +3723,52 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     let ai = ai_row(s, t).map(|row| row.mx(22.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted));
     let wiki = wiki_row(s, t);
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).children(ai).children(wiki).child(edit_area(s, t, true, viewport));
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+/// The page of a category of blocks: an overview in Markdown with pictures (Img, or a pasted
+/// screenshot), saved by Save, and the blocks of the category.
+fn category_panel(s: &State, t: &Theme, d: &crate::app::Draft) -> El {
+    let kind = Kind::Block;
+    let dirty = d.dirty();
+    let status = if dirty {
+        row().gap(8.0).items_center().child(el().size(11.0, 11.0).fill(t.accent_hi)).child(text("Unsaved").font(t.body).color(t.accent))
+    } else {
+        row().child(text("Saved").font(t.body).color(t.ink_muted))
+    };
+    let save = button(t, "record-save", "Save", true, true).disabled(!dirty).opacity(if dirty { 1.0 } else { 0.45 })
+        .on_press(move |s: &mut State| { s.save_record(kind); });
+    let header = row().mx(22.0).min_h(66.0).py(8.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
+        .child(icon(icons::BLOCKS, (11.0, 7.0), 2.0, t.ink))
+        .child(el().grow(1.0).min_w(0.0).child(text(d.title.text.clone()).key("category-title").font(t.heading).color(t.ink).truncate()))
+        .child(status)
+        .child(history_buttons(s, t))
+        .child(beautify_button(t))
+        .child(save);
+    let key = d.id[crate::app::CATEGORY_PAGE.len()..].to_string();
+    let mut blocks = row().key("category-blocks").role("list").label("Blocks of this category").w_full().gap(6.0).items_center().flex_wrap()
+        .child(text("Blocks").font(t.body).color(t.ink_muted));
+    for block in s.blocks.iter().filter(|b| b.category.trim().to_lowercase() == key) {
+        let id = block.id.clone();
+        blocks = blocks.child(row().key(format!("category-block:{}", block.id)).role("link").label(format!("Open the block {}", block.title)).focusable(true)
+            .h(27.0).px(6.0).gap(6.0).items_center().max_w(330.0).border(2.0, t.ink_muted).fill(t.paper_inset).hover_border(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(block.title.clone()).font(t.body).color(t.ink).truncate())
+            .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Block, id.clone()), tx)));
+    }
+    let meta = col().mx(22.0).py(11.0).gap(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+        .child(text("The page of this category: what it is about, how its parts fit, pictures. It is not part of any design document.").font(t.small).color(t.ink_muted).w_full().wrap_anywhere())
+        .child(blocks);
+    let body = unwrapped(s, text_input(&d.body, t.body).key("record-body").label("Page of the category").color(t.ink))
+        .placeholder("An overview of this category (Markdown). Img or a pasted screenshot puts a picture in.", t.ink_muted)
+        .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(move |s: &mut State| draft_field(s, kind, 1))
+        .on_submit(move |s: &mut State, _| draft_field(s, kind, 1).insert("\n"))
+        .on_input_paste(|s: &mut State, content, _| s.paste_picture(content));
+    let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
+    let viewport = scroll_text(s, t, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
+        .child(col().w_full().padding(22.0).pb(if s.editing { 88.0 } else { 22.0 }).child(body)));
+    let ai = ai_row(s, t).map(|row| row.mx(22.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).children(ai).child(edit_area(s, t, true, viewport));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 

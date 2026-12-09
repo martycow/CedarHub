@@ -97,6 +97,10 @@ pub enum Tab {
 }
 
 /// The size of a board's canvas, in points, and the grid its items snap to.
+/// The id of the draft that holds the page of a category of blocks: this prefix, then the
+/// category's name in lower case.
+pub const CATEGORY_PAGE: &str = "category:";
+
 pub const BOARD_SIZE: (f32, f32) = (2640.0, 1760.0);
 pub const BOARD_GRID: f32 = 11.0;
 /// The size of a thing on a board.
@@ -2443,6 +2447,7 @@ impl State {
         let (by, descending) = self.block_sort();
         let by_time = match (&self.store, by) {
             (Some(store), BlockSort::Created | BlockSort::Edited) => store.block_ids_by_time(by == BlockSort::Edited).unwrap_or_default(),
+            (Some(store), BlockSort::Custom) => store.block_ids_by_position().unwrap_or_default(),
             _ => Vec::new(),
         };
         crate::store::sort_blocks(&mut blocks, by, descending, &by_time);
@@ -3306,6 +3311,77 @@ impl State {
         BlockSort::from_setting(&self.settings.block_order)
     }
 
+    /// The category of the list of blocks named `key` (in lower case), as the blocks spell it.
+    /// An empty key is the blocks with no category.
+    pub fn category_name(&self, key: &str) -> Option<String> {
+        if key.is_empty() {
+            return Some("No category".to_string());
+        }
+        self.blocks.iter().find(|b| b.category.trim().to_lowercase() == key).map(|b| b.category.trim().to_string())
+    }
+
+    /// Whether the category `key` (in lower case) is folded in the list of blocks.
+    pub fn block_group_folded(&self, key: &str) -> bool {
+        let key = if key.is_empty() { "-" } else { key };
+        self.settings.block_folded.split('|').any(|k| k == key)
+    }
+
+    /// Folds or unfolds a category in the list of blocks (`-` stands for the blocks with no
+    /// category). The choice is kept.
+    pub fn toggle_block_group(&mut self, key: &str) {
+        let key = if key.is_empty() { "-" } else { key };
+        let mut folded: Vec<&str> = self.settings.block_folded.split('|').filter(|k| !k.is_empty()).collect();
+        match folded.iter().position(|k| *k == key) {
+            Some(at) => { folded.remove(at); }
+            None => folded.push(key),
+        }
+        self.settings.block_folded = folded.join("|");
+        self.persist_settings();
+    }
+
+    /// Moves the block `id` in the order set by hand: before the block `target` of the same
+    /// category, or after it (`after`). The list switches to the Custom order. Written at once.
+    pub fn move_block(&mut self, id: &str, target: &str, after: bool) {
+        if id == target {
+            return;
+        }
+        let key = |b: &Block| b.category.trim().to_lowercase();
+        let (Some(moved), Some(goal)) = (self.blocks.iter().find(|b| b.id == id), self.blocks.iter().find(|b| b.id == target)) else { return };
+        if key(moved) != key(goal) {
+            return self.error("A block moves only inside its category. To move it to another one, change its category in the block.");
+        }
+        if self.block_sort().0 != BlockSort::Custom {
+            // The order the list shows now is where the hand-set order starts from.
+            let ids: Vec<String> = self.blocks.iter().map(|b| b.id.clone()).collect();
+            self.db(|store| store.set_block_positions(&ids));
+            self.settings.block_order = BlockSort::Custom.to_setting(false);
+            self.persist_settings();
+            self.reload_records();
+        }
+        let mut ids: Vec<String> = self.blocks.iter().map(|b| b.id.clone()).collect();
+        ids.retain(|b| b != id);
+        let Some(at) = ids.iter().position(|b| b == target) else { return };
+        ids.insert(if after { at + 1 } else { at }, id.to_string());
+        self.db(|store| store.set_block_positions(&ids));
+        self.reload_records();
+    }
+
+    /// Moves the open block one place up (`-1`) or down (`1`) inside its category: the same
+    /// as dragging it, from the keyboard.
+    pub fn step_block(&mut self, by: i32) {
+        let Some(id) = self.block_draft.as_ref().map(|d| d.id.clone()).filter(|id| !id.starts_with(CATEGORY_PAGE)) else { return };
+        let Some(block) = self.blocks.iter().find(|b| b.id == id) else { return };
+        let key = block.category.trim().to_lowercase();
+        let same: Vec<String> = self.blocks.iter().filter(|b| b.category.trim().to_lowercase() == key).map(|b| b.id.clone()).collect();
+        let Some(at) = same.iter().position(|b| *b == id) else { return };
+        let next = at as i32 + by;
+        if next < 0 || next as usize >= same.len() {
+            return;
+        }
+        let target = same[next as usize].clone();
+        self.move_block(&id, &target, by > 0);
+    }
+
     /// Orders the list of blocks by `sort`; a second press turns the order around. Only the
     /// list changes: blocks, documents and exports stay as they are.
     pub fn set_block_sort(&mut self, sort: BlockSort) {
@@ -4026,6 +4102,14 @@ impl State {
 
     /// Opens a task or block for editing, replacing the open one without asking.
     pub fn open_record(&mut self, kind: Kind, id: &str) {
+        if let (Kind::Block, Some(name)) = (kind, id.strip_prefix(CATEGORY_PAGE)) {
+            // The page of a category: its text in the editor, its name as the title.
+            let Some(shown) = self.category_name(name) else { return };
+            let body = self.store.as_ref().and_then(|store| store.category_page(name).ok()).unwrap_or_default();
+            self.block_draft = Some(Draft::new(id, kind, &shown, &body, ""));
+            self.notice = None;
+            return;
+        }
         let draft = match kind {
             Kind::Task => self.tasks.iter().find(|t| t.id == id).map(|t| Draft::new(id, kind, &t.title, &t.notes_md, t.due_date.as_deref().unwrap_or(""))),
             Kind::Block => self.blocks.iter().find(|b| b.id == id).map(|b| Draft::new(id, kind, &b.title, &b.body_md, &b.category)),
@@ -4047,6 +4131,10 @@ impl State {
         let (id, texts) = (draft.id.clone(), [draft.title.text.clone(), draft.body.text.clone(), draft.extra.text.clone()]);
         let [title, body, extra] = texts.clone();
         let saved = match kind {
+            Kind::Block if id.starts_with(CATEGORY_PAGE) => {
+                let name = id[CATEGORY_PAGE.len()..].to_string();
+                self.db(|store| store.save_category_page(&name, &body)).is_some()
+            }
             Kind::Task => {
                 let Some(mut task) = self.tasks.iter().find(|t| t.id == id).cloned() else { return false };
                 (task.title, task.notes_md, task.due_date) = (title, body, Some(extra).filter(|d| !d.trim().is_empty()));
@@ -4828,6 +4916,45 @@ impl State {
     /// Puts the project picture `rel` into the text at the caret, as a Markdown image on a
     /// line of its own. The path is relative to the document's folder (to the project folder
     /// for a task or a block). Like typing, it changes only the editor text.
+    /// Paste into a Markdown text (a file, the notes of a task, the text of a block): a picture
+    /// on the clipboard (a screenshot) is written as a new PNG into [`ATTACHMENTS`] and put
+    /// into the text as an image line, and picture files copied in the file manager go the way
+    /// of "From disk...". Returns false when the clipboard holds neither, so that text is
+    /// pasted as usual. Nothing is replaced; the text itself changes only in the editor.
+    pub fn paste_picture(&mut self, content: &rune::ClipboardContent) -> bool {
+        let markdown = match (self.tab, &self.doc) {
+            (Tab::Files, Some(doc)) => crate::markdown::is_markdown(&doc.name),
+            _ => true,
+        };
+        if !markdown || !self.can_insert_picture() {
+            return false;
+        }
+        let files: Vec<PathBuf> = content.files().iter().filter(|p| media::is_image(&p.to_string_lossy())).cloned().collect();
+        if let Some(image) = content.image() {
+            let Some(root) = self.root.clone() else { return false };
+            // Named by the local day and time: `pasted-2026-12-09-1432.png`.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let stamp = crate::store::local_stamp(now).map(|s| s.replace(' ', "-").replace(':', "")).unwrap_or_default();
+            let name = if stamp.is_empty() { "pasted.png".to_string() } else { format!("pasted-{stamp}.png") };
+            match root.create_bytes(Path::new(ATTACHMENTS), &name, image.png()) {
+                Ok(rel) => {
+                    self.insert_picture(&rel);
+                    self.rebuild_rows();
+                    self.notice = Some(Notice::Info(format!("The pasted picture is saved as {}", workspace::slashed(&rel))));
+                }
+                Err(e) => self.error(e),
+            }
+            return true;
+        }
+        if files.is_empty() {
+            return false;
+        }
+        for path in files.iter().take(8) {
+            self.picture_path(path);
+        }
+        true
+    }
+
     pub fn insert_picture(&mut self, rel: &Path) {
         if self.prompt == Some(Prompt::Picture) {
             self.prompt = None;
@@ -5379,7 +5506,7 @@ impl State {
             None => None,
             Some(kind) => {
                 let draft = self.draft(kind)?;
-                let what = if kind == Kind::Task { "the notes of the task" } else { "the design block" };
+                let what = if kind == Kind::Task { "the notes of the task" } else if draft.id.starts_with(CATEGORY_PAGE) { "the page of the category" } else { "the design block" };
                 Some((TextPlace::Record(kind, draft.id.clone()), format!("{what} \"{}\"", draft.title.text.trim())))
             }
         }

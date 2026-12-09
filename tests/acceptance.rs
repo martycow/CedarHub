@@ -4241,3 +4241,142 @@ fn a_map_joins_places_by_paths_the_lore_is_checked_and_the_duck_gives_tasks() {
     assert_eq!(f.rt.state.proposals.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["Draw the fog", "Make the lamp cut the fog"]);
     assert!(f.rt.state.proposals[0].note.contains("rubber duck"));
 }
+
+#[test]
+fn a_pasted_screenshot_becomes_a_file_and_shows_in_the_text() {
+    use rune::{ClipboardContent, ClipboardImage};
+    let mut f = fixture();
+    let clipboard = rune::clipboard::memory();
+    f.rt.use_clipboard(&clipboard);
+    let paste = |f: &mut Fixture| { f.rt.update(|_, tx| tx.request_paste()); f.rt.frame(0.0); f.rt.frame(0.0); };
+    let shot = ClipboardImage::from_png(TINY_PNG.to_vec()).expect("a PNG");
+    let names = |f: &Fixture| { let mut n: Vec<String> = fs::read_dir(f.root().join("attachments")).map(|d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default(); n.sort(); n };
+
+    // In a Markdown file: the picture is saved into attachments/ and named from the file's folder.
+    f.click_path("notes");
+    f.click_path("notes/relay.md");
+    f.click("editor");
+    f.rt.update(|s, _| { let d = s.doc.as_mut().unwrap(); let end = d.edit.text.len(); d.edit.set_selection(end, end); });
+    clipboard.set_content(ClipboardContent::new("").with_image(shot.clone()));
+    paste(&mut f);
+    assert_eq!(f.error(), None);
+    let first = names(&f);
+    assert!(first.len() == 1 && first[0].starts_with("pasted-20") && first[0].ends_with(".png"), "{first:?}");
+    let stem = first[0].trim_end_matches(".png").to_string();
+    assert_eq!(fs::read(f.root().join("attachments").join(&first[0])).unwrap(), TINY_PNG);
+    let text = f.rt.state.doc.as_ref().unwrap().edit.text.clone();
+    assert_eq!(text, format!("# Relay\n![{stem}](../attachments/{stem}.png)\n"));
+    assert!(f.rt.state.inline_image(Path::new("notes/relay.md"), &format!("../attachments/{stem}.png")).is_some(), "the editor draws it");
+    assert_eq!(fs::read_to_string(f.root().join("notes/relay.md")).unwrap(), "# Relay\n", "the file changes only on Save");
+    // Text on the clipboard is pasted as text.
+    clipboard.set_content(ClipboardContent::new("plain"));
+    paste(&mut f);
+    assert!(f.rt.state.doc.as_ref().unwrap().edit.text.ends_with("plain"));
+    f.cmd('s');
+
+    // In the notes of a task: a second picture gets a name of its own.
+    f.click("tab:Tasks");
+    f.add("Gate spec");
+    f.click("record-body");
+    clipboard.set_content(ClipboardContent::new("").with_image(shot));
+    paste(&mut f);
+    assert_eq!(f.error(), None);
+    let second = names(&f);
+    assert_eq!(second.len(), 2, "nothing is replaced: {second:?}");
+    let body = f.rt.state.task_draft.as_ref().unwrap().body.text.clone();
+    assert!(body.starts_with("![pasted-20") && body.contains("](attachments/pasted-20") && body.ends_with(".png)\n"), "{body}");
+
+    // A text file that is not Markdown takes no pictures.
+    f.cmd('s');
+    f.click("tab:Files");
+    f.click_path("other.txt");
+    f.click("editor");
+    paste(&mut f);
+    assert_eq!(f.rt.state.doc.as_ref().unwrap().edit.text, "other");
+    assert_eq!(names(&f).len(), 2);
+}
+
+#[test]
+fn blocks_fold_by_category_move_by_hand_and_a_category_has_a_page() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    for title in ["Anchor", "Boats", "Combat"] {
+        f.add(title);
+        f.click("record-extra");
+        f.enter("Systems");
+        f.cmd('s');
+    }
+    f.add("Lore");
+    assert_eq!(f.error(), None);
+    let titles = |f: &Fixture| f.rt.state.blocks.iter().map(|b| b.title.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&f), ["Lore", "Anchor", "Boats", "Combat"]);
+    let id = |f: &Fixture, title: &str| f.rt.state.blocks.iter().find(|b| b.title == title).unwrap().id.clone();
+
+    // Dragging Combat onto the upper half of Anchor puts it first in Systems, and the list keeps
+    // the order set by hand from then on.
+    f.click("block-sort:Custom");
+    let place = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let ([x, y, w, h], [tx, ty, _, th]) = (place(&f, &format!("record:{}", id(&f, "Combat"))), place(&f, &format!("record:{}", id(&f, "Anchor"))));
+    let (a, b) = ((x + w / 2.0, y + h / 2.0), (tx + 30.0, ty + th / 4.0));
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(a.0 + 10.0, a.1 - 30.0);
+    f.rt.pointer_move(b.0, b.1);
+    f.rt.frame(0.0);
+    f.rt.pointer_up(b.0, b.1);
+    f.rt.frame(0.0);
+    assert_eq!(f.error(), None);
+    assert_eq!(titles(&f), ["Lore", "Combat", "Anchor", "Boats"]);
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_order, "custom");
+    // The open block moves by its buttons too; a block does not leave its category.
+    f.click(&format!("record:{}", id(&f, "Anchor")));
+    f.click("block-down");
+    assert_eq!(titles(&f), ["Lore", "Combat", "Boats", "Anchor"]);
+    f.click("block-up");
+    f.click("block-up");
+    assert_eq!(titles(&f), ["Lore", "Anchor", "Combat", "Boats"]);
+    f.rt.update(|s, _| { let (a, l) = (s.blocks[1].id.clone(), s.blocks[0].id.clone()); s.move_block(&a, &l, false); });
+    assert!(f.error().is_some_and(|e| e.contains("inside its category")));
+    // Another order and back: the hand-set order is kept.
+    f.click("block-sort:Name");
+    f.click("block-sort:Custom");
+    assert_eq!(titles(&f), ["Lore", "Anchor", "Combat", "Boats"]);
+
+    // A category folds; the choice is kept.
+    f.click("block-fold:Systems");
+    assert!(f.rt.find(&format!("record:{}", id(&f, "Boats"))).is_none() && f.rt.find("block-group:Systems").is_some());
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_folded, "systems");
+    f.click("block-fold:No category");
+    assert!(f.rt.find(&format!("record:{}", id(&f, "Lore"))).is_none());
+    f.click("block-fold:Systems");
+    f.click("block-fold:No category");
+    assert!(f.rt.find(&format!("record:{}", id(&f, "Boats"))).is_some() && f.rt.find(&format!("record:{}", id(&f, "Lore"))).is_some());
+    assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_folded, "");
+
+    // Review and Final are marked apart in the list.
+    f.click("status:final");
+    f.click(&format!("record:{}", id(&f, "Combat")));
+    f.click("status:review");
+    assert_eq!(f.rt.state.blocks.iter().map(|b| b.status.as_str()).collect::<Vec<_>>(), ["draft", "final", "review", "draft"]);
+
+    // The name of a category opens its page: text kept by Save, the blocks of the category listed.
+    f.click("block-page:Systems");
+    assert!(f.rt.find("category-title").is_some() && f.rt.find(&format!("category-block:{}", id(&f, "Boats"))).is_some());
+    assert!(f.rt.find(&format!("category-block:{}", id(&f, "Lore"))).is_none());
+    f.click("record-body");
+    f.enter("How the station's systems fit together.");
+    assert!(f.rt.state.block_draft.as_ref().unwrap().dirty());
+    // Leaving with unsaved text asks first.
+    f.click(&format!("record:{}", id(&f, "Lore")));
+    assert!(matches!(f.rt.state.prompt, Some(Prompt::Unsaved(_))));
+    f.click("prompt-cancel");
+    f.cmd('s');
+    assert_eq!(f.error(), None);
+    let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
+    assert_eq!(store.category_page("Systems").unwrap(), "How the station's systems fit together.");
+    assert_eq!(f.rt.state.blocks.len(), 4, "a page is not a block");
+    f.click(&format!("category-block:{}", id(&f, "Boats")));
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().title.text, "Boats");
+    f.click("block-page:Systems");
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().body.text, "How the station's systems fit together.");
+}

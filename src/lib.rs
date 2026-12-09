@@ -469,6 +469,29 @@ pub fn build() -> App<State> {
                 s.duck = rune::TextEdit::new("I want a fog that hides the gate until the lamp is lit, and the lamp should burn oil the player has to find");
                 s.ask_duck();
             }),
+            // Blocks in categories, one folded, with Review and Final marked, and the page of a
+            // category open (written into `<folder>` when it has no blocks).
+            ("categories", |s| {
+                s.set_tab(app::Tab::Blocks);
+                if s.blocks.is_empty() {
+                    for (title, category, status) in [("Gate", "Places", "final"), ("Yard", "Places", "review"), ("Watch tower", "Places", "draft"), ("Lamp", "Items", "final"), ("Oil can", "Items", "draft"), ("Russell", "Characters", "review"), ("Night watch", "Mechanics", "draft"), ("Fog", "Mechanics", "review")] {
+                        let id = s.create_record(store::Kind::Block, title).unwrap_or_default();
+                        s.open_record(store::Kind::Block, &id);
+                        if let Some(d) = s.block_draft.as_mut() {
+                            d.extra = rune::TextEdit::new(category);
+                        }
+                        s.save_record(store::Kind::Block);
+                        s.set_status(store::Kind::Block, &id, status);
+                    }
+                    s.set_block_sort(store::BlockSort::Custom);
+                    s.toggle_block_group("characters");
+                    s.open_record(store::Kind::Block, &format!("{}places", app::CATEGORY_PAGE));
+                    if let Some(d) = s.block_draft.as_mut() {
+                        d.body = rune::TextEdit::new("# The station grounds\n\nEverything the player walks through between the gate and the tower.\n\n## Route\n\nGate, then the yard, then the watch tower. The yard is lit; the tower is not.\n");
+                    }
+                    s.save_record(store::Kind::Block);
+                }
+            }),
             ("image", |s| {
                 scene(s, false, false, false);
                 if let Some(image) = s.rows.iter().find(|r| !r.is_dir && app::is_image(&r.name)).map(|r| r.rel.clone()) {

@@ -106,6 +106,8 @@ pub struct Settings {
     /// The order of the list of blocks (see `store::BlockSort::to_setting`); empty for the
     /// default one.
     pub block_order: String,
+    /// The categories folded in the list of blocks, in lower case, joined by `|`.
+    pub block_folded: String,
     /// The project folder generated files are saved into, with `/`; empty for `generated`.
     pub gen_dir: String,
     /// The size of the gallery's tiles: `s`, `l`, or empty for the middle one.
@@ -154,6 +156,7 @@ impl Default for Settings {
             skin: String::new(),
             skin_custom: String::new(),
             block_order: String::new(),
+            block_folded: String::new(),
             gen_dir: String::new(),
             media_tile: String::new(),
             mcp: true,
@@ -236,6 +239,7 @@ impl Settings {
                     let (by, descending) = crate::store::BlockSort::from_setting(&value);
                     s.block_order = by.to_setting(descending);
                 }
+                "block_folded" => s.block_folded = value.chars().filter(|c| !c.is_control()).take(4000).collect(),
                 "gen_dir" => s.gen_dir = value.chars().filter(|c| !c.is_control()).take(512).collect(),
                 "media_tile" => s.media_tile = if matches!(value.as_str(), "s" | "l") { value.to_string() } else { String::new() },
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
@@ -271,7 +275,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -312,6 +316,9 @@ impl Settings {
         }
         if !self.block_order.is_empty() {
             lines.push(format!("block_order = {}", quote(&self.block_order)));
+        }
+        if !self.block_folded.is_empty() {
+            lines.push(format!("block_folded = {}", quote(&self.block_folded)));
         }
         if !self.media_tile.is_empty() {
             lines.push(format!("media_tile = {}", quote(&self.media_tile)));
