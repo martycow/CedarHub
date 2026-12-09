@@ -1,10 +1,19 @@
+---
+category: meta
+owner: marty
+created_at: 2026-12-02
+last_verified: 2026-12-09
+source_of_truth: the rules every AI agent follows when working on this repository
+guard: none
+---
+
 # AGENTS.md — CedarHub development rules
 
 Shared instructions for all AI agents (Claude Code, Codex, etc.).
 
 ## Before starting
 
-- Read [README.md](README.md) and [docs/PLAN.md](docs/PLAN.md).
+- Read [README.md](README.md), [docs/REFERENCE.md](docs/REFERENCE.md) and [docs/PLAN.md](docs/PLAN.md).
 - Scope: only tools for building Cedar Station. Do not add generic or unrelated features.
 
 ## Language
@@ -19,7 +28,7 @@ Shared instructions for all AI agents (Claude Code, Codex, etc.).
 - Do not commit or push without an explicit request.
 - Every commit raises `version` in `Cargo.toml` (user rule, 2026-12-09). While the version is `0.x`: the middle number goes up for a commit that adds or removes behaviour (the last one returns to 0), the last number for a commit that only fixes, tidies or documents. `Cargo.lock` follows by a build. The version shows in Settings, `--version` and the app bundle.
 - Do not invent build/test commands. Do not mark work done unless it is verified.
-- Once code exists, record actually working commands and their results in README.md.
+- Record actually working commands and their results in docs/REFERENCE.md, with what was verified and what was not. README.md is the short overview for people (user request, 2026-12-09): keep it brief, and change it only when what CedarHub does, or how it is built and run, changes.
 - Keep documentation short and consistent; update it when decisions change.
 
 ## Architecture
