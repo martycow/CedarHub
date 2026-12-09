@@ -266,6 +266,8 @@ pub const RECORD_KINDS: [Kind; 2] = [Kind::Task, Kind::Block];
 
 /// The project folder that files attached from outside the project are copied into.
 pub const ATTACHMENTS: &str = "attachments";
+/// How many pictures the picture picker shows at first, and adds with More.
+pub const PICTURE_PAGE: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {
@@ -309,6 +311,8 @@ pub enum Prompt {
     MoveTo(PathBuf),
     /// Waits for a pick of the folder generated files are saved into.
     SaveInto,
+    /// The picker of a picture to put into the text of the editor.
+    Picture,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
 }
@@ -413,6 +417,17 @@ pub struct ChatTurn {
     pub note: String,
 }
 
+/// A text the user edits, as the AI buttons name it: they are the same set wherever text is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextPlace {
+    /// The open file, by its path.
+    Doc(PathBuf),
+    /// The notes of a task or the text of a block, by the record's id.
+    Record(Kind, String),
+    /// A field of the game's page, by its place in [`crate::game::FIELDS`].
+    Game(usize),
+}
+
 /// One AI request, from the confirmation to the reviewed reply.
 pub struct AiJob {
     pub ask: Ask,
@@ -424,9 +439,9 @@ pub struct AiJob {
     pub result: TextEdit,
     /// The title of the document or the id of the review the request is about.
     target: String,
-    /// For a request from the file editor: the bytes of the editor text that were sent, which
-    /// the reply replaces.
-    span: Option<std::ops::Range<usize>>,
+    /// For a request from a text editor's AI buttons: the text it came from and the bytes of
+    /// it that were sent, which the reply replaces.
+    span: Option<(TextPlace, std::ops::Range<usize>)>,
 }
 
 /// Where a media generation stands.
@@ -721,6 +736,11 @@ pub struct State {
     pub tags: Vec<Tag>,
     pub tag_filter: Option<String>,
     pub tag_edit: TextEdit,
+    /// The picture picker: the project's pictures, newest first, what is typed to narrow
+    /// them, and how many show.
+    pub pictures: Vec<media::Item>,
+    pub picture_query: TextEdit,
+    pub picture_shown: usize,
     /// The focus is in a tag field or among the tags offered next to it: the picker shows.
     pub tag_picking: bool,
     /// The tag editor: the tag being renamed (whether it is a file tag, its name) with the
@@ -824,6 +844,8 @@ pub struct State {
     /// The game's page, once the game's folder was pressed; its pictures, decoded small; the
     /// timer of their turns; and whether the last poll moved them (so the change is animated).
     pub game_page: Option<GamePage>,
+    /// The field of the game's page that had the focus last: the AI buttons act on it.
+    pub game_field: usize,
     /// Files: the project's overview stands in place of the editor (the Overview row of the
     /// tree was pressed last, not a file or a folder).
     pub overview: bool,
@@ -972,7 +994,11 @@ impl State {
             tags: Vec::new(),
             tag_filter: None,
             tag_edit: TextEdit::new(""),
+            pictures: Vec::new(),
+            picture_query: TextEdit::new(""),
+            picture_shown: PICTURE_PAGE,
             tag_picking: false,
+            game_field: 0,
             tag_rename: None,
             tag_rename_edit: TextEdit::new(""),
             tag_doomed: None,
@@ -3789,6 +3815,105 @@ impl State {
         }
     }
 
+    /// Whether a picture can be put into the text on screen: a Markdown file that may be
+    /// changed, or the notes of a task or the text of a block.
+    pub fn can_insert_picture(&self) -> bool {
+        self.can_format() && !(self.tab == Tab::Files && self.doc.as_ref().is_some_and(|d| self.locked(&d.rel)))
+    }
+
+    /// Opens the picker of a picture for the text in the editor: the project's pictures,
+    /// newest first.
+    pub fn ask_picture(&mut self) {
+        if self.prompt.is_some() || !self.can_insert_picture() {
+            return;
+        }
+        // The folder list is the one the gallery keeps.
+        self.refresh_media();
+        let Some(root) = self.root.clone() else { return };
+        let mut found: Vec<media::Item> = self.media_folders.iter().filter(|f| f.items > 0)
+            .flat_map(|f| media::items(&root, &f.rel)).filter(|i| i.kind == media::Kind::Image).collect();
+        found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
+        self.pictures = found;
+        self.picture_query = TextEdit::new("");
+        self.picture_shown = PICTURE_PAGE;
+        self.prompt = Some(Prompt::Picture);
+    }
+
+    /// The picture picker: the pictures whose path holds every typed word.
+    pub fn picture_choices(&self) -> Vec<&media::Item> {
+        let words: Vec<String> = self.picture_query.text.split_whitespace().map(str::to_lowercase).collect();
+        self.pictures.iter().filter(|i| {
+            let path = workspace::slashed(&i.rel).to_lowercase();
+            words.iter().all(|w| path.contains(w.as_str()))
+        }).collect()
+    }
+
+    /// Puts the project picture `rel` into the text at the caret, as a Markdown image on a
+    /// line of its own. The path is relative to the document's folder (to the project folder
+    /// for a task or a block). Like typing, it changes only the editor text.
+    pub fn insert_picture(&mut self, rel: &Path) {
+        if self.prompt == Some(Prompt::Picture) {
+            self.prompt = None;
+        }
+        if !self.can_insert_picture() {
+            return;
+        }
+        let from = match (self.tab, &self.doc) {
+            (Tab::Files, Some(doc)) => doc.rel.parent().unwrap_or(Path::new("")).to_path_buf(),
+            _ => PathBuf::new(),
+        };
+        let (from, to): (Vec<_>, Vec<_>) = (from.components().collect(), rel.components().collect());
+        let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut parts: Vec<String> = vec!["..".to_string(); from.len() - shared];
+        parts.extend(to[shared..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+        let target = parts.join("/").replace(' ', "%20");
+        let stem = rel.file_stem().map(|n| n.to_string_lossy().replace(['[', ']'], "")).unwrap_or_default();
+        let Some(edit) = self.active_edit() else { return };
+        let (start, end) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
+        let before = if start == 0 || edit.text[..start].ends_with('\n') { "" } else { "\n" };
+        let after = if edit.text[end..].starts_with('\n') { "" } else { "\n" };
+        let line = format!("{before}![{stem}]({target}){after}");
+        edit.undo_group(|e| {
+            e.set_selection(start, end);
+            e.insert(&line);
+        });
+    }
+
+    /// The picture picker: shows the file dialog for a picture from the disk.
+    pub fn ask_picture_file(&mut self, tx: &mut Tx) {
+        if self.prompt != Some(Prompt::Picture) {
+            return;
+        }
+        let options = FileDialogOptions { title: "Insert a picture".into(), ..Default::default() };
+        tx.open_file(options, |s: &mut State, result, _| match result {
+            Ok(Some(path)) => s.picture_path(&path),
+            Ok(None) => {}
+            Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
+        });
+    }
+
+    /// Puts the picture file `path` into the text. A file inside the project is named where
+    /// it is; a file from anywhere else is first copied into [`ATTACHMENTS`] in the project
+    /// (never over an existing file), and the copy is named.
+    pub fn picture_path(&mut self, path: &Path) {
+        let Some(root) = self.root.clone() else { return };
+        if !media::is_image(&path.to_string_lossy()) {
+            return self.error("That file is not a picture CedarHub shows (PNG, JPEG, GIF, WebP, BMP).");
+        }
+        let (rel, copied) = match root.rel_of(path).filter(|rel| path.is_file() && !rel.as_os_str().is_empty()) {
+            Some(rel) => (rel, false),
+            None => match root.import(path, Path::new(ATTACHMENTS)) {
+                Ok(rel) => (rel, true),
+                Err(e) => return self.error(e),
+            },
+        };
+        self.insert_picture(&rel);
+        if copied {
+            self.rebuild_rows();
+            self.notice = Some(Notice::Info(format!("Copied to {}", rel.display())));
+        }
+    }
+
     /// Shows the file dialog for [`State::attach_path`].
     pub fn ask_attach(&mut self, tx: &mut Tx) {
         if self.tab.kind().and_then(|kind| self.draft(kind)).is_none() || self.prompt.is_some() {
@@ -4256,38 +4381,64 @@ impl State {
         self.prompt = Some(Prompt::Ai);
     }
 
-    /// Whether the AI buttons of the file editor apply: a text file is open in Files and may
-    /// be changed.
-    pub fn can_ai_edit(&self) -> bool {
-        self.tab == Tab::Files && self.asset.is_none() && !self.game_shown() && self.doc.as_ref().is_some_and(|d| !self.locked(&d.rel))
+    /// The text on screen the AI buttons act on, and what it is called in the confirmation:
+    /// a field of the game's page, the open file, the notes of a task or the text of a block.
+    /// `None` where there is no text to change (a read-only file, a picture, a list).
+    pub fn ai_place(&self) -> Option<(TextPlace, String)> {
+        if self.tab == Tab::Files && self.game_shown() {
+            let page = self.game_page.as_ref()?;
+            let at = self.game_field.min(page.fields.len().checked_sub(1)?);
+            return Some((TextPlace::Game(at), format!("the field \"{}\" of the project's overview", crate::game::FIELDS.get(at)?.1)));
+        }
+        match self.tab.kind() {
+            None if self.tab == Tab::Files && self.asset.is_none() => {
+                let doc = self.doc.as_ref().filter(|d| !self.locked(&d.rel))?;
+                Some((TextPlace::Doc(doc.rel.clone()), doc.name.clone()))
+            }
+            None => None,
+            Some(kind) => {
+                let draft = self.draft(kind)?;
+                let what = if kind == Kind::Task { "the notes of the task" } else { "the design block" };
+                Some((TextPlace::Record(kind, draft.id.clone()), format!("{what} \"{}\"", draft.title.text.trim())))
+            }
+        }
     }
 
-    /// The file editor's AI buttons: opens the confirmation of a request about the selection,
-    /// or about the whole text when nothing is selected. Nothing is sent before
+    /// The editor of `place`, while that text is still the one open.
+    fn place_edit(&mut self, place: &TextPlace) -> Option<&mut TextEdit> {
+        match place {
+            TextPlace::Doc(rel) => self.doc.as_mut().filter(|d| &d.rel == rel).map(|d| &mut d.edit),
+            TextPlace::Record(kind, id) => self.draft_slot(*kind).as_mut().filter(|d| &d.id == id).map(|d| &mut d.body),
+            TextPlace::Game(at) => self.game_page.as_mut().and_then(|page| page.fields.get_mut(*at)),
+        }
+    }
+
+    /// The AI buttons of a text editor: opens the confirmation of a request about the
+    /// selection, or about the whole text when nothing is selected. Nothing is sent before
     /// [`State::ai_send`]. `None` is Translate, into the language the text is not in.
     pub fn ask_ai_edit(&mut self, op: Option<ai::Edit>) {
-        if self.prompt.is_some() || !self.can_ai_edit() {
+        if self.prompt.is_some() {
             return;
         }
-        let Some(doc) = &self.doc else { return };
-        let (from, to) = (doc.edit.anchor.min(doc.edit.focus), doc.edit.anchor.max(doc.edit.focus));
-        let (span, part) = match doc.edit.text.get(from..to).filter(|t| !t.trim().is_empty()) {
+        let Some((place, name)) = self.ai_place() else { return };
+        let Some(edit) = self.place_edit(&place) else { return };
+        let (from, to) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
+        let (span, part) = match edit.text.get(from..to).filter(|t| !t.trim().is_empty()) {
             Some(_) => (from..to, "the selected text of"),
-            None => (0..doc.edit.text.len(), "the whole text of"),
+            None => (0..edit.text.len(), "the whole text of"),
         };
-        let text = doc.edit.text[span.clone()].to_string();
+        let text = edit.text[span.clone()].to_string();
         if text.trim().is_empty() {
             return self.error("There is no text to send yet.");
         }
         if text.len() as u64 > ai::MAX_CONTEXT_BYTES {
             return self.error(format!("That is more than {} KB of text. Select a part of it first.", ai::MAX_CONTEXT_BYTES / 1024));
         }
-        let subject = format!("{part} {}", doc.name);
-        let target = workspace::slashed(&doc.rel);
+        let subject = format!("{part} {name}");
         let op = op.unwrap_or_else(|| ai::Edit::translation(&text));
         let provider = self.settings.ai_provider;
         let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Edit(op), text, images: Vec::new() };
-        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target, span: Some(span) });
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new(), span: Some((place, span)) });
         self.prompt = Some(Prompt::Ai);
     }
 
@@ -4987,21 +5138,26 @@ impl State {
             }
             return;
         }
-        if let (Mode::Edit(_), Some(span)) = (job.ask.mode, job.span.clone()) {
-            // The proposal replaces what was sent, in the editor only: the file changes on
+        if let (Mode::Edit(_), Some((place, span))) = (job.ask.mode, job.span.clone()) {
+            // The proposal replaces what was sent, in the editor only: the text is stored on
             // Save, and Undo brings the old text back. Text that changed meanwhile is left.
-            match self.doc.as_mut().filter(|d| workspace::slashed(&d.rel) == job.target) {
-                Some(doc) if doc.edit.text.get(span.clone()) == Some(job.ask.text.as_str()) => {
+            let (sent, reply) = (job.ask.text.clone(), reply.to_string());
+            let failed = match self.place_edit(&place) {
+                Some(edit) if edit.text.get(span.clone()) == Some(sent.as_str()) => {
                     // The reply stands as the sent text stood: with its line end or without.
-                    let reply = if job.ask.text.ends_with('\n') { format!("{reply}\n") } else { reply.to_string() };
-                    doc.edit.undo_group(|e| {
+                    let reply = if sent.ends_with('\n') { format!("{reply}\n") } else { reply };
+                    edit.undo_group(|e| {
                         e.set_selection(span.start, span.end);
                         e.insert(&reply);
                         e.set_selection(span.start, span.start + reply.len());
                     });
+                    None
                 }
-                Some(_) => self.error("The text changed while the reply was on its way. Nothing was replaced."),
-                None => self.error("The file is no longer open."),
+                Some(_) => Some("The text changed while the reply was on its way. Nothing was replaced."),
+                None => Some("That text is no longer open. Nothing was replaced."),
+            };
+            if let Some(e) = failed {
+                self.error(e);
             }
             return;
         }

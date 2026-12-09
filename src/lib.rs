@@ -314,6 +314,11 @@ pub fn build() -> App<State> {
                 }
                 s.open_calendar();
             }),
+            // The picker of a picture for the text of the open Markdown file.
+            ("picture", |s| {
+                scene(s, false, false, false);
+                s.ask_picture();
+            }),
             // An open task with the tag picker shown, as after a press on the tag field.
             ("picker", |s| {
                 records_scene(s, app::Tab::Tasks);

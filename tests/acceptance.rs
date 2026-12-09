@@ -1115,7 +1115,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     f.rt.state.keys = Credentials::memory();
     f.click(&path_key("tree", Path::new("notes")));
     f.click(&path_key("tree", Path::new("notes/relay.md")));
-    assert!(f.rt.find("doc-ai").is_some());
+    assert!(f.rt.find("text-ai").is_some());
     let text = |f: &Fixture| f.rt.state.doc.as_ref().unwrap().edit.text.clone();
     f.rt.update(|s, _| {
         let edit = &mut s.doc.as_mut().unwrap().edit;
@@ -1124,7 +1124,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
         edit.set_selection(8, 28);
     });
     // The selection is what goes; nothing is sent before Send, nothing changes before the review.
-    f.click("doc-ai:develop");
+    f.click("text-ai:develop");
     assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
     assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.text, "A lamp that eats oil");
     f.click("ai-send");
@@ -1145,7 +1145,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
         edit.insert("# Реле\nЛампа\n");
         edit.set_selection(0, 0);
     });
-    f.click("doc-ai:translate");
+    f.click("text-ai:translate");
     assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.mode, Mode::Edit(cedarhub::ai::Edit::English));
     f.click("ai-language:russian");
     assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.mode, Mode::Edit(cedarhub::ai::Edit::Russian));
@@ -1163,11 +1163,37 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     assert_eq!(text(&f), "!# Реле\nЛампа\n");
     // Asked again on the text as it is, the reply takes its place.
     f.rt.update(|s, _| { s.undo(); s.notice = None; });
-    f.click("doc-ai:translate");
+    f.click("text-ai:translate");
     f.click("ai-send");
     f.settle("the translation", |s| stage(s) == Some(AiStage::Done));
     f.click("ai-keep");
     assert_eq!((f.error(), text(&f)), (None, "# Relay\nLamp\n".to_string()));
+
+    // The same buttons stand over the notes of a task, the text of a block and the overview.
+    f.cmd('s');
+    f.click("tab:Blocks");
+    f.add("Lamp");
+    f.click("record-body");
+    f.enter("A lamp that eats oil");
+    f.click("text-ai:develop");
+    assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.text, "A lamp that eats oil");
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    f.click("ai-keep");
+    assert_eq!(f.rt.state.draft(Kind::Block).unwrap().body.text, "A lamp that eats oil, refilled at the tower");
+    f.cmd('s');
+    f.click("tab:Files");
+    f.click("tree-overview");
+    f.click("game-field:genre");
+    f.enter("A lamp that eats oil");
+    assert_eq!(f.rt.state.game_field, 1);
+    f.click("text-ai:develop");
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    f.click("ai-keep");
+    assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "A lamp that eats oil, refilled at the tower");
+    assert!(f.rt.state.game_page.as_ref().unwrap().fields[0].text.is_empty());
+    assert!(!f.root().join(".cedarhub/game.json").exists(), "the overview is written only by Save");
 }
 
 #[test]
@@ -3317,6 +3343,53 @@ fn gallery() -> Fixture {
     }
     fs::write(f.root().join("art/readme.txt"), "not a picture").unwrap();
     f
+}
+
+#[test]
+fn a_picture_goes_into_the_text_from_the_project_or_from_the_disk() {
+    let mut f = gallery();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    f.click_path("notes");
+    f.click_path("notes/relay.md");
+    let text = |f: &Fixture| f.rt.state.doc.as_ref().unwrap().edit.text.clone();
+    // The button stands in the formatting bar, which shows while the text has the focus.
+    f.click("editor");
+    f.rt.update(|s, _| { let e = &mut s.doc.as_mut().unwrap().edit; let end = e.text.len(); e.set_selection(end, end); });
+    f.click("format:image");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Picture));
+    assert_eq!(f.rt.state.pictures.len(), 4);
+    // Typing narrows the pictures; a press puts one in, by a path relative to the document.
+    f.click("picture-search");
+    f.enter("gate");
+    assert!(f.rt.find(&path_key("picture", Path::new("art/b gate.png"))).is_some() && f.rt.find(&path_key("picture", Path::new("refs/russell.png"))).is_none());
+    f.click(&path_key("picture", Path::new("art/b gate.png")));
+    assert!(f.rt.state.prompt.is_none());
+    assert_eq!(text(&f), "# Relay\n![b gate](../art/b%20gate.png)\n");
+    assert!(f.rt.state.inline_image(Path::new("notes/relay.md"), "../art/b%20gate.png").is_some(), "the preview finds it");
+    assert_eq!(fs::read_to_string(f.root().join("notes/relay.md")).unwrap(), "# Relay\n", "the file changes only on Save");
+    f.rt.update(|s, _| s.undo());
+    assert_eq!(text(&f), "# Relay\n");
+
+    // A picture from outside the project is copied into attachments/ first; nothing is replaced.
+    let outside = f.tmp.path().join("shot.png");
+    fs::write(&outside, TINY_PNG).unwrap();
+    f.click("editor");
+    f.rt.update(|s, _| { let e = &mut s.doc.as_mut().unwrap().edit; e.set_selection(0, 0); });
+    f.click("format:image");
+    f.rt.update(|s, _| s.picture_path(&outside));
+    f.rt.frame(0.0);
+    assert!(f.root().join("attachments/shot.png").is_file() && outside.is_file());
+    assert_eq!(text(&f), "![shot](../attachments/shot.png)\n# Relay\n");
+    // A file that is no picture is refused, and nothing is copied.
+    f.click("format:image");
+    f.rt.update(|s, _| s.picture_path(&f_secret(s)));
+    f.rt.frame(0.0);
+    assert!(f.error().is_some() && !f.root().join("attachments/secret.txt").exists());
+}
+
+fn f_secret(s: &State) -> std::path::PathBuf {
+    s.root.as_ref().unwrap().path().parent().unwrap().join("secret.txt")
 }
 
 #[test]

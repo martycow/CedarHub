@@ -782,11 +782,17 @@ fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> 
 
     // The description.
     let mut fields = col().key("game-fields").role("group").label("About the game").grow(1.4).w(0.0).min_w(0.0).gap(11.0);
+    // The AI buttons act on the field that had the focus last, which is named next to them.
+    if let Some(ai) = ai_row(s, t) {
+        let on = crate::game::FIELDS.get(s.game_field).map_or("", |f| f.1);
+        fields = fields.child(col().w_full().gap(2.0).child(ai).child(text(format!("They act on the field with the caret: {on}")).key("game-ai-field").font(t.small).color(t.ink_muted)));
+    }
     for (i, (id, label, hint)) in crate::game::FIELDS.iter().enumerate() {
         let Some(edit) = page.fields.get(i) else { continue };
         let tall = matches!(*id, "story" | "core_loop" | "setting" | "art_style");
         fields = fields.child(col().w_full().gap(4.0)
-            .child(text(label.to_string()).font(t.body).color(t.ink))
+            .on_focus_within_change(move |s: &mut State, within, _| if within { s.game_field = i })
+            .child(text(label.to_string()).font(t.body).color(if s.game_field == i { t.accent } else { t.ink }))
             .child(col().key(format!("game-field-scroll:{id}")).w_full().h(if tall { 143.0 } else { 77.0 }).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(text_input(edit, t.body).key(format!("game-field:{id}")).label(label.to_string()).color(t.ink)
@@ -918,20 +924,7 @@ fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
         header
     };
     let header = if s.can_format() { header.child(beautify_button(t)) } else { header }.child(save);
-    // The AI buttons have a row of their own: they send text away, unlike the ones above.
-    let ai_row = s.can_ai_edit().then(|| {
-        let chip = |id: &str, name: &str, help: &str| el().key(format!("doc-ai:{id}")).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
-            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
-            .child(text(name.to_string()).font(t.body).color(t.ink));
-        row().key("doc-ai").role("toolbar").label("AI").mx(22.0).py(8.0).gap(8.0).items_center().flex_wrap().border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
-            .preserve_focus_on_press(true)
-            .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.accent))
-            .child(text("AI").font(t.body).color(t.ink_muted))
-            .child(chip("develop", "Develop idea", "AI: develop the selected idea (or the whole text) into a fuller text. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(Some(crate::ai::Edit::Develop))))
-            .child(chip("format", "Format", "AI: structure and format the selection (or the whole text), adding nothing. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(Some(crate::ai::Edit::Tidy))))
-            .child(chip("translate", "Translate RU/ENG", "AI: translate the selection (or the whole text) into Russian or English. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(None)))
-            .child(el().grow(1.0).min_w(0.0).child(text("the selection, or the whole text").font(t.small).color(t.ink_muted).truncate()))
-    });
+    let ai_row = ai_row(s, t).map(|row| row.mx(22.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted));
     let field = unwrapped(s, text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink))
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| match s.doc.as_mut() {
@@ -1008,6 +1001,24 @@ fn history_buttons(s: &State, t: &Theme) -> El {
         .child(one("redo", "Redo", "Redo (Cmd+Shift+Z)", redo > 0).on_press(|s: &mut State| s.redo()))
 }
 
+/// The AI buttons of a text: the same set wherever text is edited (a file, the notes of a task,
+/// the text of a block, a field of the project's overview). They are filled and carry the AI
+/// spark, so they are not taken for the plain commands: these send text away, after asking.
+fn ai_row(s: &State, t: &Theme) -> Option<El> {
+    s.ai_place()?;
+    let chip = |id: &str, name: &str, help: &str| row().key(format!("text-ai:{id}")).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
+        .h(33.0).pl(8.0).pr(11.0).gap(8.0).items_center().fill(t.bar).border(2.0, t.accent).hover_fill(t.selected).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.accent_hi))
+        .child(text(name.to_string()).font(t.body).color(t.text));
+    Some(row().key("text-ai").role("toolbar").label("AI").py(8.0).gap(8.0).items_center().flex_wrap()
+        .preserve_focus_on_press(true)
+        .child(text("AI").font(t.body).color(t.ink_muted))
+        .child(chip("develop", "Develop idea", "AI: develop the selected idea (or the whole text) into a fuller text. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(Some(crate::ai::Edit::Develop))))
+        .child(chip("format", "Format", "AI: structure and format the selection (or the whole text), adding nothing. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(Some(crate::ai::Edit::Tidy))))
+        .child(chip("translate", "Translate RU/ENG", "AI: translate the selection (or the whole text) into Russian or English. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(None)))
+        .child(el().grow(1.0).min_w(0.0).child(text("the selection, or the whole text").font(t.small).color(t.ink_muted).truncate())))
+}
+
 /// The floating formatting toolbar of a Markdown document. A press keeps the editor focused,
 /// so the command applies to the selection and typing goes on.
 fn format_bar(t: &Theme) -> El {
@@ -1031,6 +1042,10 @@ fn format_bar(t: &Theme) -> El {
         bar = bar.child(small_button(t, format!("format:{}", f.id()), label, f.name()).keyboard_focus_only()
             .on_press(move |s: &mut State| s.format(f)));
     }
+    // A picture: one of the project's, or a new one from the disk.
+    bar = bar.child(divider(t.line_dim, 22.0))
+        .child(small_button(t, "format:image".to_string(), "Img", "Insert a picture: one of the project's, or a new one from the disk").keyboard_focus_only()
+            .on_press(|s: &mut State| s.ask_picture()));
     bar
 }
 
@@ -1273,6 +1288,48 @@ fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// The picker of a picture for the text: the project's pictures as tiles, a field that narrows
+/// them, and a button for a file from the disk.
+fn picture_dialog(s: &State, t: &Theme) -> El {
+    let found = s.picture_choices();
+    let mut tiles = row().key("pictures").role("listbox").label("Pictures of the project").w_full().gap(8.0).flex_wrap();
+    for item in found.iter().take(s.picture_shown) {
+        let rel = item.rel.clone();
+        let picture = match s.thumb(&item.rel, t.scale) {
+            Some(image) => el().size(132.0, 99.0).fill(t.paper).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
+            None => el().size(132.0, 99.0).center().border(2.0, t.line_dim).child(text("?").font(t.body).color(t.muted)),
+        };
+        let folder = item.rel.parent().map(crate::workspace::slashed).filter(|d| !d.is_empty()).unwrap_or_else(|| "project folder".to_string());
+        tiles = tiles.child(col().key(path_key("picture", &item.rel)).role("option").label(format!("Insert {}", crate::workspace::slashed(&item.rel))).help(crate::workspace::slashed(&item.rel)).focusable(true)
+            .w(144.0).padding(4.0).gap(2.0).border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.focus)
+            .child(picture)
+            .child(text(item.name.clone()).font(t.small).color(t.text).w_full().truncate())
+            .child(text(folder).font(t.small).color(t.muted).w_full().truncate())
+            .on_press(move |s: &mut State| s.insert_picture(&rel)));
+    }
+    let mut list = col().w_full().gap(8.0).child(tiles);
+    if found.is_empty() {
+        list = list.child(text(if s.pictures.is_empty() { "The project has no pictures yet. Take one from the disk: it is copied into attachments/." } else { "No picture has these words in its path." }).key("pictures-none").font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    if found.len() > s.picture_shown {
+        list = list.child(row().child(button(t, "pictures-more", &format!("More ({} left)", found.len() - s.picture_shown), false, false)
+            .on_press(|s: &mut State| s.picture_shown += crate::app::PICTURE_PAGE)));
+    }
+    let search = boxed_input(t, &s.picture_query, "picture-search", "Narrow the pictures by words of the path", "search by name or folder")
+        .on_edit(|s: &mut State| { s.picture_shown = crate::app::PICTURE_PAGE; &mut s.picture_query });
+    let inner = col().w_full().padding(22.0).gap(11.0)
+        .child(text("Insert a picture").font(t.heading).color(t.title))
+        .child(text("It goes into the text at the caret as a Markdown image on its own line. A picture from the disk is first copied into attachments/ in the project; nothing is replaced.").font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(in_box(t, search).w_full())
+        .child(col().key("pictures-scroll").w_full().h(352.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
+        .child(row().w_full().pt(11.0).child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())).child(spacer())
+            .child(button(t, "picture-file", "From disk...", true, false).help("Pick a picture file on this computer; it is copied into the project").on_press_tx(|s: &mut State, tx| s.ask_picture_file(tx))));
+    let dialog = col().key("prompt").role("dialog").label("Insert a picture").w(704.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if let Prompt::Name(op) = prompt {
         return name_dialog(s, t, op);
@@ -1282,6 +1339,9 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     if *prompt == Prompt::Tags {
         return tags_dialog(s, t);
+    }
+    if *prompt == Prompt::Picture {
+        return picture_dialog(s, t);
     }
     if *prompt == Prompt::History {
         return history_dialog(s, t);
@@ -1309,7 +1369,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -3023,7 +3083,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     let body = if d.body.text.len() <= 256 * 1024 { decorated(body, &d.body, Path::new("_"), t, s) } else { body };
     let viewport = scroll_text(s, t, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
         .child(col().w_full().padding(22.0).pb(if s.editing { 88.0 } else { 22.0 }).child(body)));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(edit_area(s, t, true, viewport));
+    let ai = ai_row(s, t).map(|row| row.mx(22.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).children(ai).child(edit_area(s, t, true, viewport));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
