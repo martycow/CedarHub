@@ -118,7 +118,7 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
 type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
 
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 9] = [
+    let entries: [TabEntry; 10] = [
         ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
         ("Media", icons::ASSETS, (11.0, 8.0), Some(Tab::Media)),
         ("Generate", icons::SPARK, (9.0, 9.0), Some(Tab::Generate)),
@@ -126,6 +126,7 @@ fn tabs(s: &State, t: &Theme) -> El {
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
         ("GDD", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
         ("Inbox", icons::FILE, (11.0, 10.0), Some(Tab::Inbox)),
+        ("Boards", icons::ASSETS, (11.0, 8.0), Some(Tab::Boards)),
         ("Log", icons::FILE, (11.0, 10.0), Some(Tab::Log)),
         ("Stats", icons::ASSETS, (11.0, 8.0), Some(Tab::Stats)),
     ];
@@ -165,6 +166,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Stats => ("Statistics", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Log => ("Dev log", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
+        Tab::Boards => ("Boards", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Media => ("Media", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Generate => ("Generate with AI", icon(icons::SPARK, (9.0, 9.0), 3.0, t.title)),
     };
@@ -516,6 +518,9 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
                     .child(text(format!("{} / {count}", at + 1)).key("asset-place").font(t.body).color(t.ink_muted))
                     .child(paper_button("asset-next".to_string(), ">", "Next picture in this folder (Right)").on_press_tx(|s: &mut State, tx| s.step_image(1, tx)));
             }
+            header = header.child(divider(t.ink, 22.0))
+                .child(paper_button("asset-colors".to_string(), "Colours", "Take the main colours of this picture: keep them as a block, or make your own skin of them").on_press(|s: &mut State| s.ask_swatches()))
+                .child(paper_button("asset-vary".to_string(), "Vary...", "Like this one, but...: open the picture form on this picture's prompt. What you save from it names this picture as its source.").on_press(|s: &mut State| s.ask_variation()));
             // Small pictures are pixel art: scale them up without blur.
             let filter = if a.size[0].max(a.size[1]) <= 256 { ImageFilter::Nearest } else { ImageFilter::Linear };
             col().w_full().grow(1.0).min_h(0.0).padding(22.0)
@@ -626,6 +631,27 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
             .child(label("Generated from"))
             .child(text(s.asset_meta.prompt.clone()).key("asset-prompt").font(t.body).color(t.ink).w_full().wrap_anywhere())
             .child(text(s.asset_meta.settings.clone()).key("asset-gen-settings").font(t.body).color(t.ink_muted).w_full().wrap_anywhere()));
+    }
+    // The history of a generated picture: what it was made from, and what was made from it.
+    if !s.asset_meta.parent.is_empty() || !s.asset_children.is_empty() {
+        let link = |key: String, path: &str| {
+            let (go, name) = (std::path::PathBuf::from(path), path.rsplit('/').next().unwrap_or(path).to_string());
+            row().key(key).role("link").label(format!("Open {path}")).help(path.to_string()).focusable(true)
+                .w_full().min_h(27.0).px(6.0).items_center().border(2.0, t.ink_muted).fill(t.paper_inset).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(name).font(t.body).color(t.ink).truncate())
+                .on_press_tx(move |s: &mut State, tx| s.open_media(&go, tx))
+        };
+        let mut history = col().key("asset-history").w_full().gap(4.0);
+        if !s.asset_meta.parent.is_empty() {
+            history = history.child(label("Made from")).child(link("asset-parent".to_string(), &s.asset_meta.parent));
+        }
+        if !s.asset_children.is_empty() {
+            history = history.child(label(&format!("Variations ({})", s.asset_children.len())));
+            for (i, path) in s.asset_children.iter().take(12).enumerate() {
+                history = history.child(link(format!("asset-child:{i}"), path));
+            }
+        }
+        info = info.child(history);
     }
     let mut comments = col().key("asset-comments").role("list").label("Comments").w_full().gap(6.0);
     for c in &s.asset_comments {
@@ -1380,6 +1406,135 @@ fn palette_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).child(col().w_full().pt(66.0).items_center().child(dialog))
 }
 
+/// The main colours of the open picture, with what can be made of them.
+fn swatches_dialog(s: &State, t: &Theme) -> El {
+    let name = s.asset.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+    let mut colors = row().key("swatches").role("list").label("Colours").w_full().gap(8.0).flex_wrap();
+    for (i, c) in s.swatches.iter().enumerate() {
+        let hex = crate::swatch::hex(*c);
+        colors = colors.child(col().key(format!("swatch:{i}")).role("listitem").label(hex.clone()).w(88.0).gap(4.0)
+            .child(el().size(88.0, 66.0).fill(rune::color::hex(&hex).unwrap_or(t.paper)).border(2.0, t.line))
+            .child(text(hex).font(t.small).color(t.text)));
+    }
+    let own = crate::ui::theme::parse_palette(&s.settings.skin_custom).is_some();
+    let inner = col().w_full().padding(22.0).gap(11.0)
+        .child(text("Colours of the picture").font(t.heading).color(t.title))
+        .child(text(format!("The main colours of {name}, the ones that cover the most first. Found on this computer; nothing is sent anywhere.")).font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(colors)
+        .children(s.swatch_armed.then(|| text("This replaces the colours of your own skin (Custom). Press again to do it.").key("swatch-warning").font(t.body).color(t.accent_hi).w_full().wrap_anywhere()))
+        .child(row().w_full().pt(11.0).gap(11.0)
+            .child(button(t, "prompt-cancel", "Close", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+            .child(spacer())
+            .child(button(t, "swatch-skin", if s.swatch_armed { "Replace my skin" } else if own { "Use as my skin..." } else { "Use as my skin" }, false, false)
+                .help("Make the skin Custom from these colours: a dark frame, light paper, the most vivid colour as the accent").on_press(|s: &mut State| s.swatches_to_skin()))
+            .child(button(t, "swatch-block", "Save as block", true, false).help("A new design block of the category Palette with the colours as a table").on_press_tx(|s: &mut State, tx| s.swatches_to_block(tx))));
+    let dialog = col().key("prompt").role("dialog").label("Colours of the picture").w(836.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// What a thing of a board carries while it is dragged: its id.
+struct BoardDrag(i64);
+
+/// The boards of the project, with the field that makes one.
+fn board_list(s: &State, t: &Theme) -> El {
+    let field = boxed_input(t, &s.board_new, "board-new", "New board", "New board")
+        .on_edit(|s: &mut State| &mut s.board_new)
+        .on_submit(|s: &mut State, _| s.add_board());
+    let add = row().w_full().gap(4.0).pt(8.0).items_center()
+        .child(el().grow(1.0).min_w(0.0).px(8.0).py(5.0).fill(t.paper).border(2.0, t.muted).child(field))
+        .child(small_button(t, "board-add".to_string(), "+", "Add (Return)").on_press(|s: &mut State| s.add_board()));
+    let mut list = col().key("board-list").role("list").label("Boards").w_full().gap(4.0).padding(4.0);
+    if s.root.is_none() {
+        list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
+    } else if s.boards.is_empty() {
+        list = list.child(text("No boards yet. A board is a free canvas for pictures and notes.").font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    for board in &s.boards {
+        let (here, id) = (s.board.as_deref() == Some(board.id.as_str()), board.id.clone());
+        list = list.child(row().key(format!("board:{}", board.id)).role("button").label(board.title.clone()).checked(here).focusable(true)
+            .w_full().h(33.0).px(6.0).gap(8.0).items_center().border(2.0, if here { t.focus } else { t.focus.alpha(0.0) })
+            .fill(if here { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(text(board.title.clone()).font(t.body).color(t.text).w(0.0).grow(1.0).min_w(0.0).truncate())
+            .child(text(board.items.to_string()).font(t.small).color(t.muted))
+            .on_press(move |s: &mut State| s.open_board(&id)));
+    }
+    let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
+        .child(text("BOARDS").font(t.body).color(t.title))
+        .child(add)
+        .child(el().w_full().h(2.0).mt(11.0).fill(t.line_dim))
+        .child(col().w_full().grow(1.0).min_h(0.0).pt(8.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
+    col().w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
+}
+
+/// The open board: a toolbar and the canvas. Things are dragged to a new place; a press
+/// picks one, and the toolbar then moves it by steps, opens it or takes it off.
+fn board_panel(s: &State, t: &Theme, scale: f32) -> El {
+    use crate::app::{BOARD_ITEM, BOARD_SIZE};
+    let frame = |inner: El| col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner));
+    let Some(board) = s.board.as_ref().and_then(|id| s.boards.iter().find(|b| &b.id == id)) else {
+        return frame(col().key("board-empty").w_full().grow(1.0).center().padding(22.0)
+            .child(text("Name a board on the left to start one: a free canvas where pictures of the project and short notes are laid out by hand.").font(t.body).color(t.ink_muted).max_w(550.0).wrap_anywhere()));
+    };
+    let paper_button = |key: &str, name: &str, help: &str, on: bool| el().key(key.to_string()).role("button").label(help.to_string()).help(help.to_string()).focusable(on)
+        .disabled(!on).opacity(if on { 1.0 } else { 0.3 })
+        .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text(name.to_string()).font(t.body).color(t.ink));
+    let picked = s.board_pick.and_then(|id| s.board_items.iter().find(|i| i.id == id));
+    let note = boxed_input(t, &s.board_note, "board-note", "A note for the board", "note (Return)")
+        .on_edit(|s: &mut State| &mut s.board_note)
+        .on_submit(|s: &mut State, _| s.board_add_note());
+    let open_target = picked.filter(|i| i.kind == "image").map(|i| std::path::PathBuf::from(&i.target));
+    let mut bar = row().key("board-bar").w_full().px(16.0).py(8.0).gap(8.0).items_center().flex_wrap().border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+        .child(text(board.title.clone()).key("board-title").font(t.heading).color(t.ink).max_w(330.0).truncate())
+        .child(paper_button("board-picture", "+ Picture", "Put a picture of the project on the board", true).on_press(|s: &mut State| s.ask_board_picture()))
+        .child(in_box(t, note).w(264.0))
+        .child(divider(t.ink_muted, 22.0));
+    for (key, name, help, dx, dy) in [("left", "<", "Move the picked thing left", -1.0, 0.0), ("up", "^", "Move the picked thing up", 0.0, -1.0), ("down", "v", "Move the picked thing down", 0.0, 1.0), ("right", ">", "Move the picked thing right", 1.0, 0.0)] {
+        bar = bar.child(paper_button(&format!("board-move:{key}"), name, help, picked.is_some()).on_press(move |s: &mut State| s.board_nudge(dx, dy)));
+    }
+    bar = bar
+        .child(paper_button("board-open", "Open", "Open the picked picture", open_target.is_some()).on_press_tx(move |s: &mut State, tx| if let Some(rel) = &open_target { s.go(&crate::find::Ref::File(rel.clone()), tx) }))
+        .child(paper_button("board-remove", "Remove", "Take the picked thing off the board; a picture's file stays", picked.is_some()).on_press(|s: &mut State| s.board_remove()))
+        .child(spacer())
+        .child(paper_button("board-delete", if s.board_armed { "Delete: sure?" } else { "Delete board" }, "Delete this board with everything on it, on the second press. Pictures stay in the project.", true).on_press(|s: &mut State| s.delete_board()));
+    let mut canvas = el().key("board-canvas").role("group").label(format!("Board {}, {} things", board.title, s.board_items.len())).size(BOARD_SIZE.0, BOARD_SIZE.1).fill(t.paper)
+        .on_payload_hover(|s: &mut State, hover: &PayloadHover, _| track(s, hover))
+        .on_payload_drop_as(|s: &mut State, item: &BoardDrag, at, _| {
+            // The thing lands with its middle under the pointer.
+            s.board_move(item.0, at.x - BOARD_ITEM.0 / 2.0, at.y - 22.0);
+            s.drop_ghost();
+        });
+    for item in &s.board_items {
+        let on = s.board_pick == Some(item.id);
+        let id = item.id;
+        let (name, body) = match item.kind.as_str() {
+            "image" => {
+                let rel = std::path::PathBuf::from(&item.target);
+                let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let picture = match s.thumb(&rel, scale) {
+                    Some(image) => el().w_full().h(121.0).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
+                    None => el().w_full().h(121.0).center().child(text("picture gone").font(t.small).color(t.ink_muted)),
+                };
+                (name.clone(), col().w_full().child(picture).child(text(name).font(t.small).color(t.ink_muted).w_full().truncate()))
+            }
+            _ => (item.body.clone(), col().w_full().child(text(item.body.clone()).font(t.body).color(t.ink).w_full().wrap_anywhere().max_lines(7))),
+        };
+        let lift = name.clone();
+        canvas = canvas.child(col().key(format!("board-item:{}", item.id)).role("button").label(format!("{}: {name}", item.kind)).checked(on).focusable(true)
+            .pin(Some(item.x as f32), Some(item.y as f32), None, None).w(BOARD_ITEM.0).min_h(if item.kind == "image" { BOARD_ITEM.1 } else { 44.0 }).padding(6.0)
+            .fill(if item.kind == "image" { t.paper_inset } else { t.paper_line }).border(2.0, if on { t.accent } else { t.ink_muted }).hover_border(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .on_press(move |s: &mut State| s.board_pick(id))
+            .drag_payload(BoardDrag(id)).drag_preview_label(name)
+            .on_payload_drag_start(move |s: &mut State, _, _| s.lift(&lift, None))
+            .on_payload_drag_end(|s: &mut State, _, _| s.drop_ghost())
+            .child(body));
+    }
+    frame(col().w_full().grow(1.0).min_h(0.0).child(bar)
+        .child(col().key("board-scroll").w_full().grow(1.0).min_h(0.0).scroll_xy().child(canvas).scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal())))
+}
+
 /// The link graph: every `[[...]]` link of the texts and every link made by hand, drawn as
 /// one diagram.
 fn graph_dialog(s: &State, t: &Theme) -> El {
@@ -1466,6 +1621,9 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Graph {
         return graph_dialog(s, t);
     }
+    if *prompt == Prompt::Swatches {
+        return swatches_dialog(s, t);
+    }
     if *prompt == Prompt::History {
         return history_dialog(s, t);
     }
@@ -1492,7 +1650,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -1893,6 +2051,10 @@ fn generate_panel(s: &State, t: &Theme) -> El {
         .child(text(title).key("gen-title").font(t.heading).color(t.title))
         .child(el().grow(1.0).min_w(0.0).pl(11.0).child(text(format!("{}, {}", request.provider(), request.model())).key("gen-provider").font(t.body).color(t.text).truncate()));
     let about = line("Goes to", request.destination().to_string());
+    let variation = job.parent.as_ref().map(|parent| row().key("gen-parent").w_full().gap(8.0).items_center().px(8.0).py(4.0).border(2.0, t.accent)
+        .child(text("VARIATION OF").font(t.small).color(t.accent_hi))
+        .child(text(crate::workspace::slashed(parent)).font(t.body).color(t.text).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(small_button(t, "gen-parent-drop".to_string(), "x", "Not a variation: an ordinary generation").on_press(|s: &mut State| s.drop_variation())));
     let mut inner = col().w_full().gap(11.0);
     let editing = matches!(job.stage, GenStage::Edit | GenStage::Failed(_));
     if editing {
@@ -2086,7 +2248,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
         if job.what == What::Image {
             right = right.child(prompt_writer(s, t, job));
         }
-        right = right.child(text("PROMPT").font(t.body).color(t.title)).child(field);
+        right = right.children(variation).child(text("PROMPT").font(t.body).color(t.title)).child(field);
         if let GenStage::Failed(e) = &job.stage {
             right = right.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap_anywhere()));
         }
@@ -4403,6 +4565,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
         None if s.tab == Tab::Log => (el(), log_panel(s, &t)),
+        None if s.tab == Tab::Boards => (board_list(s, &t), board_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Generate => (generate_list(s, &t, cx.env().scale), generate_panel(s, &t)),
         None => (tree_panel(s, &t), editor_panel(s, &t, cx.env().scale)),
@@ -4487,7 +4650,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

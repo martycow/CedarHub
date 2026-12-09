@@ -20,6 +20,7 @@ pub mod mcp_client;
 pub mod settings;
 pub mod spend;
 pub mod styles;
+pub mod swatch;
 pub mod update;
 pub mod find;
 pub mod gitlog;
@@ -401,6 +402,37 @@ pub fn build() -> App<State> {
                 s.task_draft = None;
             }),
             ("blocks", |s| records_scene(s, app::Tab::Blocks)),
+            // The main colours of the first picture of `<folder>`.
+            ("colours", |s| {
+                scene(s, false, false, false);
+                if let Some(image) = s.rows.iter().find(|r| !r.is_dir && app::is_image(&r.name)).map(|r| r.rel.clone()) {
+                    s.open(&image);
+                    s.ask_swatches();
+                }
+            }),
+            // A moodboard of the folder's pictures and two notes (written into `<folder>` when it has no board).
+            ("boards", |s| {
+                s.set_tab(app::Tab::Boards);
+                if s.boards.is_empty() {
+                    s.board_new = rune::TextEdit::new("Station at night");
+                    s.add_board();
+                    s.ask_board_picture();
+                    s.prompt = None;
+                    let pictures: Vec<std::path::PathBuf> = s.pictures.iter().take(5).map(|i| i.rel.clone()).collect();
+                    for (i, rel) in pictures.iter().enumerate() {
+                        s.board_add_picture(rel);
+                        if i == 1 {
+                            s.board_note = rune::TextEdit::new("Cold light outside, one warm lamp inside");
+                            s.board_add_note();
+                        }
+                    }
+                    s.board_note = rune::TextEdit::new("Fog hides the far end of the platform");
+                    s.board_add_note();
+                    if let Some(id) = s.board_pick {
+                        s.board_move(id, 660.0, 242.0);
+                    }
+                }
+            }),
             ("image", |s| {
                 scene(s, false, false, false);
                 if let Some(image) = s.rows.iter().find(|r| !r.is_dir && app::is_image(&r.name)).map(|r| r.rel.clone()) {

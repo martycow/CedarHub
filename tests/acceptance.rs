@@ -4006,3 +4006,125 @@ fn commits_name_tasks_the_log_tells_the_day_and_the_timeline_shows_due_dates() {
     f.click(&format!("log-note:{today}"));
     assert_eq!(fs::read_to_string(f.root().join(&note)).unwrap(), "mine", "an existing note is never rewritten");
 }
+
+#[test]
+fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_things_out() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::Request;
+    use cedarhub::keys::Credentials;
+    fn fake(_: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = gallery();
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+
+    // A generated picture, then a variation of it: the form starts on its prompt.
+    f.click("tab:Generate");
+    f.click("gen-start:image");
+    f.click("gen-via:openai");
+    f.click("gen-prompt");
+    f.enter("A lamp in fog");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    let first = PathBuf::from("generated/a-lamp-in-fog.png");
+    assert_eq!(f.rt.state.asset.as_ref().map(|a| a.rel.clone()), Some(first.clone()));
+    f.click("asset-vary");
+    assert_eq!(f.error(), None);
+    let job = f.rt.state.gen_job.as_ref().expect("the form is open");
+    assert_eq!((job.prompt.text.as_str(), job.parent.clone()), ("A lamp in fog", Some(first.clone())));
+    assert!(f.rt.find("gen-parent").is_some());
+    f.click("gen-prompt");
+    f.enter(", at dawn");
+    f.click("gen-send");
+    f.settle("the variation", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    f.click("gen-keep");
+    assert_eq!(f.error(), None);
+    // The new picture names its source, and the source lists the variation.
+    let second = f.rt.state.asset.as_ref().map(|a| a.rel.clone()).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(f.rt.state.asset_meta.parent, "generated/a-lamp-in-fog.png");
+    f.click("asset-parent");
+    assert_eq!(f.rt.state.asset.as_ref().map(|a| a.rel.clone()), Some(first.clone()));
+    assert_eq!(f.rt.state.asset_children, [cedarhub::workspace::slashed(&second)]);
+    assert!(f.rt.find("asset-child:0").is_some());
+
+    // The colours of the picture: kept as a block, or made into the user's own skin.
+    f.click("asset-colors");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Swatches));
+    assert!(!f.rt.state.swatches.is_empty() && f.rt.find("swatch:0").is_some());
+    f.click("swatch-skin");
+    assert_eq!(f.rt.state.settings.skin, "custom");
+    assert!(cedarhub::ui::theme::parse_palette(&f.rt.state.settings.skin_custom).is_some());
+    // A skin of one's own is replaced only on the second press.
+    f.click("asset-colors");
+    let before = f.rt.state.settings.skin_custom.clone();
+    f.rt.update(|s, _| s.settings.skin_custom = cedarhub::ui::theme::SKINS[1].colors.join(","));
+    f.click("swatch-skin");
+    assert!(f.rt.state.swatch_armed && f.rt.find("swatch-warning").is_some() && f.rt.state.settings.skin_custom != before);
+    f.click("swatch-block");
+    assert_eq!(f.error(), None);
+    let block = f.rt.state.blocks.iter().find(|b| b.title == "Palette: a-lamp-in-fog.png").expect("the palette is a block");
+    assert!(block.category == "Palette" && block.body_md.contains("| 1 | `#"), "{}", block.body_md);
+    assert_eq!(f.rt.state.tab, Tab::Blocks);
+
+    // A board: pictures of the project and notes, laid out by hand.
+    f.click("tab:Boards");
+    assert!(f.rt.find("board-empty").is_some());
+    f.click("board-new");
+    f.enter("Station at night");
+    f.click("board-add");
+    assert_eq!(f.rt.state.boards.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Station at night"]);
+    f.click("board-note");
+    f.enter("Cold light, warm lamp");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    f.click("board-picture");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Picture));
+    f.click(&path_key("picture", Path::new("art/b gate.png")));
+    assert!(f.rt.state.prompt.is_none());
+    let items = f.rt.state.board_items.clone();
+    assert_eq!(items.iter().map(|i| (i.kind.as_str(), i.target.as_str(), i.body.as_str())).collect::<Vec<_>>(), [("note", "", "Cold light, warm lamp"), ("image", "art/b gate.png", "")]);
+    assert!((items[0].x, items[0].y) != (items[1].x, items[1].y), "new things do not pile up");
+    // The picked thing moves by steps from the keyboard, on the grid.
+    let picture = items[1].id;
+    assert_eq!(f.rt.state.board_pick, Some(picture));
+    f.click("board-move:down");
+    f.click("board-move:right");
+    let moved = f.rt.state.board_items.iter().find(|i| i.id == picture).cloned().unwrap();
+    assert_eq!((moved.x - items[1].x, moved.y - items[1].y), (22.0, 22.0));
+    // And by a drag to a place on the canvas.
+    let place = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let ([x, y, w, h], canvas) = (place(&f, &format!("board-item:{}", items[0].id)), place(&f, "board-canvas"));
+    let a = (x + w / 2.0, y + h / 2.0);
+    let to = (canvas[0] + 500.0, canvas[1] + 300.0);
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(a.0 + 30.0, a.1 + 10.0);
+    f.rt.pointer_move(to.0, to.1);
+    f.rt.frame(0.0);
+    f.rt.pointer_up(to.0, to.1);
+    f.rt.frame(0.0);
+    let note = f.rt.state.board_items.iter().find(|i| i.id == items[0].id).cloned().unwrap();
+    assert_eq!((note.x, note.y), (407.0, 275.0), "the middle of the note lands under the pointer, on the grid");
+    // A renamed picture stays on the board; a removed thing only leaves the board.
+    let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
+    store.rename_path(Path::new("art/b gate.png"), Path::new("art/gate.png")).unwrap();
+    f.click("tab:Boards");
+    assert_eq!(f.rt.state.board_items[1].target, "art/gate.png");
+    if f.rt.state.board_pick != Some(picture) {
+        f.click(&format!("board-item:{picture}"));
+    }
+    assert_eq!(f.rt.state.board_pick, Some(picture));
+    f.click("board-remove");
+    assert_eq!(f.rt.state.board_items.len(), 1);
+    assert!(f.root().join("art/b gate.png").exists());
+    // The board goes on the second press.
+    f.click("board-delete");
+    assert_eq!(f.rt.state.boards.len(), 1);
+    f.click("board-delete");
+    assert!(f.rt.state.boards.is_empty() && f.rt.find("board-empty").is_some());
+}

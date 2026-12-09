@@ -987,7 +987,7 @@ mod tests {
         store.tag_file(Path::new("art/wind.wav"), "Night").unwrap();
         store.set_file_rating(dock, 3).unwrap();
         store.set_file_description(dock, "The north dock in fog").unwrap();
-        store.set_file_generation(dock, "A dock, pixel art", "Leonardo, Phoenix").unwrap();
+        store.set_file_generation(dock, "A dock, pixel art", "Leonardo, Phoenix", "").unwrap();
         store.add_file_comment(dock, "Too dark").unwrap();
         store.add_proposal("Claude Code", Action::NewTask, None, "Record rain", "", "why").unwrap();
         drop(store);

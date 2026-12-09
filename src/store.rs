@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 8] = ["
+const MIGRATIONS: [&str; 9] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -214,6 +214,33 @@ ALTER TABLE task ADD COLUMN milestone INTEGER NOT NULL DEFAULT 0;
 UPDATE task SET number = (
     SELECT count(*) FROM task o JOIN entity oe ON oe.id = o.id JOIN entity me ON me.id = task.id
     WHERE oe.created_at < me.created_at OR (oe.created_at = me.created_at AND o.id <= task.id));
+", "
+-- Version 10: a generated file remembers the file it was made from, and boards: a free
+-- canvas of pictures, notes and blocks ('mood' is a moodboard, 'map' a world map) with
+-- lines between its items.
+ALTER TABLE file_meta ADD COLUMN parent TEXT NOT NULL DEFAULT '';
+CREATE TABLE board (
+    id         TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE board_item (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id TEXT NOT NULL REFERENCES board (id) ON DELETE CASCADE,
+    kind     TEXT NOT NULL,
+    target   TEXT NOT NULL DEFAULT '',
+    body     TEXT NOT NULL DEFAULT '',
+    x        REAL NOT NULL,
+    y        REAL NOT NULL
+);
+CREATE INDEX board_item_by_board ON board_item (board_id);
+CREATE TABLE board_edge (
+    a INTEGER NOT NULL REFERENCES board_item (id) ON DELETE CASCADE,
+    b INTEGER NOT NULL REFERENCES board_item (id) ON DELETE CASCADE,
+    PRIMARY KEY (a, b),
+    CHECK (a < b)
+);
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -377,7 +404,35 @@ pub struct FileMeta {
     /// For a generated file: the prompt as it went, and the provider, model and settings.
     pub prompt: String,
     pub settings: String,
+    /// For a generated file made as a variation: the path of the file it was made from.
+    pub parent: String,
 }
+
+/// A free canvas: a moodboard (`mood`) or a world map (`map`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Board {
+    pub id: String,
+    pub title: String,
+    pub items: i64,
+}
+
+/// One thing on a board, by its top left corner in points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardItem {
+    pub id: i64,
+    /// `image` (`target` is a file path), `note` (`body` is its text) or `block` (`target` is
+    /// a block id).
+    pub kind: String,
+    pub target: String,
+    pub body: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The longest note of a board, in characters.
+pub const MAX_BOARD_NOTE: usize = 400;
+/// The most items one board holds.
+pub const MAX_BOARD_ITEMS: i64 = 200;
 
 /// A comment on a media file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1238,8 +1293,8 @@ impl Store {
     /// The stars, the description and the generation record of the file `rel`; empty when
     /// nothing was stored.
     pub fn file_meta(&self, rel: &Path) -> Result<FileMeta> {
-        let found = self.conn.query_row("SELECT rating, description, prompt, settings FROM file_meta WHERE rel_path = ?1", params![crate::workspace::slashed(rel)],
-            |r| Ok(FileMeta { rating: r.get(0)?, description: r.get(1)?, prompt: r.get(2)?, settings: r.get(3)? })).optional()?;
+        let found = self.conn.query_row("SELECT rating, description, prompt, settings, parent FROM file_meta WHERE rel_path = ?1", params![crate::workspace::slashed(rel)],
+            |r| Ok(FileMeta { rating: r.get(0)?, description: r.get(1)?, prompt: r.get(2)?, settings: r.get(3)?, parent: r.get(4)? })).optional()?;
         Ok(found.unwrap_or_default())
     }
 
@@ -1268,11 +1323,99 @@ impl Store {
         Ok(())
     }
 
-    /// Records what a generated file was made from: the prompt as it went and the settings.
-    pub fn set_file_generation(&self, rel: &Path, prompt: &str, settings: &str) -> Result<()> {
+    /// Records what a generated file was made from: the prompt as it went, the settings, and
+    /// for a variation the file it started from (`parent`, else empty).
+    pub fn set_file_generation(&self, rel: &Path, prompt: &str, settings: &str, parent: &str) -> Result<()> {
         let path = self.meta_row(rel)?;
-        self.conn.execute("UPDATE file_meta SET prompt = ?2, settings = ?3 WHERE rel_path = ?1", params![path, prompt, settings])?;
+        self.conn.execute("UPDATE file_meta SET prompt = ?2, settings = ?3, parent = ?4 WHERE rel_path = ?1", params![path, prompt, settings, parent])?;
         Ok(())
+    }
+
+    /// The generated files made from the file `rel`, by path.
+    pub fn file_children(&self, rel: &Path) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare("SELECT rel_path FROM file_meta WHERE parent = ?1 ORDER BY rel_path")?;
+        let rows = q.query_map(params![crate::workspace::slashed(rel)], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ── Boards ──────────────────────────────────────────────────────────────────────────
+
+    /// The boards of one kind, oldest first.
+    pub fn boards(&self, kind: &str) -> Result<Vec<Board>> {
+        let mut q = self.conn.prepare("SELECT b.id, b.title, (SELECT count(*) FROM board_item i WHERE i.board_id = b.id) FROM board b WHERE b.kind = ?1 ORDER BY b.created_at, b.id")?;
+        let rows = q.query_map(params![kind], |r| Ok(Board { id: r.get(0)?, title: r.get(1)?, items: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_board(&self, kind: &str, title: &str) -> Result<String> {
+        let title = check_title(title)?;
+        let id = uuid::Uuid::now_v7().to_string();
+        self.conn.execute(&format!("INSERT INTO board (id, kind, title, created_at) VALUES (?1, ?2, ?3, {NOW})"), params![id, kind, title])?;
+        Ok(id)
+    }
+
+    pub fn rename_board(&self, id: &str, title: &str) -> Result<()> {
+        let title = check_title(title)?;
+        self.conn.execute("UPDATE board SET title = ?2 WHERE id = ?1", params![id, title])?;
+        Ok(())
+    }
+
+    /// Deletes a board with everything on it. The files and blocks it showed stay.
+    pub fn delete_board(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM board WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn board_items(&self, board: &str) -> Result<Vec<BoardItem>> {
+        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y FROM board_item WHERE board_id = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Puts a picture (`image`, target a file path), a note (`note`, body its text) or a block
+    /// (`block`, target its id) on a board.
+    pub fn add_board_item(&self, board: &str, kind: &str, target: &str, body: &str, x: f64, y: f64) -> Result<i64> {
+        one_of(kind, &[("image", ""), ("note", ""), ("block", "")])?;
+        if body.chars().count() > MAX_BOARD_NOTE {
+            return Err(StoreError::Invalid(format!("A note is up to {MAX_BOARD_NOTE} characters")));
+        }
+        let count: i64 = self.conn.query_row("SELECT count(*) FROM board_item WHERE board_id = ?1", params![board], |r| r.get(0))?;
+        if count >= MAX_BOARD_ITEMS {
+            return Err(StoreError::Invalid(format!("A board holds up to {MAX_BOARD_ITEMS} things")));
+        }
+        self.conn.execute("INSERT INTO board_item (board_id, kind, target, body, x, y) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![board, kind, target, body.trim(), x, y])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn move_board_item(&self, id: i64, x: f64, y: f64) -> Result<()> {
+        self.conn.execute("UPDATE board_item SET x = ?2, y = ?3 WHERE id = ?1", params![id, x, y])?;
+        Ok(())
+    }
+
+    pub fn delete_board_item(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM board_item WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// The lines of a board: pairs of item ids, the smaller first.
+    pub fn board_edges(&self, board: &str) -> Result<Vec<(i64, i64)>> {
+        let mut q = self.conn.prepare("SELECT e.a, e.b FROM board_edge e JOIN board_item i ON i.id = e.a WHERE i.board_id = ?1 ORDER BY e.a, e.b")?;
+        let rows = q.query_map(params![board], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Draws a line between two items of one board, or removes the one there is. Returns
+    /// whether there is a line now.
+    pub fn toggle_board_edge(&self, a: i64, b: i64) -> Result<bool> {
+        let (a, b) = (a.min(b), a.max(b));
+        if a == b {
+            return Ok(false);
+        }
+        if self.conn.execute("DELETE FROM board_edge WHERE a = ?1 AND b = ?2", params![a, b])? > 0 {
+            return Ok(false);
+        }
+        self.conn.execute("INSERT INTO board_edge (a, b) SELECT ?1, ?2 WHERE (SELECT board_id FROM board_item WHERE id = ?1) = (SELECT board_id FROM board_item WHERE id = ?2)", params![a, b])?;
+        Ok(self.conn.changes() > 0)
     }
 
     /// The stars of every rated file.
@@ -1321,6 +1464,17 @@ impl Store {
                 if let Ok(rest) = Path::new(&path).strip_prefix(old) {
                     let moved = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
                     self.conn.execute(&format!("UPDATE OR IGNORE {table} SET rel_path = ?2 WHERE rel_path = ?1"), params![path, crate::workspace::slashed(&moved)])?;
+                }
+            }
+        }
+        // What names a file by its path follows too: the source of a variation, a picture on a board.
+        for (table, column, only) in [("file_meta", "parent", ""), ("board_item", "target", " AND kind = 'image'")] {
+            let mut q = self.conn.prepare(&format!("SELECT DISTINCT {column} FROM {table} WHERE {column} <> ''{only}"))?;
+            let known: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for path in known {
+                if let Ok(rest) = Path::new(&path).strip_prefix(old) {
+                    let moved = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+                    self.conn.execute(&format!("UPDATE {table} SET {column} = ?2 WHERE {column} = ?1{only}"), params![path, crate::workspace::slashed(&moved)])?;
                 }
             }
         }

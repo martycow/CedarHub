@@ -92,7 +92,15 @@ pub enum Tab {
     Generate,
     /// The dev log: what happened on each day (tasks, commits, generated files). Read-only.
     Log,
+    /// Boards: free canvases of pictures and notes (moodboards).
+    Boards,
 }
+
+/// The size of a board's canvas, in points, and the grid its items snap to.
+pub const BOARD_SIZE: (f32, f32) = (2640.0, 1760.0);
+pub const BOARD_GRID: f32 = 11.0;
+/// The size of a thing on a board.
+pub const BOARD_ITEM: (f32, f32) = (176.0, 154.0);
 
 /// One day of the dev log.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -168,13 +176,13 @@ pub const TIMELINE_DAYS: i64 = 126;
 impl Tab {
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards)
     }
 
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log => None,
+            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -390,6 +398,8 @@ pub enum Prompt {
     Palette,
     /// The graph of the links between texts, tasks, blocks and files.
     Graph,
+    /// The main colours of the open picture.
+    Swatches,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
 }
@@ -645,6 +655,8 @@ pub struct GenJob {
     pub cast_text: String,
     /// The prompt as it went on the last Send and the settings in a line: kept with a saved result.
     pub record: (String, String),
+    /// A variation: the file this generation starts from. Kept with a saved result.
+    pub parent: Option<PathBuf>,
     pub stage: GenStage,
     pub results: Vec<GenResult>,
     /// The result on show, when several pictures came back.
@@ -877,6 +889,25 @@ pub struct State {
     pub tags: Vec<Tag>,
     pub tag_filter: Option<String>,
     pub tag_edit: TextEdit,
+    /// The generated files made from the open file (its variations).
+    pub asset_children: Vec<String>,
+    /// The main colours of the open picture, while their dialog is open; and whether "Use as
+    /// my skin" was pressed once (the second press replaces the user's own skin).
+    pub swatches: Vec<crate::swatch::Rgb>,
+    pub swatch_armed: bool,
+    /// Boards: the moodboards of the project, the open one with its items and lines, the item
+    /// picked on it, the fields a new board and a new note are typed in, and whether Delete
+    /// board was pressed once.
+    pub boards: Vec<crate::store::Board>,
+    pub board: Option<String>,
+    pub board_items: Vec<crate::store::BoardItem>,
+    pub board_edges: Vec<(i64, i64)>,
+    pub board_pick: Option<i64>,
+    pub board_new: TextEdit,
+    pub board_note: TextEdit,
+    pub board_armed: bool,
+    /// The picture picker puts its pick on the open board, not into a text.
+    pub picture_for_board: bool,
     /// The commits of the game's repository as read last, newest first, the repository they
     /// came from, and what reads them (a stand-in in tests).
     pub commits: Vec<crate::gitlog::Commit>,
@@ -1155,6 +1186,18 @@ impl State {
             tags: Vec::new(),
             tag_filter: None,
             tag_edit: TextEdit::new(""),
+            asset_children: Vec::new(),
+            swatches: Vec::new(),
+            swatch_armed: false,
+            boards: Vec::new(),
+            board: None,
+            board_items: Vec::new(),
+            board_edges: Vec::new(),
+            board_pick: None,
+            board_new: TextEdit::new(""),
+            board_note: TextEdit::new(""),
+            board_armed: false,
+            picture_for_board: false,
             commits: Vec::new(),
             repo: None,
             git_reader: crate::gitlog::read,
@@ -1633,6 +1676,7 @@ impl State {
         self.save_description();
         self.asset_tags = self.store.as_ref().and_then(|store| store.file_tags(&asset.rel).ok()).unwrap_or_default();
         self.asset_meta = self.store.as_ref().and_then(|store| store.file_meta(&asset.rel).ok()).unwrap_or_default();
+        self.asset_children = self.store.as_ref().and_then(|store| store.file_children(&asset.rel).ok()).unwrap_or_default();
         self.asset_comments = self.store.as_ref().and_then(|store| store.file_comments(&asset.rel).ok()).unwrap_or_default();
         self.asset_desc = TextEdit::new(self.asset_meta.description.as_str());
         (self.asset_desc.anchor, self.asset_desc.focus) = (0, 0);
@@ -2500,6 +2544,215 @@ impl State {
             self.reload_records();
             self.refresh_log();
         }
+        if tab == Tab::Boards {
+            self.refresh_boards();
+        }
+    }
+
+    // ── Variations, the colours of a picture, boards ────────────────────────────────────────
+
+    /// "Like this one, but...": opens the picture form on the prompt the open picture was made
+    /// from, as a variation of it. Whatever is saved from the form then names this file as
+    /// its source. Nothing is sent before Send.
+    pub fn ask_variation(&mut self) {
+        let Some(rel) = self.asset.as_ref().filter(|a| matches!(a.kind, AssetKind::Image(_))).map(|a| a.rel.clone()) else { return };
+        let prompt = self.asset_meta.prompt.clone();
+        if self.gen_job.as_ref().is_some_and(|job| matches!(job.stage, GenStage::Waiting | GenStage::Done)) {
+            return self.error("Finish or discard the generation on screen first.");
+        }
+        // A form of another kind, or of another picture, gives way.
+        self.gen_job = None;
+        self.set_tab(Tab::Generate);
+        self.ask_generate(crate::generate::What::Image);
+        if let Some(job) = self.gen_job.as_mut() {
+            job.prompt = TextEdit::new(prompt);
+            // The stored prompt already ends with the style's words: they are not added again.
+            job.style_text = TextEdit::new("");
+            job.parent = Some(rel);
+        }
+    }
+
+    /// The form: makes the generation an ordinary one again, not a variation.
+    pub fn drop_variation(&mut self) {
+        if let Some(job) = self.gen_job.as_mut() {
+            job.parent = None;
+        }
+    }
+
+    /// Finds the main colours of the open picture and shows them.
+    pub fn ask_swatches(&mut self) {
+        if self.prompt.is_some() {
+            return;
+        }
+        let Some(AssetKind::Image(image)) = self.asset.as_ref().map(|a| &a.kind) else { return };
+        let found = image.pixels().to_rgba().map(|(w, h, rgba)| crate::swatch::palette(w, h, &rgba, crate::swatch::COLORS)).unwrap_or_default();
+        if found.is_empty() {
+            return self.error("This picture has no colours to take: it is empty or fully transparent.");
+        }
+        (self.swatches, self.swatch_armed) = (found, false);
+        self.prompt = Some(Prompt::Swatches);
+    }
+
+    /// The colours dialog: keeps the colours as a new design block of the category Palette.
+    pub fn swatches_to_block(&mut self, tx: &mut Tx) {
+        let Some(asset) = self.asset.as_ref() else { return };
+        let (source, name) = (workspace::slashed(&asset.rel), crate::find::file_title(&asset.rel));
+        let title: String = format!("Palette: {name}").chars().take(120).collect();
+        let body = crate::swatch::block_text(&source, &self.swatches);
+        if let Some(id) = self.db(|store| store.add_block_with(&title, "Palette", &body)) {
+            self.prompt = None;
+            self.reload_records();
+            self.go(&crate::find::Ref::Record(Kind::Block, id), tx);
+            self.notice = Some(Notice::Info(format!("Saved as the block \"{title}\"")));
+        }
+    }
+
+    /// The colours dialog: makes the user's own skin from the colours and puts it on. A skin
+    /// of the user's that exists is replaced only on the second press.
+    pub fn swatches_to_skin(&mut self) {
+        let Some(made) = crate::swatch::skin(&self.swatches) else { return };
+        let has_own = crate::ui::theme::parse_palette(&self.settings.skin_custom).is_some();
+        if has_own && !self.swatch_armed {
+            self.swatch_armed = true;
+            return;
+        }
+        self.settings.skin_custom = made.join(",");
+        self.settings.skin = crate::ui::theme::CUSTOM.to_string();
+        self.persist_settings();
+        self.prompt = None;
+        self.notice = Some(Notice::Info("The skin \"Custom\" now has this picture's colours. Settings, Appearance changes it or picks another.".to_string()));
+    }
+
+    /// Reads the boards and the open one again.
+    pub fn refresh_boards(&mut self) {
+        self.boards = self.store.as_ref().and_then(|store| store.boards("mood").ok()).unwrap_or_default();
+        if self.board.as_ref().is_none_or(|id| !self.boards.iter().any(|b| &b.id == id)) {
+            self.board = self.boards.first().map(|b| b.id.clone());
+            self.board_pick = None;
+        }
+        let open = self.board.clone();
+        (self.board_items, self.board_edges) = match (&self.store, open) {
+            (Some(store), Some(id)) => (store.board_items(&id).unwrap_or_default(), store.board_edges(&id).unwrap_or_default()),
+            _ => Default::default(),
+        };
+        if self.board_pick.is_some_and(|id| !self.board_items.iter().any(|i| i.id == id)) {
+            self.board_pick = None;
+        }
+    }
+
+    /// Makes a board named by what is typed, and opens it.
+    pub fn add_board(&mut self) {
+        let title = self.board_new.text.trim().to_string();
+        if title.is_empty() || self.root.is_none() {
+            return;
+        }
+        if let Some(id) = self.db(|store| store.add_board("mood", &title)) {
+            self.board_new = TextEdit::new("");
+            self.board = Some(id);
+            self.board_pick = None;
+            self.refresh_boards();
+        }
+    }
+
+    pub fn open_board(&mut self, id: &str) {
+        (self.board, self.board_pick, self.board_armed) = (Some(id.to_string()), None, false);
+        self.refresh_boards();
+    }
+
+    /// Deletes the open board on the second press. The pictures it showed stay in the project.
+    pub fn delete_board(&mut self) {
+        let Some(id) = self.board.clone() else { return };
+        if !self.board_armed {
+            self.board_armed = true;
+            return;
+        }
+        self.board_armed = false;
+        self.db(|store| store.delete_board(&id));
+        self.board = None;
+        self.refresh_boards();
+    }
+
+    /// Where the next new thing lands on the open board: a free place on a loose grid, so new
+    /// things do not pile up on one spot.
+    fn board_free_place(&self) -> (f64, f64) {
+        let (w, h) = (BOARD_ITEM.0 as f64 + 22.0, BOARD_ITEM.1 as f64 + 22.0);
+        for n in 0..crate::store::MAX_BOARD_ITEMS {
+            let (x, y) = (22.0 + (n % 6) as f64 * w, 22.0 + (n / 6) as f64 * h);
+            if !self.board_items.iter().any(|i| (i.x - x).abs() < w - 22.0 && (i.y - y).abs() < h - 22.0) {
+                return (x, y);
+            }
+        }
+        (22.0, 22.0)
+    }
+
+    /// Puts what is typed on the open board as a note.
+    pub fn board_add_note(&mut self) {
+        let (Some(board), text) = (self.board.clone(), self.board_note.text.trim().to_string()) else { return };
+        if text.is_empty() {
+            return;
+        }
+        let (x, y) = self.board_free_place();
+        if let Some(id) = self.db(|store| store.add_board_item(&board, "note", "", &text, x, y)) {
+            self.board_note = TextEdit::new("");
+            self.refresh_boards();
+            self.board_pick = Some(id);
+        }
+    }
+
+    /// Opens the picture picker for the open board.
+    pub fn ask_board_picture(&mut self) {
+        if self.prompt.is_some() || self.board.is_none() {
+            return;
+        }
+        self.refresh_media();
+        let Some(root) = self.root.clone() else { return };
+        let mut found: Vec<media::Item> = self.media_folders.iter().filter(|f| f.items > 0)
+            .flat_map(|f| media::items(&root, &f.rel)).filter(|i| i.kind == media::Kind::Image).collect();
+        found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
+        self.pictures = found;
+        self.picture_query = TextEdit::new("");
+        self.picture_shown = PICTURE_PAGE;
+        self.picture_for_board = true;
+        self.prompt = Some(Prompt::Picture);
+    }
+
+    /// Puts the project picture `rel` on the open board.
+    pub fn board_add_picture(&mut self, rel: &Path) {
+        let Some(board) = self.board.clone() else { return };
+        let (x, y) = self.board_free_place();
+        let target = workspace::slashed(rel);
+        if let Some(id) = self.db(|store| store.add_board_item(&board, "image", &target, "", x, y)) {
+            self.refresh_boards();
+            self.board_pick = Some(id);
+        }
+    }
+
+    /// Picks a thing of the board (a second press on it lets go).
+    pub fn board_pick(&mut self, id: i64) {
+        self.board_pick = if self.board_pick == Some(id) { None } else { Some(id) };
+    }
+
+    /// Moves a thing of the board so that its top left corner is at (`x`, `y`), on the grid
+    /// and inside the canvas. Written at once.
+    pub fn board_move(&mut self, id: i64, x: f32, y: f32) {
+        let snap = |v: f32, max: f32| ((v / BOARD_GRID).round() * BOARD_GRID).clamp(0.0, max) as f64;
+        let (x, y) = (snap(x, BOARD_SIZE.0 - BOARD_ITEM.0), snap(y, BOARD_SIZE.1 - BOARD_ITEM.1));
+        self.db(|store| store.move_board_item(id, x, y));
+        self.refresh_boards();
+    }
+
+    /// Moves the picked thing by a number of grid steps.
+    pub fn board_nudge(&mut self, dx: f32, dy: f32) {
+        let Some(item) = self.board_pick.and_then(|id| self.board_items.iter().find(|i| i.id == id)) else { return };
+        let (id, x, y) = (item.id, item.x as f32 + dx * BOARD_GRID * 2.0, item.y as f32 + dy * BOARD_GRID * 2.0);
+        self.board_move(id, x, y);
+    }
+
+    /// Takes the picked thing off the board. The file it showed stays.
+    pub fn board_remove(&mut self) {
+        let Some(id) = self.board_pick.take() else { return };
+        self.db(|store| store.delete_board_item(id));
+        self.refresh_boards();
     }
 
     // ── Commits, the dev log and the timeline ───────────────────────────────────────────────
@@ -4271,7 +4524,7 @@ impl State {
     /// the line that matched. In insert mode only things a link can name.
     pub fn palette_results(&self) -> Vec<Found> {
         use crate::find::{self, Ref};
-        const TABS: [(Tab, &str); 9] = [(Tab::Files, "Files"), (Tab::Media, "Media"), (Tab::Generate, "Generate"), (Tab::Tasks, "Tasks"), (Tab::Blocks, "Blocks"), (Tab::Documents, "GDD"), (Tab::Inbox, "Inbox"), (Tab::Log, "Log"), (Tab::Stats, "Stats")];
+        const TABS: [(Tab, &str); 10] = [(Tab::Files, "Files"), (Tab::Media, "Media"), (Tab::Generate, "Generate"), (Tab::Tasks, "Tasks"), (Tab::Blocks, "Blocks"), (Tab::Documents, "GDD"), (Tab::Inbox, "Inbox"), (Tab::Log, "Log"), (Tab::Boards, "Boards"), (Tab::Stats, "Stats")];
         let words = find::words(&self.palette_query.text);
         let mut out: Vec<Found> = Vec::new();
         if !self.palette_insert {
@@ -4445,6 +4698,7 @@ impl State {
         self.pictures = found;
         self.picture_query = TextEdit::new("");
         self.picture_shown = PICTURE_PAGE;
+        self.picture_for_board = false;
         self.prompt = Some(Prompt::Picture);
     }
 
@@ -4463,6 +4717,9 @@ impl State {
     pub fn insert_picture(&mut self, rel: &Path) {
         if self.prompt == Some(Prompt::Picture) {
             self.prompt = None;
+        }
+        if std::mem::take(&mut self.picture_for_board) {
+            return self.board_add_picture(rel);
         }
         if !self.can_insert_picture() {
             return;
@@ -4807,7 +5064,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log => None,
+            Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
@@ -5229,7 +5486,7 @@ impl State {
             seed: TextEdit::new(""), width: TextEdit::new(""), height: TextEdit::new(""),
             style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
             brief: TextEdit::new(""), refs: Vec::new(),
-            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(),
+            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(), parent: None,
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
     }
@@ -5526,6 +5783,7 @@ impl State {
         let image = what == crate::generate::What::Image;
         let stem = crate::generate::file_stem(&form.prompt.text);
         let record = form.record.clone();
+        let parent = form.parent.as_deref().map(workspace::slashed).unwrap_or_default();
         let dir = self.gen_dir();
         let mut saved: Vec<PathBuf> = Vec::new();
         for (_, result) in results.iter().enumerate().filter(|(i, _)| all || *i == shown) {
@@ -5540,9 +5798,9 @@ impl State {
             }
         }
         // What each file was made from is kept with it, in the project database.
-        if !record.0.is_empty() {
+        if !record.0.is_empty() || !parent.is_empty() {
             for rel in &saved {
-                self.db(|store| store.set_file_generation(rel, &record.0, &record.1));
+                self.db(|store| store.set_file_generation(rel, &record.0, &record.1, &parent));
             }
         }
         if let Some(first) = saved.first().cloned() {
