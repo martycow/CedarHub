@@ -433,6 +433,42 @@ pub fn build() -> App<State> {
                     }
                 }
             }),
+            // A world map of five places joined by paths (written into `<folder>` when it has no map).
+            ("map", |s| {
+                s.set_tab(app::Tab::Boards);
+                s.set_board_kind("map");
+                if s.boards.is_empty() {
+                    s.board_new = rune::TextEdit::new("Cedar Station");
+                    s.add_board();
+                    let places = [("Gate", 44.0, 198.0), ("Yard", 330.0, 198.0), ("Watch tower", 330.0, 22.0), ("Lamp room", 616.0, 22.0), ("Cedar trail", 616.0, 330.0)];
+                    let mut ids = Vec::new();
+                    for (name, x, y) in places {
+                        s.board_place = rune::TextEdit::new(name);
+                        s.board_add_place();
+                        if let Some(id) = s.board_pick {
+                            s.board_move(id, x, y);
+                            ids.push(id);
+                        }
+                    }
+                    for (a, b) in [(0, 1), (1, 2), (2, 3), (1, 4)] {
+                        if let (Some(a), Some(b)) = (ids.get(a), ids.get(b)) {
+                            s.board_pick = Some(*a);
+                            s.board_path();
+                            s.board_pick(*b);
+                        }
+                    }
+                    s.board_note = rune::TextEdit::new("The trail floods in spring");
+                    s.board_add_note();
+                    if let Some(id) = s.board_pick {
+                        s.board_move(id, 902.0, 330.0);
+                    }
+                }
+            }),
+            ("duck", |s| {
+                s.set_tab(app::Tab::Tasks);
+                s.duck = rune::TextEdit::new("I want a fog that hides the gate until the lamp is lit, and the lamp should burn oil the player has to find");
+                s.ask_duck();
+            }),
             ("image", |s| {
                 scene(s, false, false, false);
                 if let Some(image) = s.rows.iter().find(|r| !r.is_dir && app::is_image(&r.name)).map(|r| r.rel.clone()) {

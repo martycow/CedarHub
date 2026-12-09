@@ -1434,6 +1434,32 @@ fn swatches_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// The rubber duck: an idea said aloud (with the system's dictation) or typed, to be turned
+/// into tasks by the AI provider after the usual confirmation.
+fn duck_dialog(s: &State, t: &Theme) -> El {
+    let field = col().w_full().h(264.0).padding(8.0).fill(t.paper).border(2.0, t.muted).scroll(ScrollSpec { stick_bottom: false })
+        .child(text_input(&s.duck, t.body).key("duck-text").label("What you want to say").color(t.ink)
+            .placeholder("Talk it through: what you want to make, what is in the way, what comes first...".to_string(), t.ink_muted).w_full()
+            .caret(t.accent_hi, t.focus.alpha(0.45)).autofocus()
+            .on_edit(|s: &mut State| &mut s.duck))
+        .scroll_bar_styled(bars(t, true));
+    let how = if cfg!(target_os = "macos") { "To speak, put the caret in the field and start the system's dictation (the microphone key, or Edit, Start Dictation). CedarHub records no sound: the words come from macOS as text." } else { "To speak, put the caret in the field and start the system's dictation (Win+H). CedarHub records no sound: the words come from the system as text." };
+    let inner = col().w_full().padding(22.0).gap(11.0)
+        .child(text("Rubber duck").font(t.heading).color(t.title))
+        .child(text("Say or type an idea as it comes. \"Tasks...\" asks the AI provider of Settings to turn it into tasks; you see what goes before it is sent, and the tasks wait in the Inbox.").font(t.body).color(t.text).w_full().wrap_anywhere())
+        .child(field)
+        .child(text(how).key("duck-how").font(t.small).color(t.muted).w_full().wrap_anywhere())
+        .child(row().w_full().pt(11.0).gap(11.0)
+            .child(button(t, "prompt-cancel", "Close", false, false).on_press(|s: &mut State| s.prompt_cancel()))
+            .child(button(t, "duck-clear", "Clear", false, false).on_press(|s: &mut State| s.duck_clear()))
+            .child(spacer())
+            .child(button(t, "duck-tasks", "Tasks...", true, false).help("Open the confirmation of the AI request. Nothing is sent before Send there.").on_press(|s: &mut State| s.duck_tasks())));
+    let dialog = col().key("prompt").role("dialog").label("Rubber duck").w(836.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
 /// What a thing of a board carries while it is dragged: its id.
 struct BoardDrag(i64);
 
@@ -1449,7 +1475,7 @@ fn board_list(s: &State, t: &Theme) -> El {
     if s.root.is_none() {
         list = list.child(text("Choose a project folder first.").font(t.body).color(t.muted));
     } else if s.boards.is_empty() {
-        list = list.child(text("No boards yet. A board is a free canvas for pictures and notes.").font(t.body).color(t.muted).w_full().wrap_anywhere());
+        list = list.child(text(if s.board_kind == "map" { "No maps yet. A world map lays the places of the game out and joins them by paths." } else { "No boards yet. A board is a free canvas for pictures and notes." }).font(t.body).color(t.muted).w_full().wrap_anywhere());
     }
     for board in &s.boards {
         let (here, id) = (s.board.as_deref() == Some(board.id.as_str()), board.id.clone());
@@ -1460,8 +1486,16 @@ fn board_list(s: &State, t: &Theme) -> El {
             .child(text(board.items.to_string()).font(t.small).color(t.muted))
             .on_press(move |s: &mut State| s.open_board(&id)));
     }
+    let kind = |id: &'static str, name: &str| {
+        let on = s.board_kind == id;
+        el().key(format!("board-kind:{id}")).role("radio").label(name.to_string()).checked(on).focusable(true)
+            .h(27.0).px(8.0).center().border(2.0, if on { t.focus } else { t.line }).fill(if on { t.selected } else { t.panel }).focus_ring(2.0, 2.0, t.focus)
+            .child(text(name.to_string()).font(t.body).color(t.text))
+            .on_press(move |s: &mut State| s.set_board_kind(id))
+    };
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
         .child(text("BOARDS").font(t.body).color(t.title))
+        .child(row().key("board-kinds").role("radiogroup").label("Kind of board").w_full().pt(8.0).gap(4.0).child(kind("mood", "Moodboards")).child(kind("map", "World maps")))
         .child(add)
         .child(el().w_full().h(2.0).mt(11.0).fill(t.line_dim))
         .child(col().w_full().grow(1.0).min_h(0.0).pt(8.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
@@ -1475,7 +1509,7 @@ fn board_panel(s: &State, t: &Theme, scale: f32) -> El {
     let frame = |inner: El| col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner));
     let Some(board) = s.board.as_ref().and_then(|id| s.boards.iter().find(|b| &b.id == id)) else {
         return frame(col().key("board-empty").w_full().grow(1.0).center().padding(22.0)
-            .child(text("Name a board on the left to start one: a free canvas where pictures of the project and short notes are laid out by hand.").font(t.body).color(t.ink_muted).max_w(550.0).wrap_anywhere()));
+            .child(text(if s.board_kind == "map" { "Name a map on the left to start one: the places of the game (blocks of the category Place) laid out by hand and joined by paths." } else { "Name a board on the left to start one: a free canvas where pictures of the project and short notes are laid out by hand." }).font(t.body).color(t.ink_muted).max_w(550.0).wrap_anywhere()));
     };
     let paper_button = |key: &str, name: &str, help: &str, on: bool| el().key(key.to_string()).role("button").label(help.to_string()).help(help.to_string()).focusable(on)
         .disabled(!on).opacity(if on { 1.0 } else { 0.3 })
@@ -1485,17 +1519,29 @@ fn board_panel(s: &State, t: &Theme, scale: f32) -> El {
     let note = boxed_input(t, &s.board_note, "board-note", "A note for the board", "note (Return)")
         .on_edit(|s: &mut State| &mut s.board_note)
         .on_submit(|s: &mut State, _| s.board_add_note());
-    let open_target = picked.filter(|i| i.kind == "image").map(|i| std::path::PathBuf::from(&i.target));
+    let open_target = picked.and_then(|i| match i.kind.as_str() {
+        "image" => Some(crate::find::Ref::File(std::path::PathBuf::from(&i.target))),
+        "block" => s.blocks.iter().any(|b| b.id == i.target).then(|| crate::find::Ref::Record(crate::store::Kind::Block, i.target.clone())),
+        _ => None,
+    });
+    let map = s.board_kind == "map";
     let mut bar = row().key("board-bar").w_full().px(16.0).py(8.0).gap(8.0).items_center().flex_wrap().border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
         .child(text(board.title.clone()).key("board-title").font(t.heading).color(t.ink).max_w(330.0).truncate())
         .child(paper_button("board-picture", "+ Picture", "Put a picture of the project on the board", true).on_press(|s: &mut State| s.ask_board_picture()))
-        .child(in_box(t, note).w(264.0))
-        .child(divider(t.ink_muted, 22.0));
+        .child(in_box(t, note).w(if map { 198.0 } else { 264.0 }));
+    if map {
+        let place = boxed_input(t, &s.board_place, "board-place", "A place for the map", "place (Return)")
+            .on_edit(|s: &mut State| &mut s.board_place)
+            .on_submit(|s: &mut State, _| s.board_add_place());
+        bar = bar.child(in_box(t, place).w(198.0))
+            .child(paper_button("board-path", if s.board_link.is_some() { "Path: press the other end" } else { "Path" }, "Join the picked thing to another by a path: press Path, then the other thing. The same again removes the path.", picked.is_some()).on_press(|s: &mut State| s.board_path()));
+    }
+    bar = bar.child(divider(t.ink_muted, 22.0));
     for (key, name, help, dx, dy) in [("left", "<", "Move the picked thing left", -1.0, 0.0), ("up", "^", "Move the picked thing up", 0.0, -1.0), ("down", "v", "Move the picked thing down", 0.0, 1.0), ("right", ">", "Move the picked thing right", 1.0, 0.0)] {
         bar = bar.child(paper_button(&format!("board-move:{key}"), name, help, picked.is_some()).on_press(move |s: &mut State| s.board_nudge(dx, dy)));
     }
     bar = bar
-        .child(paper_button("board-open", "Open", "Open the picked picture", open_target.is_some()).on_press_tx(move |s: &mut State, tx| if let Some(rel) = &open_target { s.go(&crate::find::Ref::File(rel.clone()), tx) }))
+        .child(paper_button("board-open", "Open", "Open the picked picture or block", open_target.is_some()).on_press_tx(move |s: &mut State, tx| if let Some(to) = &open_target { s.go(to, tx) }))
         .child(paper_button("board-remove", "Remove", "Take the picked thing off the board; a picture's file stays", picked.is_some()).on_press(|s: &mut State| s.board_remove()))
         .child(spacer())
         .child(paper_button("board-delete", if s.board_armed { "Delete: sure?" } else { "Delete board" }, "Delete this board with everything on it, on the second press. Pictures stay in the project.", true).on_press(|s: &mut State| s.delete_board()));
@@ -1506,6 +1552,20 @@ fn board_panel(s: &State, t: &Theme, scale: f32) -> El {
             s.board_move(item.0, at.x - BOARD_ITEM.0 / 2.0, at.y - 22.0);
             s.drop_ghost();
         });
+    // Paths: a row of dots from the middle of one thing to the middle of the other, under the things.
+    let middle = |id: i64| s.board_items.iter().find(|i| i.id == id).map(|i| (i.x as f32 + BOARD_ITEM.0 / 2.0, i.y as f32 + 33.0));
+    for (n, (a, b)) in s.board_edges.iter().enumerate() {
+        let (Some(from), Some(to)) = (middle(*a), middle(*b)) else { continue };
+        let length = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
+        let steps = (length / 11.0).floor().max(1.0) as usize;
+        let mut path = el().key(format!("board-edge:{n}")).role("img").label("A path").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1);
+        for k in 0..=steps {
+            let f = k as f32 / steps as f32;
+            let (x, y) = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            path = path.child(el().pin(Some(x.round() - 2.0), Some(y.round() - 2.0), None, None).size(4.0, 4.0).fill(t.accent));
+        }
+        canvas = canvas.child(path);
+    }
     for item in &s.board_items {
         let on = s.board_pick == Some(item.id);
         let id = item.id;
@@ -1519,19 +1579,45 @@ fn board_panel(s: &State, t: &Theme, scale: f32) -> El {
                 };
                 (name.clone(), col().w_full().child(picture).child(text(name).font(t.small).color(t.ink_muted).w_full().truncate()))
             }
+            "block" => match s.blocks.iter().find(|b| b.id == item.target) {
+                Some(block) => {
+                    let about = block.body_md.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && !l.to_lowercase().starts_with("aliases:")).unwrap_or("").to_string();
+                    (block.title.clone(), col().w_full().gap(2.0)
+                        .child(text(if block.category.is_empty() { "BLOCK".to_string() } else { block.category.to_uppercase() }).font(t.small).color(t.accent))
+                        .child(text(block.title.clone()).font(t.body).color(t.ink).w_full().wrap_anywhere().max_lines(2))
+                        .children((!about.is_empty()).then(|| text(about).font(t.small).color(t.ink_muted).w_full().wrap_anywhere().max_lines(3))))
+                }
+                None => ("block gone".to_string(), col().w_full().child(text("block gone").font(t.small).color(t.ink_muted))),
+            },
             _ => (item.body.clone(), col().w_full().child(text(item.body.clone()).font(t.body).color(t.ink).w_full().wrap_anywhere().max_lines(7))),
         };
         let lift = name.clone();
         canvas = canvas.child(col().key(format!("board-item:{}", item.id)).role("button").label(format!("{}: {name}", item.kind)).checked(on).focusable(true)
             .pin(Some(item.x as f32), Some(item.y as f32), None, None).w(BOARD_ITEM.0).min_h(if item.kind == "image" { BOARD_ITEM.1 } else { 44.0 }).padding(6.0)
-            .fill(if item.kind == "image" { t.paper_inset } else { t.paper_line }).border(2.0, if on { t.accent } else { t.ink_muted }).hover_border(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .fill(match item.kind.as_str() { "image" => t.paper_inset, "block" => t.paper, _ => t.paper_line }).border(2.0, if on { t.accent } else if item.kind == "block" { t.ink } else { t.ink_muted }).hover_border(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
             .on_press(move |s: &mut State| s.board_pick(id))
             .drag_payload(BoardDrag(id)).drag_preview_label(name)
             .on_payload_drag_start(move |s: &mut State, _, _| s.lift(&lift, None))
             .on_payload_drag_end(|s: &mut State, _, _| s.drop_ghost())
             .child(body));
     }
-    frame(col().w_full().grow(1.0).min_h(0.0).child(bar)
+    let mut places = None;
+    if map {
+        let free = s.board_places();
+        if !free.is_empty() {
+            let mut chips = row().key("board-places").role("list").label("Places not on the map").w_full().px(16.0).py(6.0).gap(6.0).items_center().flex_wrap()
+                .child(text("Not on the map:").font(t.small).color(t.ink_muted));
+            for block in free.iter().take(10) {
+                let id = block.id.clone();
+                chips = chips.child(el().key(format!("board-place:{}", block.id)).role("button").label(format!("Put {} on the map", block.title)).focusable(true)
+                    .h(22.0).px(6.0).center().border(2.0, t.ink_muted).hover_border(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text(format!("+ {}", block.title)).font(t.small).color(t.ink))
+                    .on_press(move |s: &mut State| s.board_add_block(&id)));
+            }
+            places = Some(chips);
+        }
+    }
+    frame(col().w_full().grow(1.0).min_h(0.0).child(bar).children(places)
         .child(col().key("board-scroll").w_full().grow(1.0).min_h(0.0).scroll_xy().child(canvas).scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal())))
 }
 
@@ -1624,6 +1710,9 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Swatches {
         return swatches_dialog(s, t);
     }
+    if *prompt == Prompt::Duck {
+        return duck_dialog(s, t);
+    }
     if *prompt == Prompt::History {
         return history_dialog(s, t);
     }
@@ -1650,7 +1739,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::Duck | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -2533,6 +2622,8 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                 Mode::Suggest => ("AI suggestions, not design. Your blocks do not change.", "Save as file"),
                 Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
                 Mode::Tasks => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
+                Mode::Lore => ("An AI check, not a verdict: it can miss contradictions and name ones that are not. Your blocks do not change.", "Save as file"),
+                Mode::Duck => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
                 Mode::Chat => ("", "Close"),
                 Mode::Prompt => ("A prompt written by AI. It only fills the prompt field of the form, where you can edit it; nothing is generated before you press Send there.", "Use as prompt"),
                 Mode::Generate(_) => ("AI material, not design. It becomes a block proposal in the Inbox; nothing is a block until you apply it there, and your blocks do not change.", "Send to Inbox"),
@@ -3030,6 +3121,11 @@ fn task_view_switch(s: &State, t: &Theme) -> El {
     };
     row().key("task-views").role("radiogroup").label("View").w_full().px(16.0).pt(11.0).gap(4.0).items_center()
         .child(chip(TaskView::Board, "Board")).child(chip(TaskView::Timeline, "Timeline"))
+        .child(spacer())
+        .child(el().key("duck-open").role("button").label("Rubber duck: say or type an idea and get tasks from it").help("Rubber duck: say or type an idea and get tasks from it").focusable(true)
+            .h(27.0).px(11.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Duck").font(t.body).color(t.ink))
+            .on_press(|s: &mut State| s.ask_duck()))
 }
 
 /// The timeline: the tasks that have a due date on a line of days, a bar from the day a task
@@ -3824,6 +3920,8 @@ fn document_panel(s: &State, t: &Theme) -> El {
             .on_press(|s: &mut State| s.ask_ai(Mode::Format)))
         .child(dim(has_text, paper_button("document-ai-ideas".to_string(), "AI ideas", "Ask the AI provider for suggestions about this document. You confirm before anything is sent."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Suggest)))
+        .child(dim(has_text, paper_button("document-ai-lore".to_string(), "AI lore check", "Ask the AI provider where this document contradicts itself, with a glossary of its names. You confirm before anything is sent."))
+            .on_press(|s: &mut State| s.ask_ai(Mode::Lore)))
         .child(dim(has_text, paper_button("document-ai-tasks".to_string(), "AI tasks", "Ask the AI provider which tasks this document calls for. You confirm before anything is sent; the tasks wait in the Inbox."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)))
         .child(dim(has_text, paper_button("document-ai-generate".to_string(), "AI generate", "Ask the AI provider for ideas, hypotheses, names or gameplay situations from this document. You pick which and confirm before anything is sent; the reply waits in the Inbox."))

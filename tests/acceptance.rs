@@ -4128,3 +4128,116 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     f.click("board-delete");
     assert!(f.rt.state.boards.is_empty() && f.rt.find("board-empty").is_some());
 }
+
+#[test]
+fn a_map_joins_places_by_paths_the_lore_is_checked_and_the_duck_gives_tasks() {
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        SENT.fetch_add(1, Ordering::SeqCst);
+        match ask.mode {
+            Mode::Lore => {
+                assert!(ask.text.contains("The gate is of oak.") && Mode::Lore.system().contains("## Contradictions"));
+                Ok("## Contradictions\n\n- Gate: oak in one place, iron in another.\n\n## Glossary\n\n- Gate: the way in.\n".to_string())
+            }
+            Mode::Duck => {
+                assert_eq!(ask.text, "I want a fog that hides the gate, and the lamp should cut it");
+                Ok("- Draw the fog :: It hides the gate.\n- Make the lamp cut the fog :: The lamp is the tool.\n".to_string())
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    let done = |s: &State| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done);
+
+    // A place that exists as a block, then a world map.
+    f.click("tab:Blocks");
+    let gate = f.add("Gate");
+    f.click("record-body");
+    f.enter("The gate is of oak.");
+    f.cmd('s');
+    let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
+    let yard = store.add_block_with("Yard", "Place", "## What it is\n\nA yard of gravel.\n").unwrap();
+    f.click("tab:Boards");
+    f.click("board-kind:map");
+    assert!(f.rt.find("board-empty").is_some());
+    f.click("board-new");
+    f.enter("The station");
+    f.click("board-add");
+    assert_eq!(f.error(), None);
+    // A Place block that is not on the map is offered; a typed name uses the block of that
+    // title, or makes a new Place block.
+    f.click(&format!("board-place:{yard}"));
+    f.click("board-place");
+    f.enter("gate");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    f.click("board-place");
+    f.enter("Tower");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.error(), None);
+    let tower = f.rt.state.blocks.iter().find(|b| b.title == "Tower").expect("a new place is a block").clone();
+    assert_eq!(tower.category, "Place");
+    let items = f.rt.state.board_items.clone();
+    assert_eq!(items.iter().map(|i| (i.kind.as_str(), i.target.clone())).collect::<Vec<_>>(), [("block", yard.clone()), ("block", gate.clone()), ("block", tower.id.clone())]);
+    assert!(f.rt.find(&format!("board-place:{yard}")).is_none(), "a place on the map is not offered again");
+    // A path: Path on the picked thing, then a press on the other end. The same again removes it.
+    assert_eq!(f.rt.state.board_pick, Some(items[2].id));
+    f.click("board-path");
+    assert_eq!(f.rt.state.board_link, Some(items[2].id));
+    f.click(&format!("board-item:{}", items[0].id));
+    assert_eq!(f.rt.state.board_edges, [(items[0].id, items[2].id)]);
+    assert!(f.rt.find("board-edge:0").is_some() && f.rt.state.board_link.is_none());
+    f.click("board-path");
+    f.click(&format!("board-item:{}", items[0].id));
+    assert!(f.rt.state.board_edges.is_empty());
+    f.click("board-path");
+    f.click(&format!("board-item:{}", items[1].id));
+    assert_eq!(f.rt.state.board_edges.len(), 1);
+    // A thing taken off the map takes its paths along; the block stays.
+    f.click("board-remove");
+    assert!(f.rt.state.board_edges.is_empty() && f.rt.state.board_items.len() == 2 && f.rt.state.blocks.iter().any(|b| b.id == tower.id));
+    // Moodboards are a list of their own.
+    f.click("board-kind:mood");
+    assert!(f.rt.state.boards.is_empty());
+
+    // The lore check of a design document: confirmed, read, kept as a file.
+    f.click("tab:Blocks");
+    f.add("Gate again");
+    f.click("record-body");
+    f.enter("The gate is of iron.");
+    f.cmd('s');
+    f.click("tab:GDD");
+    f.click("document-new");
+    f.enter("Lore");
+    f.click("document-add");
+    f.click("section-add");
+    f.click(&format!("pick:{gate}"));
+    f.click("document-ai-lore");
+    assert_eq!(SENT.load(Ordering::SeqCst), 0, "nothing is sent before Send");
+    f.click("ai-send");
+    f.settle("the check", done);
+    f.click("ai-keep");
+    assert_eq!(f.error(), None);
+    let kept = fs::read_to_string(f.root().join("documents/Lore (AI lore check).md")).unwrap();
+    assert!(kept.starts_with("> An AI check for contradictions") && kept.contains("oak in one place"), "{kept}");
+
+    // The duck: what was said becomes task proposals, after the same confirmation.
+    f.click("tab:Tasks");
+    f.click("duck-open");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Duck));
+    f.click("duck-tasks");
+    assert!(f.error().is_some(), "an empty duck sends nothing");
+    f.click("duck-text");
+    f.enter("I want a fog that hides the gate, and the lamp should cut it");
+    f.click("duck-tasks");
+    assert_eq!((f.rt.state.prompt.clone(), SENT.load(Ordering::SeqCst)), (Some(Prompt::Ai), 1));
+    f.click("ai-send");
+    f.settle("the tasks", done);
+    f.click("ai-keep");
+    assert!(f.rt.state.tasks.is_empty(), "a suggestion is not a task yet");
+    assert_eq!(f.rt.state.proposals.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["Draw the fog", "Make the lamp cut the fog"]);
+    assert!(f.rt.state.proposals[0].note.contains("rubber duck"));
+}

@@ -400,6 +400,8 @@ pub enum Prompt {
     Graph,
     /// The main colours of the open picture.
     Swatches,
+    /// The rubber duck: an idea said or typed, to be turned into tasks.
+    Duck,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
 }
@@ -522,10 +524,11 @@ pub enum Act {
     Save,
     InsertPicture,
     InsertLink,
+    Duck,
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 15] = [
+pub const ACTS: [(Act, &str, &str); 16] = [
     (Act::Save, "Save", "write store cmd+s"),
     (Act::NewFile, "New file", "create add document note"),
     (Act::NewFolder, "New folder", "create add directory"),
@@ -536,6 +539,7 @@ pub const ACTS: [(Act, &str, &str); 15] = [
     (Act::GenImage, "Generate: AI image", "picture concept art leonardo openai"),
     (Act::GenModel, "Generate: AI 3D", "model blender"),
     (Act::GenSound, "Generate: AI sound", "audio effect elevenlabs"),
+    (Act::Duck, "Rubber duck: say an idea, get tasks", "voice dictation speak brain dump"),
     (Act::TagEditor, "Edit tags", "rename delete colour"),
     (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
     (Act::Chat, "Show or hide the AI chat", "assistant panel"),
@@ -906,6 +910,14 @@ pub struct State {
     pub board_new: TextEdit,
     pub board_note: TextEdit,
     pub board_armed: bool,
+    /// Which boards the tab shows: `mood` (moodboards) or `map` (world maps).
+    pub board_kind: &'static str,
+    /// A world map: the field a place is named in, and the place a path is being drawn from
+    /// (the next thing pressed is its other end).
+    pub board_place: TextEdit,
+    pub board_link: Option<i64>,
+    /// What was said to the rubber duck.
+    pub duck: TextEdit,
     /// The picture picker puts its pick on the open board, not into a text.
     pub picture_for_board: bool,
     /// The commits of the game's repository as read last, newest first, the repository they
@@ -1198,6 +1210,10 @@ impl State {
             board_note: TextEdit::new(""),
             board_armed: false,
             picture_for_board: false,
+            board_kind: "mood",
+            board_place: TextEdit::new(""),
+            board_link: None,
+            duck: TextEdit::new(""),
             commits: Vec::new(),
             repo: None,
             git_reader: crate::gitlog::read,
@@ -2545,6 +2561,7 @@ impl State {
             self.refresh_log();
         }
         if tab == Tab::Boards {
+            self.reload_records();
             self.refresh_boards();
         }
     }
@@ -2625,7 +2642,8 @@ impl State {
 
     /// Reads the boards and the open one again.
     pub fn refresh_boards(&mut self) {
-        self.boards = self.store.as_ref().and_then(|store| store.boards("mood").ok()).unwrap_or_default();
+        let kind = self.board_kind;
+        self.boards = self.store.as_ref().and_then(|store| store.boards(kind).ok()).unwrap_or_default();
         if self.board.as_ref().is_none_or(|id| !self.boards.iter().any(|b| &b.id == id)) {
             self.board = self.boards.first().map(|b| b.id.clone());
             self.board_pick = None;
@@ -2646,7 +2664,8 @@ impl State {
         if title.is_empty() || self.root.is_none() {
             return;
         }
-        if let Some(id) = self.db(|store| store.add_board("mood", &title)) {
+        let kind = self.board_kind;
+        if let Some(id) = self.db(|store| store.add_board(kind, &title)) {
             self.board_new = TextEdit::new("");
             self.board = Some(id);
             self.board_pick = None;
@@ -2655,7 +2674,7 @@ impl State {
     }
 
     pub fn open_board(&mut self, id: &str) {
-        (self.board, self.board_pick, self.board_armed) = (Some(id.to_string()), None, false);
+        (self.board, self.board_pick, self.board_armed, self.board_link) = (Some(id.to_string()), None, false, None);
         self.refresh_boards();
     }
 
@@ -2727,9 +2746,103 @@ impl State {
         }
     }
 
-    /// Picks a thing of the board (a second press on it lets go).
+    /// Picks a thing of the board (a second press on it lets go). While a path is being
+    /// drawn, the press names its other end instead: the path is drawn, or removed when the
+    /// two are joined already.
     pub fn board_pick(&mut self, id: i64) {
+        if let Some(from) = self.board_link.take() {
+            if from != id {
+                self.db(|store| store.toggle_board_edge(from, id));
+                self.refresh_boards();
+            }
+            return;
+        }
         self.board_pick = if self.board_pick == Some(id) { None } else { Some(id) };
+    }
+
+    /// Shows moodboards (`mood`) or world maps (`map`).
+    pub fn set_board_kind(&mut self, kind: &'static str) {
+        if self.board_kind != kind {
+            (self.board_kind, self.board, self.board_pick, self.board_link, self.board_armed) = (kind, None, None, None, false);
+            if kind == "map" {
+                self.reload_records();
+            }
+            self.refresh_boards();
+        }
+    }
+
+    /// A world map: starts a path from the picked thing (the next thing pressed is its other
+    /// end), or gives the started one up.
+    pub fn board_path(&mut self) {
+        self.board_link = if self.board_link.is_some() { None } else { self.board_pick };
+    }
+
+    /// The Place blocks that are not on the open map yet.
+    pub fn board_places(&self) -> Vec<&Block> {
+        self.blocks.iter().filter(|b| b.category.eq_ignore_ascii_case("place") && !self.board_items.iter().any(|i| i.kind == "block" && i.target == b.id)).collect()
+    }
+
+    /// Puts the block `id` on the open board.
+    pub fn board_add_block(&mut self, id: &str) {
+        let Some(board) = self.board.clone() else { return };
+        if self.board_items.iter().any(|i| i.kind == "block" && i.target == id) {
+            return self.error("That place is on the map already.");
+        }
+        let (x, y) = self.board_free_place();
+        if let Some(item) = self.db(|store| store.add_board_item(&board, "block", id, "", x, y)) {
+            self.refresh_boards();
+            self.board_pick = Some(item);
+        }
+    }
+
+    /// A world map: puts the place named in the field on the map. A block of that title is
+    /// used as it is; else a new block of the category Place is made, empty but for its
+    /// headings.
+    pub fn board_add_place(&mut self) {
+        let name = self.board_place.text.trim().to_string();
+        if name.is_empty() || self.board.is_none() {
+            return;
+        }
+        self.reload_records();
+        let known = self.blocks.iter().find(|b| b.title.to_lowercase() == name.to_lowercase()).map(|b| b.id.clone());
+        let id = match known {
+            Some(id) => Some(id),
+            None => self.db(|store| store.add_block_with(&name, "Place", "## What it is\n\n## What happens here\n\n## Ways out\n")),
+        };
+        if let Some(id) = id {
+            self.reload_records();
+            self.board_place = TextEdit::new("");
+            self.board_add_block(&id);
+        }
+    }
+
+    /// Opens the rubber duck: a field to say or type an idea into.
+    pub fn ask_duck(&mut self) {
+        if self.prompt.is_none() {
+            self.prompt = Some(Prompt::Duck);
+        }
+    }
+
+    /// The duck: opens the usual AI confirmation for turning what was said into tasks. Nothing
+    /// is sent before Send there; the tasks then wait in the Inbox.
+    pub fn duck_tasks(&mut self) {
+        if self.prompt != Some(Prompt::Duck) {
+            return;
+        }
+        let text = self.duck.text.trim().to_string();
+        if text.is_empty() {
+            return self.error("Say or type the idea first.");
+        }
+        let text: String = text.chars().take(16_000).collect();
+        let provider = self.settings.ai_provider;
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Duck, text, images: Vec::new() };
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject: "what you told the rubber duck".to_string(), result: TextEdit::new(""), target: String::new(), span: None });
+        self.prompt = Some(Prompt::Ai);
+    }
+
+    /// The duck: forgets what was said.
+    pub fn duck_clear(&mut self) {
+        self.duck = TextEdit::new("");
     }
 
     /// Moves a thing of the board so that its top left corner is at (`x`, `y`), on the grid
@@ -4635,6 +4748,7 @@ impl State {
                 Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
                 Act::Overview => { self.set_tab(Tab::Files); self.open_game_page() }
                 Act::Graph => self.ask_graph(),
+                Act::Duck => self.ask_duck(),
                 Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
                 Act::CollapseTree => { self.set_tab(Tab::Files); self.collapse_tree() }
                 Act::TagEditor => self.open_tag_editor(),
@@ -5219,7 +5333,8 @@ impl State {
             // The chat has its own panel and its own Send; a picture prompt starts from the
             // generation form ([`State::ask_prompt`]).
             // The file editor's buttons go through [`State::ask_ai_edit`].
-            Mode::Chat | Mode::Prompt | Mode::Edit(_) => return,
+            // The duck has its own dialog ([`State::ask_duck`]).
+            Mode::Chat | Mode::Prompt | Mode::Edit(_) | Mode::Duck => return,
             Mode::Tasks | Mode::Generate(_) if self.tab != Tab::Blocks => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
@@ -5232,7 +5347,7 @@ impl State {
                 }
                 (format!("the design block \"{title}\" as it is in the editor"), id, format!("# {}\n\n{}\n", title.trim(), body.trim()))
             }
-            Mode::Format | Mode::Suggest => {
+            Mode::Format | Mode::Suggest | Mode::Lore => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
             }
@@ -5944,7 +6059,7 @@ impl State {
             return;
         }
         // A task reply with no task lines stays in the dialog as a failure, so it can be asked again.
-        if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Done && j.ask.mode == Mode::Tasks && ai::parse_tasks(&j.result.text).is_empty()) {
+        if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Done && matches!(j.ask.mode, Mode::Tasks | Mode::Duck) && ai::parse_tasks(&j.result.text).is_empty()) {
             job.stage = AiStage::Failed("The reply holds no task lines (`- Title :: note`). Nothing was added.".to_string());
             return;
         }
@@ -5952,7 +6067,7 @@ impl State {
         self.prompt = None;
         let by = format!("{}, {}", job.ask.provider.label(), job.ask.model_label());
         let reply = job.result.text.trim();
-        if job.ask.mode == Mode::Tasks {
+        if matches!(job.ask.mode, Mode::Tasks | Mode::Duck) {
             // Suggested tasks only wait in the Inbox: each becomes a task when it is applied there.
             let tasks = ai::parse_tasks(reply);
             let (source, note) = (format!("CedarHub AI ({by})"), format!("Suggested from {}.", job.subject));
@@ -6045,6 +6160,7 @@ impl State {
         let Some(root) = self.root.clone() else { return };
         let (kind, text) = match job.ask.mode {
             Mode::Format => ("AI format", format!("<!-- cedarhub:ai format, source-only; {by} -->\n\n{reply}\n")),
+            Mode::Lore => ("AI lore check", format!("> An AI check for contradictions ({by}). It can miss some and name ones that are not: read the sections it names before you change a block.\n\n{reply}\n")),
             _ => ("AI ideas", format!("> AI suggestions ({by}). Not part of the design: move what you accept into a block yourself.\n\n{reply}\n")),
         };
         let exported = document::file_name(&job.target);
