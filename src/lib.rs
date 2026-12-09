@@ -253,6 +253,14 @@ pub fn build() -> App<State> {
                     job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
                 });
             }),
+            // A saved picture looked at inside Generate, next to the list (needs pictures in the save folder).
+            ("generated", |s| {
+                s.set_tab(app::Tab::Generate);
+                if let Some(file) = s.generated.iter().find(|i| i.kind == media::Kind::Image).map(|i| i.rel.clone()) {
+                    s.media_view = true;
+                    s.open(&file);
+                }
+            }),
             // The picture form with a card its brief names (the card is written into `<folder>`).
             ("cards", |s| {
                 if s.cards.is_empty() {
@@ -305,6 +313,11 @@ pub fn build() -> App<State> {
                     }
                 }
                 s.open_calendar();
+            }),
+            // An open task with the tag picker shown, as after a press on the tag field.
+            ("picker", |s| {
+                records_scene(s, app::Tab::Tasks);
+                s.tag_picking = true;
             }),
             ("tags", |s| {
                 records_scene(s, app::Tab::Tasks);

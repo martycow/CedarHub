@@ -489,9 +489,9 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
         out.child(paper_button("asset-open-outside".to_string(), "Open outside", &format!("Open the file in the application {} has for it", crate::paths::SYSTEM)).on_press_tx(|s: &mut State, tx| s.open_outside(tx)))
     };
     let back = if s.tab == Tab::Media { "< Back" } else { "Close" };
-    let back_help = match (s.tab == Tab::Media, s.media_return) {
-        (true, Some(Tab::Generate)) => "Back to Generate",
-        (true, _) => "Back to the folder",
+    let back_help = match s.tab {
+        Tab::Media => "Back to the folder",
+        Tab::Generate => "Close this file; the form and the list stay",
         _ => "Close this file",
     };
     let mut header = row().mx(22.0).h(66.0).gap(16.0).items_center().border_sides([0.0, 0.0, 2.0, 0.0], t.ink)
@@ -655,26 +655,37 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
                 .child(text("x").font(t.small).color(t.ink))
                 .on_press(move |s: &mut State| s.remove_file_tag(&cut))));
     }
-    tags = tags.child(el().w(176.0).child(in_box(t, boxed_input(t, &s.file_tag_edit, "file-tag-new", "New tag for this file", "+ tag, Return")
-        .on_edit(|s: &mut State| &mut s.file_tag_edit)
-        .on_submit(|s: &mut State, _| s.add_file_tag())).w_full()));
-    // The tags the project has already are offered, narrowed by what is typed; the typed text
-    // itself is offered as a new tag when there is no such tag.
-    let (known, fresh) = s.tag_choices();
-    for name in known {
-        let pick = name.clone();
-        tags = tags.child(el().key(format!("file-tag-pick:{name}")).role("button").label(format!("Add the tag {name}")).focusable(true)
-            .px(6.0).h(22.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
-            .child(text(format!("+ {name}")).font(t.small).color(t.ink))
-            .on_press(move |s: &mut State| s.pick_file_tag(&pick)));
+    // A press on the field opens the picker: the tags the project has already, narrowed by
+    // what is typed; the typed text itself is offered as a new tag when there is no such tag
+    // (Return makes it). A press on a tag keeps the field focused, so several can be picked.
+    let mut picker = row().key("file-tag-picker").grow(1.0).min_w(176.0).gap(6.0).items_center().flex_wrap()
+        .on_focus_within_change(|s: &mut State, within, _| s.tag_picking = within)
+        .child(el().w(176.0).child(in_box(t, boxed_input(t, &s.file_tag_edit, "file-tag-new", "Tag for this file: pick one, or type a new one and press Return", "+ tag, Return")
+            .on_edit(|s: &mut State| &mut s.file_tag_edit)
+            .on_submit(|s: &mut State, tx| { s.add_file_tag(); tx.focus("file-tag-new", false); })).w_full()));
+    if s.tag_picking {
+        let (known, fresh) = s.tag_choices();
+        if known.is_empty() && fresh.is_none() {
+            picker = picker.child(text(if s.file_tag_edit.text.trim().is_empty() { "no other tags yet: type one, Return" } else { "this file has that tag" }).font(t.small).color(t.ink_muted));
+        }
+        let mut offers = row().key("file-tag-offers").role("listbox").label("Tags of the project").gap(6.0).items_center().flex_wrap().preserve_focus_on_press(true);
+        for name in known {
+            let pick = name.clone();
+            offers = offers.child(el().key(format!("file-tag-pick:{name}")).role("option").label(format!("Add the tag {name}")).focusable(true).keyboard_focus_only()
+                .px(6.0).h(22.0).center().border(2.0, t.ink_muted).hover_fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(format!("+ {name}")).font(t.small).color(t.ink))
+                .on_press(move |s: &mut State| s.pick_file_tag(&pick)));
+        }
+        if let Some(name) = fresh {
+            let pick = name.clone();
+            offers = offers.child(el().key("file-tag-create").role("option").label(format!("Create the tag {name} and add it")).focusable(true).keyboard_focus_only()
+                .px(6.0).h(22.0).center().fill(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(format!("+ new: {name}")).font(t.small).color(t.paper))
+                .on_press(move |s: &mut State| s.pick_file_tag(&pick)));
+        }
+        picker = picker.child(offers);
     }
-    if let Some(name) = fresh {
-        let pick = name.clone();
-        tags = tags.child(el().key("file-tag-create").role("button").label(format!("Create the tag {name} and add it")).focusable(true)
-            .px(6.0).h(22.0).center().fill(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
-            .child(text(format!("+ new: {name}")).font(t.small).color(t.paper))
-            .on_press(move |s: &mut State| s.pick_file_tag(&pick)));
-    }
+    tags = tags.child(picker);
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(tags).child(body);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
@@ -907,6 +918,20 @@ fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
         header
     };
     let header = if s.can_format() { header.child(beautify_button(t)) } else { header }.child(save);
+    // The AI buttons have a row of their own: they send text away, unlike the ones above.
+    let ai_row = s.can_ai_edit().then(|| {
+        let chip = |id: &str, name: &str, help: &str| el().key(format!("doc-ai:{id}")).role("button").label(help.to_string()).help(help.to_string()).focusable(true)
+            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(name.to_string()).font(t.body).color(t.ink));
+        row().key("doc-ai").role("toolbar").label("AI").mx(22.0).py(8.0).gap(8.0).items_center().flex_wrap().border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
+            .preserve_focus_on_press(true)
+            .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.accent))
+            .child(text("AI").font(t.body).color(t.ink_muted))
+            .child(chip("develop", "Develop idea", "AI: develop the selected idea (or the whole text) into a fuller text. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(Some(crate::ai::Edit::Develop))))
+            .child(chip("format", "Format", "AI: structure and format the selection (or the whole text), adding nothing. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(Some(crate::ai::Edit::Tidy))))
+            .child(chip("translate", "Translate RU/ENG", "AI: translate the selection (or the whole text) into Russian or English. Asks first.").on_press(|s: &mut State| s.ask_ai_edit(None)))
+            .child(el().grow(1.0).min_w(0.0).child(text("the selection, or the whole text").font(t.small).color(t.ink_muted).truncate()))
+    });
     let field = unwrapped(s, text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink))
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| match s.doc.as_mut() {
@@ -925,7 +950,7 @@ fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
         Some(pane) => row().w_full().grow(1.0).min_h(0.0).child(col().w(0.0).grow(1.0).min_w(0.0).h_full().child(edit_area(s, t, tools, viewport))).child(pane),
         None => edit_area(s, t, tools, viewport),
     };
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(area);
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(ai_row).child(area);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
@@ -1649,6 +1674,10 @@ fn generate_panel(s: &State, t: &Theme) -> El {
     use crate::app::GenStage;
     use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, Via, What};
     use crate::leonardo;
+    // A saved file is looked at here, next to the list, until Close.
+    if let (true, Some(asset)) = (s.media_view, &s.asset) {
+        return asset_panel(s, asset, t);
+    }
     let Some(job) = &s.gen_job else {
         let about = "Pick what to generate at the left. You write the prompt (or have AI write one from a brief and reference pictures), look at the settings, and press Send; only then does anything leave this computer. The result is shown first and becomes a file in the project only when you save it.";
         let inner = col().w_full().padding(22.0).gap(11.0)
@@ -2034,16 +2063,6 @@ pub fn squeeze(name: &str, room: usize) -> String {
     format!("{}..{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
 }
 
-/// How long ago, in a few characters.
-fn age(secs: u64) -> String {
-    match secs {
-        0..60 => "now".to_string(),
-        60..3600 => format!("{} min", secs / 60),
-        3600..86_400 => format!("{} h", secs / 3600),
-        _ => format!("{} d", secs / 86_400),
-    }
-}
-
 fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
     use crate::generate::What;
     let kinds: [(What, &str, &str, &str, usize); 3] = [
@@ -2067,27 +2086,43 @@ fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
             .on_press(move |s: &mut State| s.ask_generate(what)));
     }
     let dir = crate::workspace::slashed(&s.gen_dir());
-    let mut list = col().key("generated").role("list").label("Generated files").w_full().gap(4.0);
+    let mut list = col().key("generated").role("list").label("Generated files").w_full().gap(4.0).pr(14.0);
     if s.generated.is_empty() {
         list = list.child(text(format!("Saved results appear here, in {dir}/.")).font(t.body).color(t.muted).w_full().wrap_anywhere());
     }
-    // A long name keeps its end in sight: that is where files of one prompt differ.
+    // Files of one prompt stand under its words, said once; a row then says what differs:
+    // the number, the format, the size and when it was saved.
     // (Departure Mono is 7 px wide at 11 px.)
     let letter = crate::ui::theme::snap_size(16.5, t.scale) * 7.0 / 11.0;
     let room = (((s.settings.tree_width as f32) - 116.0) / letter).floor().max(12.0) as usize;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    for item in s.generated.iter().take(s.generated_shown) {
+    let open = s.asset.as_ref().filter(|_| s.media_view).map(|a| a.rel.clone());
+    let mut series = String::new();
+    for (at, item) in s.generated.iter().enumerate().take(s.generated_shown) {
         let rel = item.rel.clone();
+        let (words, number) = crate::media::series(&item.name);
+        if at == 0 || words != series {
+            let count = s.generated.iter().filter(|i| crate::media::series(&i.name).0 == words).count();
+            list = list.child(col().key(format!("generated-series:{words}")).role("heading").label(format!("{words}, {count} files")).w_full().pt(if at == 0 { 0.0 } else { 8.0 }).pb(2.0).gap(2.0)
+                .border_sides([if at == 0 { 0.0 } else { 2.0 }, 0.0, 0.0, 0.0], t.line_dim)
+                .child(text(words.clone()).font(t.body).color(t.title).w_full().wrap_anywhere().max_lines(2))
+                .child(text(if count == 1 { "1 file".to_string() } else { format!("{count} files") }).font(t.small).color(t.muted)));
+            series = words;
+        }
+        let on = open.as_deref() == Some(item.rel.as_path());
         let picture = match (item.kind == crate::media::Kind::Image).then(|| s.thumb(&item.rel, scale)).flatten() {
             Some(image) => el().size(44.0, 44.0).fill(t.paper).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
             None => el().size(44.0, 44.0).center().border(2.0, t.line_dim).child(text(item.kind.label().chars().take(3).collect::<String>().to_uppercase()).font(t.small).color(t.muted)),
         };
-        list = list.child(row().key(path_key("generated", &item.rel)).role("button").label(format!("{}, {}", item.name, item.kind.label())).help(item.name.clone()).focusable(true)
-            .w_full().h(52.0).px(4.0).gap(8.0).items_center().hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+        let format = item.name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_uppercase());
+        let what = format!("No. {} · {format} · {}", number.unwrap_or(1), crate::stats::size(item.bytes));
+        let when = s.generated_when.get(at).cloned().unwrap_or_default();
+        list = list.child(row().key(path_key("generated", &item.rel)).role("button").label(format!("{}, {}", item.name, item.kind.label())).help(item.name.clone()).focusable(true).checked(on)
+            .w_full().h(52.0).px(4.0).gap(8.0).items_center().border(2.0, if on { t.accent_hi } else { t.panel })
+            .fill(if on { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
             .child(picture)
             .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                .child(text(squeeze(&item.name, room)).font(t.body).color(t.text).truncate())
-                .child(text(format!("{} · {}", age(now.saturating_sub(item.modified)), crate::stats::size(item.bytes))).font(t.body).color(t.muted).truncate()))
+                .child(text(what).font(t.body).color(if on { t.title } else { t.text }).truncate())
+                .child(text(when).font(t.body).color(t.muted).truncate()))
             .on_press_tx(move |s: &mut State, tx| s.open_media(&rel, tx)));
     }
     if s.generated.len() > s.generated_shown {
@@ -2127,6 +2162,10 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
     inner = match &job.stage {
         AiStage::Confirm => inner
             .children(match job.ask.mode {
+                Mode::Edit(picked @ (crate::ai::Edit::Russian | crate::ai::Edit::English)) => Some(row().key("ai-languages").role("radiogroup").label("Translate into").w_full().gap(8.0).items_center()
+                    .child(el().w(113.0).child(text("Into").font(t.body).color(t.muted)))
+                    .children([(crate::ai::Edit::Russian, "Russian"), (crate::ai::Edit::English, "English")].into_iter().map(|(into, label)| button(t, &format!("ai-language:{}", into.id()), label, into == picked, false)
+                        .on_press(move |s: &mut State| s.ai_language(into))))),
                 Mode::Generate(picked) => Some(row().key("ai-kinds").role("radiogroup").label("What to generate").w_full().gap(8.0).items_center()
                     .child(el().w(113.0).child(text("Generate").font(t.body).color(t.muted)))
                     .children(crate::ai::Gen::ALL.into_iter().map(|g| button(t, &format!("ai-kind:{}", g.label()), g.label(), g == picked, false)
@@ -2144,6 +2183,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
             .child(row().w_full().child(cancel("Close").autofocus()).child(spacer()).child(send("Try again"))),
         AiStage::Done => {
             let (note, keep) = match job.ask.mode {
+                Mode::Edit(_) => ("A proposal. It replaces the text that was sent, in the editor only: the file changes on Save, and Undo takes it back.", "Put into editor"),
                 Mode::Format => ("AI text, source-only by instruction. Check it against the document before you rely on it.", "Save as file"),
                 Mode::Suggest => ("AI suggestions, not design. Your blocks do not change.", "Save as file"),
                 Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
@@ -2584,10 +2624,13 @@ fn board(s: &State, t: &Theme) -> El {
             let stripe = task.tags.first().map_or(t.ink_muted, |name| t.tags[s.tag_color(name).rem_euclid(t.tags.len() as i64) as usize]);
             // The whole card can be dragged to another column; a plain press still opens it.
             let (drag_id, start_id, lift_title) = (task.id.clone(), task.id.clone(), task.title.clone());
+            let press_id = task.id.clone();
             let lifted = s.dragging.as_deref() == Some(task.id.as_str());
             cards = cards.child(col().key(format!("card-box:{}", task.id)).w_full().padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).border_sides([2.0, 2.0, 2.0, 6.0], stripe)
                 .hover_fill(t.paper).hover_border(t.ink)
                 .opacity(if lifted { 0.45 } else { 1.0 })
+                // A press anywhere on the card opens the task, not only on its title.
+                .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Task, press_id.clone()), tx))
                 .drag_payload(CardDrag(drag_id)).drag_preview_label(task.title.clone())
                 .on_payload_drag_start(move |s: &mut State, _, _| {
                     s.lift(&lift_title, None);
@@ -2844,10 +2887,38 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
                     .child(text("x").font(t.small).color(t.ink_muted))
                     .on_press(move |s: &mut State| s.remove_tag(&cut))));
         }
-        let new_tag = boxed_input(t, &s.tag_edit, "tag-new", "New tag", "+ tag")
+        let new_tag = boxed_input(t, &s.tag_edit, "tag-new", "Tag: pick one, or type a new one and press Return", "+ tag")
             .on_edit(|s: &mut State| &mut s.tag_edit)
-            .on_submit(|s: &mut State, _| s.add_tag());
-        meta = meta.child(tags.child(in_box(t, new_tag).w(132.0).min_w(132.0)));
+            .on_submit(|s: &mut State, tx| { s.add_tag(); tx.focus("tag-new", false); });
+        // A press on the field opens the picker of the tags other tasks have; a new one is
+        // typed and made by Return.
+        let mut picker = row().key("tag-picker").gap(4.0).items_center().flex_wrap()
+            .on_focus_within_change(|s: &mut State, within, _| s.tag_picking = within)
+            .child(in_box(t, new_tag).w(132.0).min_w(132.0));
+        if s.tag_picking {
+            let (known, fresh) = s.task_tag_choices();
+            let mut offers = row().key("tag-offers").role("listbox").label("Tags of other tasks").gap(4.0).items_center().flex_wrap().preserve_focus_on_press(true);
+            if known.is_empty() && fresh.is_none() {
+                offers = offers.child(text(if s.tag_edit.text.trim().is_empty() { "no other tags yet: type one, Return" } else { "this task has that tag" }).font(t.small).color(t.ink_muted));
+            }
+            for name in known {
+                let pick = name.clone();
+                offers = offers.child(row().key(format!("tag-pick:{name}")).role("option").label(format!("Add the tag {name}")).focusable(true).keyboard_focus_only()
+                    .gap(2.0).items_center().focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text("+").font(t.small).color(t.ink_muted))
+                    .child(tag_chip(t, &name, s.tag_color(&name)))
+                    .on_press(move |s: &mut State| s.pick_tag(&pick)));
+            }
+            if let Some(name) = fresh {
+                let pick = name.clone();
+                offers = offers.child(el().key("tag-create").role("option").label(format!("Create the tag {name} and add it")).focusable(true).keyboard_focus_only()
+                    .px(6.0).h(22.0).center().fill(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text(format!("+ new: {name}")).font(t.small).color(t.paper))
+                    .on_press(move |s: &mut State| s.pick_tag(&pick)));
+            }
+            picker = picker.child(offers);
+        }
+        meta = meta.child(tags.child(picker));
     } else {
         let version = s.blocks.iter().find(|x| x.id == id).map_or(1, |x| x.version);
         let category = boxed_input(t, &d.extra, "record-extra", "Category", "e.g. mechanic")

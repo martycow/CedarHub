@@ -117,6 +117,17 @@ pub fn folders(root: &Root) -> (Vec<Folder>, bool) {
     (out, partial)
 }
 
+/// What files saved from one prompt share: the name without its extension and without the
+/// number a taken name gets (`a-lamp 3.png` is `a-lamp` and 3). Dashes read as spaces.
+pub fn series(name: &str) -> (String, Option<u32>) {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let (base, number) = match stem.rsplit_once(' ') {
+        Some((base, n)) if !base.is_empty() && !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()) => (base, n.parse().ok()),
+        _ => (stem, None),
+    };
+    (base.replace(['-', '_'], " ").trim().to_string(), number)
+}
+
 /// The media files directly in the folder `dir`, by name.
 pub fn items(root: &Root, dir: &Path) -> Vec<Item> {
     let mut out = Vec::new();

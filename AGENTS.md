@@ -17,6 +17,7 @@ Shared instructions for all AI agents (Claude Code, Codex, etc.).
 - Work in small, verifiable steps.
 - Preserve existing work; never blindly overwrite others' changes.
 - Do not commit or push without an explicit request.
+- Every commit raises `version` in `Cargo.toml` (user rule, 2026-12-09). While the version is `0.x`: the middle number goes up for a commit that adds or removes behaviour (the last one returns to 0), the last number for a commit that only fixes, tidies or documents. `Cargo.lock` follows by a build. The version shows in Settings, `--version` and the app bundle.
 - Do not invent build/test commands. Do not mark work done unless it is verified.
 - Once code exists, record actually working commands and their results in README.md.
 - Keep documentation short and consistent; update it when decisions change.

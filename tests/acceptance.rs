@@ -1102,6 +1102,75 @@ fn api_keys_go_to_the_credential_store_and_never_to_a_file() {
 }
 
 #[test]
+fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        Ok(match ask.mode {
+            Mode::Edit(cedarhub::ai::Edit::Develop) => { assert_eq!(ask.text, "A lamp that eats oil"); "A lamp that eats oil, refilled at the tower".to_string() }
+            Mode::Edit(cedarhub::ai::Edit::English) => { assert_eq!(ask.text, "# Реле\nЛампа\n"); "# Relay\nLamp".to_string() }
+            other => panic!("not asked for: {other:?}"),
+        })
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click(&path_key("tree", Path::new("notes")));
+    f.click(&path_key("tree", Path::new("notes/relay.md")));
+    assert!(f.rt.find("doc-ai").is_some());
+    let text = |f: &Fixture| f.rt.state.doc.as_ref().unwrap().edit.text.clone();
+    f.rt.update(|s, _| {
+        let edit = &mut s.doc.as_mut().unwrap().edit;
+        edit.set_selection(0, edit.text.len());
+        edit.insert("# Relay\nA lamp that eats oil\n");
+        edit.set_selection(8, 28);
+    });
+    // The selection is what goes; nothing is sent before Send, nothing changes before the review.
+    f.click("doc-ai:develop");
+    assert_eq!(stage(&f.rt.state), Some(AiStage::Confirm));
+    assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.text, "A lamp that eats oil");
+    f.click("ai-send");
+    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
+    assert_eq!(text(&f), "# Relay\nA lamp that eats oil\n");
+    f.click("ai-keep");
+    assert_eq!(f.error(), None);
+    assert_eq!(text(&f), "# Relay\nA lamp that eats oil, refilled at the tower\n");
+    assert_eq!(fs::read_to_string(f.root().join("notes/relay.md")).unwrap(), "# Relay\n", "the file changes only on Save");
+    // One undo brings the text back.
+    f.rt.update(|s, _| s.undo());
+    assert_eq!(text(&f), "# Relay\nA lamp that eats oil\n");
+
+    // With nothing selected the whole text goes; Translate picks the language the text is not in.
+    f.rt.update(|s, _| {
+        let edit = &mut s.doc.as_mut().unwrap().edit;
+        edit.set_selection(0, edit.text.len());
+        edit.insert("# Реле\nЛампа\n");
+        edit.set_selection(0, 0);
+    });
+    f.click("doc-ai:translate");
+    assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.mode, Mode::Edit(cedarhub::ai::Edit::English));
+    f.click("ai-language:russian");
+    assert_eq!(f.rt.state.ai_job.as_ref().unwrap().ask.mode, Mode::Edit(cedarhub::ai::Edit::Russian));
+    f.click("ai-language:english");
+    f.click("ai-send");
+    f.settle("the translation", |s| stage(s) == Some(AiStage::Done));
+    // Text typed meanwhile is not written over.
+    f.rt.update(|s, _| {
+        let edit = &mut s.doc.as_mut().unwrap().edit;
+        edit.set_selection(0, 0);
+        edit.insert("!");
+    });
+    f.click("ai-keep");
+    assert!(f.error().is_some());
+    assert_eq!(text(&f), "!# Реле\nЛампа\n");
+    // Asked again on the text as it is, the reply takes its place.
+    f.rt.update(|s, _| { s.undo(); s.notice = None; });
+    f.click("doc-ai:translate");
+    f.click("ai-send");
+    f.settle("the translation", |s| stage(s) == Some(AiStage::Done));
+    f.click("ai-keep");
+    assert_eq!((f.error(), text(&f)), (None, "# Relay\nLamp\n".to_string()));
+}
+
+#[test]
 fn an_ai_revision_reaches_a_block_only_through_the_editor_and_save() {
     fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
         assert_eq!((ask.mode, ask.text.as_str()), (Mode::Revise, "# Night watch\n\nThe lamp burns oil.\n"));
@@ -1253,6 +1322,19 @@ fn the_board_moves_tasks_between_columns_and_tags_colour_and_filter_them() {
     f.click("tag:audio");
     assert_eq!(f.db().tags().unwrap()[0].color, 1);
     let gate = f.add("Sketch the gate");
+    // The picker shows only while the tag field has the focus: it offers the tags of other
+    // tasks, a press puts one on, and a text that is no tag yet is offered as a new one.
+    assert!(f.rt.find("tag-pick:audio").is_none());
+    f.click("tag-new");
+    assert!(f.rt.find("tag-pick:audio").is_some() && f.rt.find("tag-create").is_none());
+    f.enter("aud");
+    assert!(f.rt.find("tag-pick:audio").is_some() && f.rt.find("tag-create").is_some());
+    f.click("tag-pick:audio");
+    assert_eq!(f.db().tasks().unwrap().into_iter().find(|t| t.id == gate).unwrap().tags, ["audio"]);
+    assert!(f.rt.find("tag-pick:audio").is_none(), "a tag the task has is not offered");
+    f.click("untag:audio");
+    f.click("record-title");
+    assert!(f.rt.find("tag-offers").is_none(), "the picker goes with the focus");
     f.click("tag-new");
     f.enter("a,b");
     f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
@@ -1624,6 +1706,14 @@ fn a_card_is_dragged_to_another_column_and_a_plain_press_still_opens_it() {
     assert!(f.rt.state.dragging.is_none());
 
     f.click(&format!("card:{wind}"));
+    assert_eq!(f.rt.state.task_draft.as_ref().map(|d| d.id.clone()), Some(wind.clone()));
+    // So does a press on the card beside its title: here, the empty part of its last row.
+    f.rt.update(|s, _| s.task_draft = None);
+    f.rt.frame(0.1);
+    let (x, y) = f.rt.find(&format!("card-left:{wind}")).unwrap();
+    f.rt.pointer_down(x - 60.0, y);
+    f.rt.pointer_up(x - 60.0, y);
+    f.rt.frame(0.5);
     assert_eq!(f.rt.state.task_draft.as_ref().map(|d| d.id.clone()), Some(wind.clone()));
 }
 
@@ -2297,8 +2387,8 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     f.click("gen-keep");
     assert_eq!(f.error(), None);
     assert!(f.root().join("generated/a-lamp-in-fog.png").is_file());
-    assert_eq!(f.rt.state.tab, Tab::Media);
-    assert!(f.rt.find("asset-image").is_some(), "the saved picture is open");
+    assert_eq!(f.rt.state.tab, Tab::Generate);
+    assert!(f.rt.find("asset-image").is_some(), "the saved picture is open, in Generate");
 
     // A second one with the same prompt gets its own name; Discard writes nothing.
     // The form kept the prompt and the size, and the saved file is listed in the tab.
@@ -3343,17 +3433,28 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
     f.click("gen-keep");
     assert_eq!(f.error(), None);
     assert!(f.root().join("art/a-lamp-in-fog.png").is_file() && !f.root().join("generated").exists());
-    // The saved picture is shown by the viewer in Media; Back returns to Generate.
-    assert_eq!(f.rt.state.tab, Tab::Media);
+    // The saved picture is shown in Generate itself, next to the list; Close puts it away.
+    assert_eq!(f.rt.state.tab, Tab::Generate);
+    assert!(f.rt.find("asset-image").is_some() && f.rt.find("generated").is_some());
     f.click("asset-close");
     assert_eq!(f.rt.state.tab, Tab::Generate);
-    assert!(f.rt.state.asset.is_none());
-    // The same from the list of saved files.
+    assert!(f.rt.state.asset.is_none() && f.rt.find("gen-title").is_some(), "the form is back");
+    // The same from the list of saved files; the walk follows the list.
     f.click(&path_key("generated", Path::new("art/b gate.png")));
-    assert!(f.rt.state.tab == Tab::Media && f.rt.find("asset-image").is_some());
+    assert!(f.rt.state.tab == Tab::Generate && f.rt.find("asset-image").is_some());
+    assert!(f.rt.find("generated-series:b gate").is_some(), "the list stays beside the picture");
+    assert_eq!(f.rt.state.image_place().map(|(_, count)| count), Some(4));
     f.click("asset-next");
-    f.click("asset-close");
     assert_eq!(f.rt.state.tab, Tab::Generate);
+    // A launcher puts the form in the picture's place.
+    f.click("gen-start:sound");
+    assert!(f.rt.state.asset.is_none() && f.rt.find("gen-title").is_some());
+    f.click("gen-cancel");
+    // A picture shown in Generate does not follow to Media.
+    f.click(&path_key("generated", Path::new("art/b gate.png")));
+    f.click("tab:Media");
+    assert!(f.rt.state.asset.is_none() && f.rt.find("media-grid").is_some());
+    f.click("tab:Generate");
     // A file opened in Media itself goes back to its folder.
     f.click("tab:Media");
     f.click("media-folder:art");
@@ -3364,6 +3465,10 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
     // A picked folder that is gone falls back to the usual one.
     f.rt.update(|s, _| s.settings.gen_dir = "no/such".to_string());
     assert_eq!(f.rt.state.gen_dir(), Path::new("generated"));
+    // Files of one prompt are one series; the number of a taken name tells them apart.
+    assert_eq!(cedarhub::media::series("russel-an-anthro-upright 10.jpg"), ("russel an anthro upright".to_string(), Some(10)));
+    assert_eq!(cedarhub::media::series("a-lamp-in-fog.png"), ("a lamp in fog".to_string(), None));
+    assert_eq!(cedarhub::media::series("level 2 map.png"), ("level 2 map".to_string(), None));
     // A long name keeps both ends in sight.
     assert_eq!(cedarhub::ui::view::squeeze("a-pixel-art-concept-of-russell 12.png", 20), "a-pixel-a..ll 12.png");
     assert_eq!(cedarhub::ui::view::squeeze("short.png", 20), "short.png");
@@ -3390,7 +3495,9 @@ fn a_picture_gets_tags_and_the_search_finds_it_by_tag_and_by_name() {
     f.click("asset-close");
     f.click("media-folder:refs");
     f.click("media:refs|russell.png");
+    assert!(f.rt.find("file-tag-pick:dock").is_none(), "the picker waits for a press on the field");
     f.click("file-tag-new");
+    assert!(f.rt.find("file-tag-pick:dock").is_some());
     f.enter("night-scene");
     f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     f.rt.frame(0.0);

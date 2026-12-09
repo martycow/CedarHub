@@ -424,6 +424,9 @@ pub struct AiJob {
     pub result: TextEdit,
     /// The title of the document or the id of the review the request is about.
     target: String,
+    /// For a request from the file editor: the bytes of the editor text that were sent, which
+    /// the reply replaces.
+    span: Option<std::ops::Range<usize>>,
 }
 
 /// Where a media generation stands.
@@ -718,6 +721,8 @@ pub struct State {
     pub tags: Vec<Tag>,
     pub tag_filter: Option<String>,
     pub tag_edit: TextEdit,
+    /// The focus is in a tag field or among the tags offered next to it: the picker shows.
+    pub tag_picking: bool,
     /// The tag editor: the tag being renamed (whether it is a file tag, its name) with the
     /// field of the new name, and the tag whose Delete was pressed once.
     pub tag_rename: Option<(bool, String)>,
@@ -848,6 +853,8 @@ pub struct State {
     pub game_dirs: Vec<PathBuf>,
     /// Gallery: the open file is shown inside Media, with Back.
     pub media_view: bool,
+    /// When each file of `generated` was saved, as local text, in the same order.
+    pub generated_when: Vec<String>,
     /// Settings: the 22 colour fields of the user's own skin, and the built-in skin a second
     /// press would copy over it.
     pub palette_edits: Vec<TextEdit>,
@@ -965,6 +972,7 @@ impl State {
             tags: Vec::new(),
             tag_filter: None,
             tag_edit: TextEdit::new(""),
+            tag_picking: false,
             tag_rename: None,
             tag_rename_edit: TextEdit::new(""),
             tag_doomed: None,
@@ -1051,6 +1059,7 @@ impl State {
             update_install: Latest::default(),
             game_dirs: Vec::new(),
             media_view: false,
+            generated_when: Vec::new(),
             media_return: None,
             palette_edits: Vec::new(),
             palette_armed: None,
@@ -1371,6 +1380,13 @@ impl State {
         // Opened from a search: the walk goes through the pictures found.
         if let (true, None, Some(found)) = (self.media_view, self.media_return, &self.media_found) {
             let shown: Vec<PathBuf> = found.iter().filter(|i| i.kind == media::Kind::Image).map(|i| i.rel.clone()).collect();
+            if shown.iter().any(|p| p == rel) {
+                return shown;
+            }
+        }
+        // Opened in Generate: the walk follows the list of saved files.
+        if self.media_view && self.tab == Tab::Generate {
+            let shown: Vec<PathBuf> = self.generated.iter().filter(|i| i.kind == media::Kind::Image).map(|i| i.rel.clone()).collect();
             if shown.iter().any(|p| p == rel) {
                 return shown;
             }
@@ -2245,6 +2261,10 @@ impl State {
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
+        // A file shown in Generate stays there: it does not follow to Media, nor the other way.
+        if tab != self.tab && self.media_view && (tab == Tab::Generate || self.tab == Tab::Generate) {
+            self.close_asset();
+        }
         self.tab = tab;
         self.media_return = None;
         self.new_title = TextEdit::new("");
@@ -2267,6 +2287,20 @@ impl State {
         let dir = self.gen_dir();
         self.generated = self.root.as_ref().map(|root| media::items(root, &dir)).unwrap_or_default();
         self.generated.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        // Files of one prompt stand together: the series with the newest file first, and
+        // inside a series by the number in the name.
+        let mut order: Vec<String> = Vec::new();
+        for item in &self.generated {
+            let key = media::series(&item.name).0;
+            if !order.contains(&key) {
+                order.push(key);
+            }
+        }
+        self.generated.sort_by_cached_key(|item| {
+            let (key, number) = media::series(&item.name);
+            (order.iter().position(|k| *k == key), number.unwrap_or(1), item.name.clone())
+        });
+        self.generated_when = self.generated.iter().map(|item| crate::store::local_stamp(item.modified).unwrap_or_default()).collect();
         self.generated_shown = MEDIA_PAGE;
     }
 
@@ -2644,10 +2678,11 @@ impl State {
 
     /// Gallery: opens the file in its viewer or player, inside Media. Back returns to the tiles.
     pub fn open_media(&mut self, rel: &Path, tx: &mut Tx) {
-        // A file opened from Generate is shown by the viewer in Media; Back returns there.
-        let from = (self.tab == Tab::Generate).then_some(Tab::Generate).or(self.media_return.filter(|_| self.media_view));
-        self.tab = Tab::Media;
-        self.media_return = from;
+        // A file opened in Generate is shown there, next to the list of saved files.
+        if self.tab != Tab::Generate {
+            self.tab = Tab::Media;
+        }
+        self.media_return = None;
         self.media_view = true;
         self.selected = Some(rel.to_path_buf());
         self.request(Intent::Open(rel.to_path_buf()), tx);
@@ -3499,6 +3534,24 @@ impl State {
         }
     }
 
+    /// Open task: the tags to offer next to the tag field. First the tags other tasks have that
+    /// this one lacks, narrowed to those holding the typed text (12 at most); then the typed
+    /// text as a new tag, when no tag is spelled so.
+    pub fn task_tag_choices(&self) -> (Vec<String>, Option<String>) {
+        let typed = self.tag_edit.text.trim().to_string();
+        let low = typed.to_lowercase();
+        let mine: Vec<String> = self.task_draft.as_ref().and_then(|d| self.tasks.iter().find(|t| t.id == d.id)).map(|t| t.tags.iter().map(|n| n.to_lowercase()).collect()).unwrap_or_default();
+        let known = self.tags.iter().map(|g| &g.name).filter(|name| !mine.contains(&name.to_lowercase()) && name.to_lowercase().contains(&low)).take(12).cloned().collect();
+        let exists = mine.contains(&low) || self.tags.iter().any(|g| g.name.to_lowercase() == low);
+        (known, (!typed.is_empty() && !exists).then_some(typed))
+    }
+
+    /// Open task: puts the picked tag on it.
+    pub fn pick_tag(&mut self, name: &str) {
+        self.tag_edit = TextEdit::new(name);
+        self.add_tag();
+    }
+
     /// Takes a tag off the open task.
     pub fn remove_tag(&mut self, name: &str) {
         let Some(id) = self.task_draft.as_ref().map(|d| d.id.clone()) else { return };
@@ -4174,7 +4227,8 @@ impl State {
         let (subject, target, text) = match mode {
             // The chat has its own panel and its own Send; a picture prompt starts from the
             // generation form ([`State::ask_prompt`]).
-            Mode::Chat | Mode::Prompt => return,
+            // The file editor's buttons go through [`State::ask_ai_edit`].
+            Mode::Chat | Mode::Prompt | Mode::Edit(_) => return,
             Mode::Tasks | Mode::Generate(_) if self.tab != Tab::Blocks => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
@@ -4198,8 +4252,51 @@ impl State {
         }
         let provider = self.settings.ai_provider;
         let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text, images: Vec::new() };
-        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target });
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target, span: None });
         self.prompt = Some(Prompt::Ai);
+    }
+
+    /// Whether the AI buttons of the file editor apply: a text file is open in Files and may
+    /// be changed.
+    pub fn can_ai_edit(&self) -> bool {
+        self.tab == Tab::Files && self.asset.is_none() && !self.game_shown() && self.doc.as_ref().is_some_and(|d| !self.locked(&d.rel))
+    }
+
+    /// The file editor's AI buttons: opens the confirmation of a request about the selection,
+    /// or about the whole text when nothing is selected. Nothing is sent before
+    /// [`State::ai_send`]. `None` is Translate, into the language the text is not in.
+    pub fn ask_ai_edit(&mut self, op: Option<ai::Edit>) {
+        if self.prompt.is_some() || !self.can_ai_edit() {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let (from, to) = (doc.edit.anchor.min(doc.edit.focus), doc.edit.anchor.max(doc.edit.focus));
+        let (span, part) = match doc.edit.text.get(from..to).filter(|t| !t.trim().is_empty()) {
+            Some(_) => (from..to, "the selected text of"),
+            None => (0..doc.edit.text.len(), "the whole text of"),
+        };
+        let text = doc.edit.text[span.clone()].to_string();
+        if text.trim().is_empty() {
+            return self.error("There is no text to send yet.");
+        }
+        if text.len() as u64 > ai::MAX_CONTEXT_BYTES {
+            return self.error(format!("That is more than {} KB of text. Select a part of it first.", ai::MAX_CONTEXT_BYTES / 1024));
+        }
+        let subject = format!("{part} {}", doc.name);
+        let target = workspace::slashed(&doc.rel);
+        let op = op.unwrap_or_else(|| ai::Edit::translation(&text));
+        let provider = self.settings.ai_provider;
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Edit(op), text, images: Vec::new() };
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target, span: Some(span) });
+        self.prompt = Some(Prompt::Ai);
+    }
+
+    /// AI translate, before Send: picks the language. The text to send stays the same.
+    pub fn ai_language(&mut self, into: ai::Edit) {
+        if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Confirm && matches!(j.ask.mode, Mode::Edit(ai::Edit::Russian | ai::Edit::English))) {
+            job.ask.mode = Mode::Edit(into);
+            job.preview = TextEdit::new(job.ask.preview());
+        }
     }
 
     // ── Writing to Unity and Blender: always asked first ────────────────────────────────────
@@ -4346,6 +4443,10 @@ impl State {
     pub fn ask_generate(&mut self, what: crate::generate::What) {
         if self.root.is_none() {
             return self.error("Choose a project folder first.");
+        }
+        // The form takes the place of a file shown in Generate.
+        if self.media_view && self.tab == Tab::Generate {
+            self.close_asset();
         }
         match &self.gen_job {
             Some(job) if job.what == what => return,
@@ -4591,7 +4692,7 @@ impl State {
             job.cards_asked = asked;
         }
         let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Prompt, text, images };
-        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new() });
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new(), span: None });
         self.prompt = Some(Prompt::Ai);
     }
 
@@ -4883,6 +4984,24 @@ impl State {
                     self.notice = Some(Notice::Info("The prompt is in the form. Nothing is generated before Send.".to_string()));
                 }
                 None => self.error("The picture form is no longer open."),
+            }
+            return;
+        }
+        if let (Mode::Edit(_), Some(span)) = (job.ask.mode, job.span.clone()) {
+            // The proposal replaces what was sent, in the editor only: the file changes on
+            // Save, and Undo brings the old text back. Text that changed meanwhile is left.
+            match self.doc.as_mut().filter(|d| workspace::slashed(&d.rel) == job.target) {
+                Some(doc) if doc.edit.text.get(span.clone()) == Some(job.ask.text.as_str()) => {
+                    // The reply stands as the sent text stood: with its line end or without.
+                    let reply = if job.ask.text.ends_with('\n') { format!("{reply}\n") } else { reply.to_string() };
+                    doc.edit.undo_group(|e| {
+                        e.set_selection(span.start, span.end);
+                        e.insert(&reply);
+                        e.set_selection(span.start, span.start + reply.len());
+                    });
+                }
+                Some(_) => self.error("The text changed while the reply was on its way. Nothing was replaced."),
+                None => self.error("The file is no longer open."),
             }
             return;
         }
