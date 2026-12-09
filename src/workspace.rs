@@ -303,6 +303,18 @@ impl Root {
     }
 
     /// Entries of the folder `rel`: folders first, then files, by name. Dot-entries are hidden.
+    /// The size of the file `rel` and its first bytes (up to `limit`), read through the root
+    /// boundary: enough to tell text from a format CedarHub cannot show.
+    pub fn sniff(&self, rel: &Path, limit: usize) -> Result<(u64, Vec<u8>), FsError> {
+        use std::io::Read;
+        let path = self.resolve(rel)?;
+        let file = fs::File::open(&path).map_err(io_err("read", rel))?;
+        let size = file.metadata().map_err(io_err("read", rel))?.len();
+        let mut head = Vec::new();
+        file.take(limit as u64).read_to_end(&mut head).map_err(io_err("read", rel))?;
+        Ok((size, head))
+    }
+
     pub fn list(&self, rel: &Path) -> Result<Vec<Entry>, FsError> {
         let dir = self.resolve(rel)?;
         let mut out = Vec::new();

@@ -119,7 +119,7 @@ fn tabs(s: &State, t: &Theme) -> El {
         ("Generate", icons::SPARK, (9.0, 9.0), Some(Tab::Generate)),
         ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
         ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
-        ("Documents", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
+        ("GDD", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
         ("Inbox", icons::FILE, (11.0, 10.0), Some(Tab::Inbox)),
         ("Stats", icons::ASSETS, (11.0, 8.0), Some(Tab::Stats)),
     ];
@@ -155,7 +155,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Files => ("Project files", icon(icons::FOLDER_OUTLINE, (11.0, 8.0), 3.0, t.title)),
         Tab::Tasks => ("Tasks", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
         Tab::Blocks => ("Design blocks", icon(icons::BLOCKS, (11.0, 7.0), 3.0, t.title)),
-        Tab::Documents => ("Design documents", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
+        Tab::Documents => ("GDD", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Inbox => ("Inbox", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Stats => ("Statistics", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Media => ("Media", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
@@ -289,16 +289,17 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         .on_secondary_press(move |s: &mut State, p, _| s.open_tree_menu(&menu_rel, p.x, p.y))
         .child(el().size(11.0, 10.0).center().child(chevron))
         .child(glyph)
-        .child(el().shrink().min_w(0.0).child(text(r.name.clone()).font(t.body).color(if s.game_dirs.contains(&r.rel) { t.accent_hi } else { t.text }).truncate()))
+        .child(el().shrink().min_w(0.0).opacity(if r.unsupported { 0.45 } else { 1.0 })
+            .child(text(r.name.clone()).font(t.body).color(if s.game_dirs.contains(&r.rel) { t.accent_hi } else { t.text }).truncate()))
         .children(s.game_dirs.contains(&r.rel).then(|| game_badge(t, &r.rel)))
+        // A format CedarHub cannot show: the name is faint and the row says so.
+        .children(r.unsupported.then(|| el().key(path_key("tree-unsupported", &r.rel)).label("No preview for this format").help("CedarHub cannot show this format")
+            .px(4.0).h(18.0).center().border(2.0, t.line_dim).child(text("?").font(t.small).color(t.muted))))
         .on_press_tx(move |s: &mut State, tx| {
             s.selected = Some(rel.clone());
+            s.overview = false;
             if is_dir {
                 s.toggle_dir(&rel);
-                // The game's own folder also shows the game's page.
-                if s.is_game_dir(&rel) {
-                    s.open_game_page();
-                }
             } else {
                 s.request(Intent::Open(rel.clone()), tx)
             }
@@ -353,6 +354,22 @@ fn tree_panel(s: &State, t: &Theme) -> El {
         col().key("tree").role("tree").label("Project tree").focus_group().w_full().gap(4.0).padding(4.0)
             .children(s.rows.iter().map(|r| tree_row(s, t, r)))
     };
+    // The project's overview (what the game is, its screenshots, the dashboard) has a row of
+    // its own above the folders; the game's folder is a folder like any other.
+    let overview = s.root.is_some().then(|| {
+        let on = s.game_shown();
+        row().key("tree-overview").role("button").label("Overview: the project's description and dashboard").focusable(true)
+            .w_full().h(38.0).px(11.0).gap(8.0).items_center().mt(8.0)
+            .border(2.0, if on { t.focus } else { t.line_dim })
+            .fill(if on { t.selected } else { t.bar })
+            .hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.accent_hi))
+            .child(el().grow(1.0).min_w(0.0).child(text("Overview").font(t.body).color(t.title).truncate()))
+            .on_press(|s: &mut State| {
+                s.selected = None;
+                s.open_game_page();
+            })
+    });
     let tool = |key: &str, name: &str, on: bool, content: El| {
         row().key(key.to_string()).role("button").label(name.to_string()).help(name.to_string()).focusable(true)
             .disabled(!on).opacity(if on { 1.0 } else { 0.45 })
@@ -373,11 +390,17 @@ fn tree_panel(s: &State, t: &Theme) -> El {
         .child(tool("tree-delete", "Delete (Cmd+Backspace)", picked, icon(icons::TRASH, (7.0, 8.0), 2.0, t.text))
             .on_press(|s: &mut State| s.ask_delete()))
         .child(tool("tree-collapse", "Collapse hierarchy: fold every folder", s.rows.iter().any(|r| r.open), icon(icons::COLLAPSE, (7.0, 7.0), 2.0, t.text))
-            .on_press(|s: &mut State| s.collapse_tree()));
+            .on_press(|s: &mut State| s.collapse_tree()))
+        .child(tool("tree-filter", if s.settings.hide_unsupported { "Files CedarHub cannot show are hidden: show them" } else { "Hide files CedarHub cannot show (such as .psd), and folders with only such files" },
+            has_root, row().gap(2.0).items_center().child(icon(icons::FILE, (11.0, 10.0), 2.0, t.text)).child(text("?").font(t.small).color(t.title)))
+            .checked(s.settings.hide_unsupported).border(2.0, if s.settings.hide_unsupported { t.focus } else { t.line_dim })
+            .fill(if s.settings.hide_unsupported { t.selected } else { t.bar })
+            .on_press(|s: &mut State| s.toggle_unsupported()));
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text("PROJECT TREE").font(t.body).color(t.title))
             .child(tools))
+        .children(overview)
         .child(col().key("tree-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
@@ -695,10 +718,7 @@ fn game_card(t: &Theme, key: &str, title: &str, body: El) -> El {
 /// and a dashboard of the project.
 fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> El {
     let dirty = page.dirty();
-    let name = match s.selected.as_deref() {
-        Some(rel) if !rel.as_os_str().is_empty() => rel.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-        _ => s.root.as_ref().map(|r| r.name()).unwrap_or_default(),
-    };
+    let name = s.root.as_ref().map(|r| r.name()).unwrap_or_default();
     let status = if dirty {
         row().key("game-unsaved").gap(8.0).items_center()
             .child(el().size(11.0, 11.0).fill(t.accent_hi))
@@ -756,7 +776,7 @@ fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> 
         let tall = matches!(*id, "story" | "core_loop" | "setting" | "art_style");
         fields = fields.child(col().w_full().gap(4.0)
             .child(text(label.to_string()).font(t.body).color(t.ink))
-            .child(col().key(format!("game-field-scroll:{id}")).w_full().h(if tall { 99.0 } else { 55.0 }).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
+            .child(col().key(format!("game-field-scroll:{id}")).w_full().h(if tall { 143.0 } else { 77.0 }).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(text_input(edit, t.body).key(format!("game-field:{id}")).label(label.to_string()).color(t.ink)
                     .placeholder(hint.to_string(), t.ink_muted).w_full().caret(t.accent_hi, t.focus.alpha(0.45))
@@ -1170,9 +1190,8 @@ fn status_bar(s: &State, t: &Theme) -> El {
     // Work in the background shows here from every screen, also when its own panel is hidden.
     {
         use crate::app::Busy;
-        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Remote, "Request from Telegram"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update")];
+        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update")];
         if let Some((name, secs)) = names.iter().find_map(|(kind, name)| s.busy(*kind).map(|secs| (*name, secs))) {
-            let name = s.remote_status().filter(|_| name.starts_with("Request")).unwrap_or_else(|| name.to_string());
             bar = bar.child(row().key("status-busy").gap(8.0).items_center()
                 .child(busy_cells(t, s.busy_frame, 6.0))
                 .child(text(format!("{name} {}", elapsed(secs))).font(t.body).color(t.title)));
@@ -1236,6 +1255,9 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Link {
         return link_dialog(s, t);
     }
+    if *prompt == Prompt::Tags {
+        return tags_dialog(s, t);
+    }
     if *prompt == Prompt::History {
         return history_dialog(s, t);
     }
@@ -1262,7 +1284,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -1552,7 +1574,6 @@ fn media_key_row(s: &State, t: &Theme, key: crate::app::MediaKey) -> El {
             .child(button(t, &format!("{id}-remove"), "Remove", false, false).on_press(move |s: &mut State| s.remove_media_key(key))))
 }
 
-/// Settings: the Telegram bot's switch, token, state and the chat it is tied to.
 /// Settings: the MCP server other programs start (`cedarhub --mcp`). The server reads these
 /// choices from the settings file at every request.
 fn mcp_settings(s: &State, t: &Theme) -> El {
@@ -1583,9 +1604,9 @@ fn mcp_settings(s: &State, t: &Theme) -> El {
             .child(switch("mcp-toggle", "MCP server", on).on_press(|s: &mut State| s.toggle_mcp())))
         .child(note(if on { "On: a client that starts the server gets the tools switched on below." } else { "Off: a client that starts the server gets no tools, and every call is refused." }).key("mcp-state"))
         .child(row().w_full().gap(11.0).items_center()
-            .child(el().grow(1.0).min_w(0.0).child(text("Proposals and requests").font(t.body).color(t.text)))
-            .child(switch("mcp-proposals", "Proposals and requests through MCP", propose).on_press(|s: &mut State| s.toggle_mcp_proposals())))
-        .child(note(if propose { "On: a client may leave proposals for the Inbox and requests the Telegram bot asks about. Nothing is done before you apply or confirm it." } else { "Off: read-only, unless the client starts the server with --allow-proposals." }))
+            .child(el().grow(1.0).min_w(0.0).child(text("Proposals").font(t.body).color(t.text)))
+            .child(switch("mcp-proposals", "Proposals through MCP", propose).on_press(|s: &mut State| s.toggle_mcp_proposals())))
+        .child(note(if propose { "On: a client may leave proposals for the Inbox. Nothing is done before you apply one there." } else { "Off: read-only, unless the client starts the server with --allow-proposals." }))
         .child(col().w_full().gap(8.0)
             .child(text(format!("Tools that only read ({})", tools.iter().filter(|(_, r)| *r).count())).font(t.body).color(t.text))
             .child(group("mcp-tools-read", true)))
@@ -1607,43 +1628,6 @@ fn mcp_settings(s: &State, t: &Theme) -> El {
         _ => out.child(note("Choose a project folder to see the command a client starts the server with.")),
     };
     out
-}
-
-fn telegram_settings(s: &State, t: &Theme) -> El {
-    use crate::app::BotState;
-    let on = s.settings.telegram;
-    let (state, color) = match &s.tg_state {
-        BotState::Off => ("Off. Nothing is read or sent.".to_string(), t.muted),
-        BotState::Connecting => ("Asking Telegram who the bot is...".to_string(), t.muted),
-        BotState::On(name) => (format!("On: reading messages to @{name} while CedarHub runs."), t.title),
-        BotState::Failed(e) => (e.clone(), t.accent),
-    };
-    let mut out = col().w_full().gap(16.0)
-        .child(row().w_full().gap(11.0).items_center()
-            .child(el().grow(1.0).min_w(0.0).child(text("Bot").font(t.body).color(t.text)))
-            .child(el().key("telegram-toggle").role("switch").label("Telegram bot").checked(on).focusable(true)
-                .h(33.0).px(11.0).center().border(2.0, if on { t.muted } else { t.line_dim }).fill(if on { t.selected } else { t.bar })
-                .focus_ring(2.0, 2.0, t.focus)
-                .child(text(if on { "On" } else { "Off" }).font(t.body).color(if on { t.text } else { t.muted }))
-                .on_press(|s: &mut State| s.toggle_telegram())))
-        .child(media_key_row(s, t, crate::app::MediaKey::Telegram))
-        .child(text(state).key("telegram-state").font(t.body).color(color).w_full().wrap_anywhere());
-    if s.settings.telegram_chat != 0 {
-        out = out.child(row().w_full().gap(11.0).items_center()
-            .child(el().grow(1.0).min_w(0.0).child(text(format!("Tied to chat {}", s.settings.telegram_chat)).key("telegram-chat").font(t.body).color(t.text).truncate()))
-            .child(button(t, "telegram-unpair", "Untie", false, false).on_press(|s: &mut State| s.tg_unpair())));
-    } else if let BotState::On(name) = &s.tg_state {
-        out = out.child(text(format!("No chat is tied yet. Open @{name} in Telegram and send it this code: {}", s.tg_code)).key("telegram-code").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
-    }
-    let summary = s.settings.telegram_summary;
-    out.child(row().w_full().gap(11.0).items_center()
-            .child(el().grow(1.0).min_w(0.0).child(text(format!("Day's summary after {}:00", State::SUMMARY_HOUR)).font(t.body).color(t.text).truncate()))
-            .child(el().key("telegram-summary").role("switch").label("Evening summary").checked(summary).focusable(true)
-                .h(33.0).px(11.0).center().border(2.0, if summary { t.muted } else { t.line_dim }).fill(if summary { t.selected } else { t.bar })
-                .focus_ring(2.0, 2.0, t.focus)
-                .child(text(if summary { "On" } else { "Off" }).font(t.body).color(if summary { t.text } else { t.muted }))
-                .on_press(|s: &mut State| s.toggle_tg_summary())))
-        .child(text(format!("The bot answers one chat only. A message to it waits in the Inbox as a proposal (/block Title for a design block). It tells that chat when a generation finishes and when an MCP client leaves something in the Inbox. A request from an MCP client (generate, move a task, export to Unity) is asked there with buttons and done only after Do it; a generated picture or sound is sent to that chat with Save, Retry and Discard. The summary holds task titles. The token is kept in {}.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap_anywhere())
 }
 
 /// Settings: the keys of the media providers and the commands of the Blender and Unity servers.
@@ -2298,11 +2282,10 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         .child(if narrow { col().w_full() } else { col().w(520.0) }.gap(22.0)
             .child(card("settings-appearance", "Appearance", "How the window looks", appearance))
             .child(card("settings-editor", "Editor", "Texts and Markdown", editor))
-            .child(card("settings-telegram", "Telegram bot", "Notes and news", telegram_settings(s, t))))
+            .child(card("settings-mcp", "MCP server", "What AI clients may read and ask", mcp_settings(s, t))))
         .child(if narrow { col().w_full() } else { col().grow(1.0).min_w(0.0) }.gap(22.0)
             .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
-            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t)))
-            .child(card("settings-mcp", "MCP server", "What AI clients may read and ask", mcp_settings(s, t))));
+            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t))));
     // The cards can grow past the window, so they scroll between the title and Close.
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(row().w_full().gap(16.0).items_end()
@@ -2556,9 +2539,21 @@ fn board(s: &State, t: &Theme) -> El {
     let last = store::TASK_STATUSES.len() - 1;
     let mut columns = row().key("board").w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0);
     for (i, (status, name)) in store::TASK_STATUSES.into_iter().enumerate() {
-        let tasks: Vec<_> = s.shown_tasks().filter(|x| x.status == status).collect();
+        let tasks: Vec<_> = s.board_tasks().filter(|x| x.status == status).collect();
         let mut cards = col().w_full().gap(8.0).padding(8.0);
+        // While a card is held over another column, its ghost stands where it would land:
+        // the columns are ordered by priority, then by age.
+        let moved = s.dragging.as_deref().and_then(|id| s.tasks.iter().find(|x| x.id == id)).filter(|x| s.drop_status == Some(status) && x.status != status);
+        let landing = |task: &store::Task| col().key("card-landing").a11y_hidden().w_full().padding(8.0).gap(6.0).opacity(0.55)
+            .fill(t.paper_inset).border(2.0, t.accent_hi)
+            .child(text(task.title.clone()).font(t.body).color(t.ink).w_full().wrap_anywhere().max_lines(3))
+            .child(text(format!("moves to {name}")).font(t.small).color(t.ink_muted));
+        let mut landed = false;
         for task in &tasks {
+            if let Some(m) = moved.filter(|m| !landed && (m.priority, &task.created_at) > (task.priority, &m.created_at)) {
+                cards = cards.child(landing(m));
+                landed = true;
+            }
             let arrow = |key: String, label: &str, help: &str, on: bool| el().key(key).role("button").label(help.to_string()).help(help.to_string()).focusable(on)
                 .disabled(!on).opacity(if on { 1.0 } else { 0.25 })
                 .size(22.0, 22.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
@@ -2571,6 +2566,10 @@ fn board(s: &State, t: &Theme) -> El {
             if let Some(due) = &task.due_date {
                 let late = s.overdue(task);
                 marks = marks.child(text(if late { format!("late {due}") } else { due.clone() }).font(t.small).color(if late { t.accent } else { t.ink_muted }));
+            }
+            let (subs, subs_done) = s.subtasks(&task.id).fold((0, 0), |(n, done), sub| (n + 1, done + usize::from(sub.status == "done")));
+            if subs > 0 {
+                marks = marks.child(text(format!("sub {subs_done}/{subs}")).key(format!("card-subs:{}", task.id)).font(t.small).color(t.ink_muted));
             }
             let title = row().key(format!("card:{}", task.id)).role("button").label(format!("Open {}", task.title)).focusable(true)
                 .w_full().focus_ring(2.0, 2.0, t.accent_hi)
@@ -2587,6 +2586,7 @@ fn board(s: &State, t: &Theme) -> El {
             let (drag_id, start_id, lift_title) = (task.id.clone(), task.id.clone(), task.title.clone());
             let lifted = s.dragging.as_deref() == Some(task.id.as_str());
             cards = cards.child(col().key(format!("card-box:{}", task.id)).w_full().padding(8.0).gap(6.0).fill(t.paper_inset).border(2.0, t.ink_muted).border_sides([2.0, 2.0, 2.0, 6.0], stripe)
+                .hover_fill(t.paper).hover_border(t.ink)
                 .opacity(if lifted { 0.45 } else { 1.0 })
                 .drag_payload(CardDrag(drag_id)).drag_preview_label(task.title.clone())
                 .on_payload_drag_start(move |s: &mut State, _, _| {
@@ -2600,7 +2600,9 @@ fn board(s: &State, t: &Theme) -> El {
                 })
                 .child(title).child(marks).child(foot));
         }
-        if tasks.is_empty() {
+        if let Some(m) = moved.filter(|_| !landed) {
+            cards = cards.child(landing(m));
+        } else if tasks.is_empty() {
             cards = cards.child(text("Nothing here.").font(t.small).color(t.ink_muted));
         }
         let target = s.drop_status == Some(status) && s.dragging.is_some();
@@ -2658,7 +2660,9 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
         if s.tasks.is_empty() {
             list = list.child(text("No tasks yet.").font(t.body).color(t.muted));
         }
-        for task in s.shown_tasks() {
+        // A task is followed by the tasks that stand under it, set in.
+        let rows: Vec<&store::Task> = s.board_tasks().flat_map(|task| std::iter::once(task).chain(s.subtasks(&task.id))).collect();
+        for task in rows {
             let done = task.status == "done";
             let (id, next) = (task.id.clone(), if done { "todo" } else { "done" });
             let mark = match task.status.as_str() {
@@ -2668,7 +2672,7 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
                 _ => "",
             };
             let check = el().key(format!("task-check:{}", task.id)).role("checkbox").label(format!("Done: {}", task.title)).checked(done).focusable(true)
-                .size(22.0, 22.0).ml(6.0).center().border(2.0, t.muted).fill(t.bar).focus_ring(2.0, 2.0, t.focus)
+                .size(22.0, 22.0).ml(if task.parent.is_some() { 28.0 } else { 6.0 }).center().border(2.0, t.muted).fill(t.bar).focus_ring(2.0, 2.0, t.focus)
                 .child(text(mark).font(t.body).color(t.title))
                 .on_press(move |s: &mut State| s.set_status(Kind::Task, &id, next));
             let mut body = main(&task.id, &task.title, done);
@@ -2728,13 +2732,17 @@ fn record_list(s: &State, t: &Theme, kind: Kind) -> El {
     }
     if kind == Kind::Task && !s.tags.is_empty() {
         // Narrow the board and the list to one tag; a second press shows everything again.
-        let mut chips = row().key("tag-filter").role("group").label("Show one tag").w_full().pt(8.0).gap(4.0).flex_wrap();
+        let mut chips = row().key("tag-filter").role("group").label("Show one tag").w_full().pt(8.0).gap(4.0).items_center().flex_wrap();
         for g in &s.tags {
             let (name, on) = (g.name.clone(), s.tag_filter.as_ref() == Some(&g.name));
             chips = chips.child(tag_chip(t, &g.name, g.color).key(format!("filter:{}", g.name)).role("button").label(format!("Show only {} ({} tasks)", g.name, g.tasks))
                 .checked(on).focusable(true).focus_ring(2.0, 2.0, t.focus).opacity(if on || s.tag_filter.is_none() { 1.0 } else { 0.45 })
                 .on_press(move |s: &mut State| s.set_tag_filter(Some(name.clone()))));
         }
+        chips = chips.child(el().key("tags-edit").role("button").label("Edit tags").help("Rename, recolour or delete tags").focusable(true)
+            .h(22.0).px(6.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .child(text("Edit...").font(t.small).color(t.text))
+            .on_press(|s: &mut State| s.open_tag_editor()));
         top = top.child(chips);
     }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
@@ -2822,7 +2830,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .on_edit(move |s: &mut State| draft_field(s, kind, 2))
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
         // The field keeps its width (the row wraps instead), so the date never breaks in two.
-        meta = meta.child(row().gap(11.0).items_center().child(label("Priority")).child(row_)).child(row().gap(11.0).items_center().child(label("Due")).child(in_box(t, due).w(187.0).min_w(187.0)));
+        meta = meta.child(row().gap(11.0).items_center().child(label("Priority")).child(row_)).child(row().gap(11.0).items_center().child(label("Due")).child(in_box(t, due).w(187.0).min_w(187.0))
+            .child(paper_button("due-calendar", "Calendar").help("Pick the due date from a calendar").on_press(|s: &mut State| s.open_calendar())));
         // Tags are written at once: press a tag to change its colour, x to take it off.
         let mut tags = row().key("task-tags").gap(4.0).items_center().flex_wrap().child(label("Tags"));
         for name in s.tasks.iter().find(|x| x.id == id).map(|x| x.tags.clone()).unwrap_or_default() {
@@ -2890,8 +2899,46 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .child(paper_button("link-file", "+ File").help("Attach a file: one in the project is linked, any other is copied into attachments/")
             .on_press_tx(|s: &mut State, tx| s.ask_attach(tx)))
         .child(spacer())
-        .child(paper_button("record-delete", "Delete").on_press(move |s: &mut State| s.ask_delete_record(kind)));
-    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).child(links);
+        // Delete stands apart from the quiet buttons of the row: it is the one that destroys.
+        .child(el().key("record-delete").role("button").label("Delete").focusable(true)
+            .h(27.0).px(11.0).center().fill(t.accent).border(2.0, t.ink).hover_fill(t.accent_hi).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Delete").font(t.body).color(t.paper))
+            .on_press(move |s: &mut State| s.ask_delete_record(kind)));
+    // Subtasks: one level. A task that stands under another names it and takes none itself.
+    let above = s.tasks.iter().find(|x| x.id == id).and_then(|x| x.parent.clone());
+    let subtasks = (kind == Kind::Task).then(|| match above.and_then(|p| s.tasks.iter().find(|x| x.id == p)) {
+        Some(parent) => {
+            let go = parent.id.clone();
+            row().key("subtasks").w_full().gap(8.0).items_center().child(label("Subtask of"))
+                .child(row().key("task-parent").role("link").label(format!("Open the task {}", parent.title)).focusable(true)
+                    .h(27.0).px(6.0).items_center().max_w(440.0).border(2.0, t.ink_muted).fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text(parent.title.clone()).font(t.body).color(t.ink).truncate())
+                    .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Task, go.clone()), tx)))
+        }
+        None => {
+            let mut list = col().key("subtasks").role("list").label("Subtasks").w_full().gap(4.0);
+            for sub in s.subtasks(&id) {
+                let done = sub.status == "done";
+                let (check_id, open_id, next) = (sub.id.clone(), sub.id.clone(), if done { "todo" } else { "done" });
+                list = list.child(row().w_full().gap(8.0).items_center()
+                    .child(el().key(format!("subtask-check:{}", sub.id)).role("checkbox").label(format!("Done: {}", sub.title)).checked(done).focusable(true)
+                        .size(22.0, 22.0).center().border(2.0, t.ink).fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                        .child(text(if done { "x" } else { "" }).font(t.body).color(t.ink))
+                        .on_press(move |s: &mut State| s.set_status(Kind::Task, &check_id, next)))
+                    .child(row().key(format!("subtask:{}", sub.id)).role("link").label(format!("Open the subtask {}", sub.title)).focusable(true)
+                        .shrink().min_w(0.0).h(27.0).px(6.0).items_center().hover_fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+                        .child(text(sub.title.clone()).font(t.body).color(if done { t.ink_muted } else { t.ink }).truncate())
+                        .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Task, open_id.clone()), tx)))
+                    .child(text(store::TASK_STATUSES.iter().find(|(v, _)| *v == sub.status).map_or("", |(_, n)| n)).font(t.small).color(t.ink_muted)));
+            }
+            let new_sub = boxed_input(t, &s.subtask_edit, "subtask-new", "New subtask", "+ subtask (Return)")
+                .on_edit(|s: &mut State| &mut s.subtask_edit)
+                .on_submit(|s: &mut State, _| s.add_subtask());
+            row().w_full().gap(11.0).items_start().child(el().h(27.0).center().child(label("Subtasks")))
+                .child(list.grow(1.0).w(0.0).min_w(0.0).child(in_box(t, new_sub).w(330.0).max_w(330.0)))
+        }
+    });
+    let meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted).child(meta).children(subtasks).child(links);
 
     let body = unwrapped(s, text_input(&d.body, t.body).key("record-body").label(if kind == Kind::Task { "Notes" } else { "Body" }).color(t.ink))
         .placeholder(match kind {
@@ -2907,6 +2954,128 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         .child(col().w_full().padding(22.0).pb(if s.editing { 88.0 } else { 22.0 }).child(body)));
     let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).child(edit_area(s, t, true, viewport));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+/// The calendar of the open task's due date: one month, Monday first. A press on a day puts
+/// the date into the Due field.
+fn calendar_popup(s: &State, t: &Theme) -> El {
+    let Some((year, month)) = s.calendar else { return el() };
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let (days, first) = store::month_shape(year, month);
+    let picked = s.task_draft.as_ref().map(|d| d.extra.text.trim().to_string()).unwrap_or_default();
+    let cell = 38.0;
+    let step = |key: &str, label: &str, name: &str, by: i32| el().key(key.to_string()).role("button").label(name.to_string()).help(name.to_string()).focusable(true)
+        .size(33.0, 33.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text(label.to_string()).font(t.body).color(t.ink))
+        .on_press(move |s: &mut State| s.calendar_step(by));
+    let head = row().w_full().gap(8.0).items_center()
+        .child(step("calendar-prev", "<", "The month before", -1))
+        .child(el().grow(1.0).center().child(text(format!("{} {year}", MONTHS[(month - 1) as usize])).key("calendar-month").font(t.body).color(t.ink)))
+        .child(step("calendar-next", ">", "The month after", 1));
+    let mut grid = col().key("calendar-days").role("grid").label("Days").focus_group().gap(2.0)
+        .child(row().gap(2.0).children(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].into_iter().map(|d| el().size(cell, 22.0).center().child(text(d).font(t.small).color(t.ink_muted)))));
+    let mut day = 1;
+    while day <= days {
+        let mut week = row().gap(2.0);
+        for slot in 0..7 {
+            if (day == 1 && slot < first) || day > days {
+                week = week.child(el().size(cell, 33.0));
+                continue;
+            }
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            let (here, today) = (date == picked, date == s.today);
+            week = week.child(el().key(format!("calendar-day:{date}")).role("button").label(date.clone()).focusable(true)
+                .size(cell, 33.0).center().border(2.0, if today { t.accent_hi } else if here { t.ink } else { t.paper_line })
+                .fill(if here { t.ink } else { t.paper }).hover_fill(if here { t.ink } else { t.paper_inset }).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(day.to_string()).font(t.body).color(if here { t.paper } else { t.ink }))
+                .on_press(move |s: &mut State| s.pick_due(&date)));
+            day += 1;
+        }
+        grid = grid.child(week);
+    }
+    let today = s.today.clone();
+    let foot = row().w_full().gap(8.0).items_center()
+        .child(el().key("calendar-today").role("button").label("Today").focusable(true).disabled(today.is_empty())
+            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Today").font(t.body).color(t.ink)).on_press(move |s: &mut State| s.pick_due(&today)))
+        .child(el().key("calendar-clear").role("button").label("No due date").focusable(true)
+            .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("No date").font(t.body).color(t.ink)).on_press(|s: &mut State| s.pick_due("")))
+        .child(spacer())
+        .child(el().key("calendar-close").role("button").label("Close the calendar").focusable(true)
+            .h(27.0).px(8.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Close").font(t.body).color(t.ink_muted)).on_press(|s: &mut State| s.calendar = None));
+    let panel = col().key("calendar").role("dialog").label("Due date").padding(11.0).gap(8.0).fill(t.paper).border(2.0, t.ink)
+        .focus_group().modal(true, |s: &mut State| s.calendar = None)
+        .child(head).child(grid).child(foot);
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().padding(4.0).fill(t.line).child(panel))
+}
+
+/// The tag editor: every tag of tasks and of files with its count; a tag is renamed (a name
+/// another tag has joins the two), recoloured (task tags) or deleted on the second press.
+fn tags_dialog(s: &State, t: &Theme) -> El {
+    let quiet = |key: String, label: &str, name: String| el().key(key).role("button").label(name).focusable(true)
+        .h(27.0).px(8.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+        .child(text(label.to_string()).font(t.body).color(t.text));
+    let line = |files: bool, name: &str, color: i64, count: i64| {
+        let id = format!("{}:{name}", if files { "file" } else { "task" });
+        let (paint, rename, doom) = (name.to_string(), name.to_string(), name.to_string());
+        let uses = format!("{count} {}", match (files, count == 1) {
+            (true, true) => "file",
+            (true, false) => "files",
+            (false, true) => "task",
+            (false, false) => "tasks",
+        });
+        if s.tag_rename.as_ref() == Some(&(files, name.to_string())) {
+            let field = text_input(&s.tag_rename_edit, t.body).key("tag-rename-field").label(format!("New name of {name}")).color(t.text)
+                .single_line().w_full().caret(t.accent_hi, t.focus.alpha(0.45)).autofocus()
+                .on_edit(|s: &mut State| &mut s.tag_rename_edit)
+                .on_submit(|s: &mut State, _| s.apply_tag_rename());
+            return row().key(format!("tag-row:{id}")).w_full().gap(8.0).items_center()
+                .child(el().grow(1.0).min_w(0.0).px(8.0).py(5.0).fill(t.bar).border(2.0, t.focus).child(field))
+                .child(quiet("tag-rename-ok".to_string(), "OK", "Rename (Return)".to_string()).on_press(|s: &mut State| s.apply_tag_rename()))
+                .child(quiet("tag-rename-cancel".to_string(), "Cancel", "Keep the name".to_string()).on_press(|s: &mut State| s.tag_rename = None));
+        }
+        let doomed = s.tag_doomed.as_ref() == Some(&(files, name.to_string()));
+        let mut chip = tag_chip(t, name, color).key(format!("tag-color:{id}"));
+        if !files {
+            chip = chip.role("button").label(format!("Change the colour of {name}")).help("Press to change the colour").focusable(true)
+                .focus_ring(2.0, 2.0, t.focus).on_press(move |s: &mut State| s.cycle_tag_color(&paint));
+        }
+        row().key(format!("tag-row:{id}")).w_full().gap(8.0).items_center()
+            .child(chip)
+            .child(text(uses).font(t.body).color(t.muted))
+            .child(spacer())
+            .child(quiet(format!("tag-rename:{id}"), "Rename", format!("Rename the tag {name}")).on_press(move |s: &mut State| s.start_tag_rename(files, &rename)))
+            .child(el().key(format!("tag-delete:{id}")).role("button").label(format!("Delete the tag {name}")).focusable(true)
+                .h(27.0).px(8.0).center().border(2.0, if doomed { t.accent_hi } else { t.line_dim }).fill(if doomed { t.accent_hi } else { t.bar }).focus_ring(2.0, 2.0, t.focus)
+                .child(text(if doomed { "Sure?" } else { "Delete" }).font(t.body).color(if doomed { t.bar } else { t.text }))
+                .on_press(move |s: &mut State| s.delete_tag(files, &doom)))
+    };
+    let mut list = col().w_full().gap(6.0);
+    list = list.child(text("TASK TAGS").font(t.body).color(t.title));
+    if s.tags.is_empty() {
+        list = list.child(text("No task has a tag yet.").font(t.body).color(t.muted));
+    }
+    for g in &s.tags {
+        list = list.child(line(false, &g.name, g.color, g.tasks));
+    }
+    list = list.child(el().h(11.0)).child(text("FILE TAGS").font(t.body).color(t.title));
+    if s.media_tags.is_empty() {
+        list = list.child(text("No file has a tag yet.").font(t.body).color(t.muted));
+    }
+    for (name, count) in &s.media_tags {
+        list = list.child(line(true, name, s.file_tag_color(name), *count));
+    }
+    let inner = col().w_full().padding(22.0).gap(16.0)
+        .child(text("Tags").font(t.heading).color(t.title))
+        .child(text("Renaming a tag to the name of another one joins the two. Deleting takes the tag off every task or file; the tasks and files stay.").font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(col().key("tags-scroll").w_full().max_h(396.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
+        .child(row().w_full().child(spacer()).child(button(t, "prompt-cancel", "Close", false, false).on_press(|s: &mut State| s.prompt_cancel())));
+    let dialog = col().key("prompt").role("dialog").label("Tags").w(640.0).max_w(t.window.0 - 44.0)
+        .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
 /// The dialog that picks what the open task or block links to.
@@ -2982,7 +3151,7 @@ fn document_list(s: &State, t: &Theme) -> El {
     }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0)
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
-            .child(text("DESIGN DOCUMENTS").font(t.body).color(t.title))
+            .child(text("GDD").font(t.body).color(t.title))
             .child(add))
         .child(col().key("document-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
@@ -3231,6 +3400,10 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
             }
             chips = chips.child(chip.on_press(move |s: &mut State| s.search_tag(&pick)));
         }
+        chips = chips.child(el().key("media-tags-edit").role("button").label("Edit tags").help("Rename or delete tags").focusable(true)
+            .h(22.0).px(6.0).center().border(2.0, t.ink_muted).hover_fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text("Edit...").font(t.small).color(t.ink))
+            .on_press(|s: &mut State| s.open_tag_editor()));
         header = header.child(chips);
     }
     // Stars: at least so many, or none at all. Tile size: small, middle, large.
@@ -3407,7 +3580,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
     let count = |state: document::Export| s.documents.iter().filter(|d| s.export_state(&d.id) == state).count();
     let (behind, edited, missing, never) = (count(document::Export::Behind), count(document::Export::Edited), count(document::Export::Missing), count(document::Export::Never));
     let documents = body()
-        .child(stat(t, "documents", "Documents", s.documents.len().to_string(), quiet(s.documents.len())))
+        .child(stat(t, "documents", "GDD documents", s.documents.len().to_string(), quiet(s.documents.len())))
         .child(stat(t, "stale", "With stale sections", stale.to_string(), alarm(stale)))
         .child(el().w_full().h(2.0).fill(t.line_dim))
         .child(stat(t, "export-current", "Exports current", count(document::Export::Current).to_string(), quiet(count(document::Export::Current))))
@@ -3508,7 +3681,7 @@ fn stats_panel(s: &State, t: &Theme) -> El {
                 .child(stat_card(t, "pace", "Pace", pace).grow(0.0).w_full())
                 .child(stat_card(t, "tags", "Tags", tags).grow(0.0).w_full()))
             .child(stat_card(t, "blocks", "Design blocks", blocks))
-            .child(stat_card(t, "documents", "Documents and Inbox", documents)))
+            .child(stat_card(t, "documents", "GDD and Inbox", documents)))
         .child(row().w_full().child(stat_card(t, "spending", "Generation spending", spending(s, t))))
         .children(unity)
         .child(row().w_full().gap(16.0).items_start()
@@ -3819,6 +3992,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(prompt_dialog(s, &t, prompt));
     } else if s.tree_menu.is_some() {
         root = root.child(tree_menu(s, &t, cx.window_size()));
+    } else if s.calendar.is_some() && s.tab == Tab::Tasks && s.task_draft.is_some() {
+        root = root.child(calendar_popup(s, &t));
     } else if s.settings_open {
         root = root.child(settings_dialog(s, &t));
     }

@@ -94,8 +94,6 @@ fn fixture() -> Fixture {
     // Nor the real Unity relay.
     rt.state.unity_lister = |_, _| Err("no Unity in tests".to_string());
     rt.state.unity_caller = |_, _, _, _| Err("no Unity in tests".to_string());
-    // Nor Telegram.
-    rt.state.tg_runner = |_, _| Err("no Telegram in tests".to_string());
     rt.frame(0.0);
     Fixture { tmp, rt }
 }
@@ -809,7 +807,7 @@ fn a_design_document_is_assembled_from_blocks_goes_stale_and_exports() {
     f.cmd('s');
     let enemies = f.add("Enemies");
 
-    f.click("tab:Documents");
+    f.click("tab:GDD");
     assert_eq!(f.rt.state.tab, Tab::Documents);
     f.click("document-new");
     f.enter("Game: design");
@@ -841,7 +839,7 @@ fn a_design_document_is_assembled_from_blocks_goes_stale_and_exports() {
     f.cmd('a');
     f.enter("Arrows");
     f.cmd('s');
-    f.click("tab:Documents");
+    f.click("tab:GDD");
     assert_eq!(text(&f), assembled);
     assert!(f.rt.state.documents[0].stale && f.rt.find("document-stale").is_some());
     f.click("section-update:1");
@@ -969,7 +967,7 @@ fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
     f.click("record-body");
     f.enter("WASD");
     f.cmd('s');
-    f.click("tab:Documents");
+    f.click("tab:GDD");
     f.click("document-new");
     f.enter("Game");
     f.click("document-add");
@@ -1304,7 +1302,7 @@ fn an_exported_document_shows_when_its_file_falls_behind_is_edited_or_is_gone() 
     f.click("record-body");
     f.enter("WASD");
     f.cmd('s');
-    f.click("tab:Documents");
+    f.click("tab:GDD");
     f.click("document-new");
     f.enter("GDD");
     f.click("document-add");
@@ -1326,7 +1324,7 @@ fn an_exported_document_shows_when_its_file_falls_behind_is_edited_or_is_gone() 
     f.cmd('a');
     f.enter("Arrows");
     f.cmd('s');
-    f.click("tab:Documents");
+    f.click("tab:GDD");
     assert_eq!(state(&f), Export::Current, "a stale section still assembles to the exported text");
     f.click("section-update:0");
     assert_eq!(state(&f), Export::Behind);
@@ -1343,7 +1341,7 @@ fn an_exported_document_shows_when_its_file_falls_behind_is_edited_or_is_gone() 
     fs::remove_file(f.root().join("documents/GDD.md")).unwrap();
     f.click("stats-refresh");
     assert_eq!(state(&f), Export::Missing);
-    f.click("tab:Documents");
+    f.click("tab:GDD");
     assert!(f.rt.find("document-export-state").is_some());
 }
 
@@ -1627,6 +1625,176 @@ fn a_card_is_dragged_to_another_column_and_a_plain_press_still_opens_it() {
 
     f.click(&format!("card:{wind}"));
     assert_eq!(f.rt.state.task_draft.as_ref().map(|d| d.id.clone()), Some(wind.clone()));
+}
+
+#[test]
+fn a_card_held_over_another_column_shows_where_it_lands() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    let wind = f.add("Record wind");
+    f.click("task-board");
+    let centre = |f: &Fixture, key: &str| {
+        let ([x, y, w, h], _) = f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown"));
+        (x + w / 2.0, y + h / 2.0)
+    };
+    let (from, to) = (centre(&f, &format!("card-box:{wind}")), centre(&f, "column:doing"));
+    f.rt.pointer_move(from.0, from.1);
+    f.rt.pointer_down(from.0, from.1);
+    f.rt.pointer_move(from.0 + 40.0, from.1);
+    f.rt.frame(0.0);
+    assert!(f.rt.find("card-landing").is_none(), "no ghost in the card's own column");
+    f.rt.pointer_move(to.0, to.1);
+    f.rt.frame(0.0);
+    let ([x, _, w, _], _) = f.rt.presented("card-landing").expect("the ghost stands in the column under the pointer");
+    let ([cx, _, cw, _], _) = f.rt.presented("column:doing").unwrap();
+    assert!(x >= cx && x + w <= cx + cw);
+    f.rt.pointer_up(to.0, to.1);
+    f.rt.frame(0.0);
+    assert!(f.rt.find("card-landing").is_none());
+    assert_eq!(f.rt.state.tasks[0].status, "doing");
+}
+
+#[test]
+fn a_task_takes_subtasks_one_level_deep_and_a_due_date_from_the_calendar() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    let dock = f.add("Build the dock");
+    // Subtasks are written at once and stand under the task in the list.
+    f.click("subtask-new");
+    f.enter("Model the crane");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.1);
+    f.click("subtask-new");
+    f.enter("Texture the crane");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.1);
+    assert_eq!(f.error(), None);
+    let subs: Vec<String> = f.rt.state.subtasks(&dock).map(|t| t.id.clone()).collect();
+    assert_eq!(subs.len(), 2);
+    assert!(f.rt.find(&format!("record:{}", subs[0])).is_some());
+    f.click(&format!("subtask-check:{}", subs[0]));
+    assert_eq!(f.rt.state.tasks.iter().find(|t| t.id == subs[0]).unwrap().status, "done");
+
+    // A subtask names its task and takes no subtasks itself.
+    f.click(&format!("subtask:{}", subs[1]));
+    assert_eq!(f.rt.state.task_draft.as_ref().unwrap().id, subs[1]);
+    assert!(f.rt.find("subtask-new").is_none() && f.rt.find("task-parent").is_some());
+    f.click("task-parent");
+    assert_eq!(f.rt.state.task_draft.as_ref().unwrap().id, dock);
+
+    // The calendar fills the Due field; Save writes it.
+    f.rt.update(|s, _| s.today = "2026-12-09".to_string());
+    f.click("due-calendar");
+    assert!(f.rt.find("calendar-day:2026-12-31").is_some() && f.rt.find("calendar-day:2026-12-32").is_none());
+    f.click("calendar-next");
+    assert!(f.rt.find("calendar-day:2027-01-15").is_some());
+    f.click("calendar-day:2027-01-15");
+    assert!(f.rt.state.calendar.is_none() && f.rt.find("calendar").is_none());
+    assert_eq!(f.rt.state.task_draft.as_ref().unwrap().extra.text, "2027-01-15");
+    f.click("record-save");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.db().tasks().unwrap().iter().find(|t| t.id == dock).unwrap().due_date.as_deref(), Some("2027-01-15"));
+    f.click("due-calendar");
+    assert!(f.rt.find("calendar-day:2027-01-15").is_some(), "it opens on the month of the date");
+    f.click("calendar-clear");
+    assert_eq!(f.rt.state.task_draft.as_ref().unwrap().extra.text, "");
+
+    // The board shows the task as one card with its subtasks counted.
+    f.click("record-save");
+    f.click("task-board");
+    assert!(f.rt.find(&format!("card:{dock}")).is_some() && f.rt.find(&format!("card:{}", subs[0])).is_none());
+    assert!(f.rt.find(&format!("card-subs:{dock}")).is_some());
+
+    // Deleting the task takes its subtasks along.
+    f.click(&format!("card:{dock}"));
+    f.click("record-delete");
+    f.click("prompt-delete");
+    assert!(f.db().tasks().unwrap().is_empty());
+}
+
+#[test]
+fn the_tag_editor_renames_joins_recolours_and_deletes_tags() {
+    let mut f = gallery();
+    f.click("tab:Tasks");
+    let wind = f.add("Record wind");
+    f.rt.update(|s, _| {
+        for tag in ["audio", "sound"] {
+            s.tag_edit = rune::TextEdit::new(tag);
+            s.add_tag();
+        }
+    });
+    f.rt.frame(0.1);
+    let root = f.rt.state.root.clone().unwrap();
+    {
+        let store = Store::open_existing(&root).unwrap().unwrap();
+        store.tag_file(Path::new("art/a dock.png"), "dock").unwrap();
+    }
+    f.click("task-board");
+    f.click("tags-edit");
+    assert!(f.rt.find("tag-row:task:audio").is_some() && f.rt.find("tag-row:file:dock").is_some());
+
+    // A press on a task tag changes its colour.
+    let colour = |f: &Fixture, name: &str| f.rt.state.tags.iter().find(|g| g.name == name).map(|g| g.color);
+    let before = colour(&f, "audio");
+    f.click("tag-color:task:audio");
+    assert_ne!(colour(&f, "audio"), before);
+
+    // Renaming to the name of another tag joins the two.
+    f.click("tag-rename:task:sound");
+    f.cmd('a');
+    f.enter("audio");
+    f.click("tag-rename-ok");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.rt.state.tags.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["audio"]);
+    assert_eq!(f.rt.state.tasks.iter().find(|t| t.id == wind).unwrap().tags, ["audio"]);
+
+    // A file tag gets a new name; spaces become a dash.
+    f.click("tag-rename:file:dock");
+    f.cmd('a');
+    f.enter("old dock");
+    f.click("tag-rename-ok");
+    assert_eq!(f.error(), None);
+    assert_eq!(f.db().file_tags(Path::new("art/a dock.png")).unwrap(), ["old-dock"]);
+
+    // Delete takes two presses, and the task stays.
+    f.click("tag-delete:task:audio");
+    assert_eq!(f.rt.state.tags.len(), 1);
+    f.click("tag-delete:task:audio");
+    assert!(f.rt.state.tags.is_empty() && f.rt.state.tasks.len() == 1);
+    f.click("tag-delete:file:old-dock");
+    f.click("tag-delete:file:old-dock");
+    assert!(f.db().file_tag_counts().unwrap().is_empty());
+    f.click("prompt-cancel");
+    assert!(f.rt.state.prompt.is_none());
+}
+
+#[test]
+fn the_tree_marks_files_it_cannot_show_and_the_filter_hides_them() {
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("sources/deep")).unwrap();
+    fs::write(f.root().join("sources/deep/hero.psd"), [0x38, 0x42, 0x50, 0x53, 0, 1, 0, 0]).unwrap();
+    fs::create_dir_all(f.root().join("empty")).unwrap();
+    fs::write(f.root().join("notes/layers.psd"), [0x38, 0x42, 0x50, 0x53, 0, 1, 0, 0]).unwrap();
+    fs::write(f.root().join("notes/code.xyz"), "plain text with an odd extension\n").unwrap();
+    f.rt.update(|s, _| {
+        s.set_dir_open(Path::new("notes"), true);
+        s.rebuild_rows();
+    });
+    f.rt.frame(0.1);
+    let row = |f: &Fixture, rel: &str| f.rt.state.rows.iter().find(|r| r.rel == Path::new(rel)).map(|r| r.unsupported);
+    assert_eq!(row(&f, "notes/layers.psd"), Some(true));
+    assert_eq!(row(&f, "notes/code.xyz"), Some(false));
+    assert_eq!(row(&f, "sources"), Some(false));
+    assert!(f.rt.find(&path_key("tree-unsupported", Path::new("notes/layers.psd"))).is_some());
+
+    f.click("tree-filter");
+    assert_eq!(row(&f, "notes/layers.psd"), None);
+    assert_eq!(row(&f, "sources"), None, "a folder with nothing to show goes too");
+    assert!(row(&f, "notes/code.xyz").is_some() && row(&f, "empty").is_some() && row(&f, "notes").is_some());
+    assert!(Settings::load(&f.settings()).hide_unsupported);
+    f.click("tree-filter");
+    assert!(row(&f, "notes/layers.psd").is_some() && row(&f, "sources").is_some());
+    assert!(!Settings::load(&f.settings()).hide_unsupported);
 }
 
 #[test]
@@ -2613,225 +2781,6 @@ fn a_long_confirmation_text_stays_inside_its_dialog() {
 }
 
 #[test]
-fn the_telegram_bot_is_tied_by_a_code_and_a_message_waits_in_the_inbox() {
-    use cedarhub::app::BotState;
-    use cedarhub::store::Action;
-    use cedarhub::telegram::{Call, Reply, SERVICE, Update};
-    use cedarhub::keys::Credentials;
-    use std::sync::Mutex;
-    // What the stand-in Telegram hands out next, and what CedarHub sent to it.
-    static INBOX: Mutex<Vec<Update>> = Mutex::new(Vec::new());
-    static SENT: Mutex<Vec<(i64, String)>> = Mutex::new(Vec::new());
-    static POLLS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
-    fn fake(call: &Call, keys: &Credentials) -> Result<Reply, String> {
-        if !matches!(keys.read(SERVICE), Ok(Some(_))) {
-            return Err("No bot token. Add one in Settings.".to_string());
-        }
-        match call {
-            Call::Me => Ok(Reply::Me("cedar_test_bot".to_string())),
-            Call::Updates { offset, .. } => {
-                POLLS.lock().unwrap().push(*offset);
-                // A real poll waits; the stand-in hands out what is queued, a little later.
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                Ok(Reply::Updates(std::mem::take(&mut *INBOX.lock().unwrap())))
-            }
-            Call::Send { chat, text } => {
-                SENT.lock().unwrap().push((*chat, text.clone()));
-                Ok(Reply::Sent)
-            }
-            _ => Ok(Reply::Sent),
-        }
-    }
-    let message = |id: i64, chat: i64, text: &str| Update { id, chat, private: true, from: "Marty".to_string(), text: text.to_string(), pressed: None };
-    let sent = || SENT.lock().unwrap().clone();
-    let mut f = fixture();
-    f.rt.state.tg_runner = fake;
-    f.rt.state.keys = Credentials::memory();
-
-    // Off by default; switched on with no token it says so and reads nothing.
-    let pick = |f: &mut Fixture, key: &str| {
-        let ((cx, cy), (_, y)) = (f.rt.find("settings-scroll").unwrap(), f.rt.find(key).unwrap());
-        f.rt.wheel_xy(cx, cy, 0.0, cy - y);
-        f.rt.frame(0.5);
-        f.click(key);
-    };
-    f.click("settings");
-    assert_eq!(f.rt.state.tg_state, BotState::Off);
-    pick(&mut f, "telegram-toggle");
-    f.settle("the refusal", |s| matches!(s.tg_state, BotState::Failed(_)));
-    assert!(POLLS.lock().unwrap().is_empty());
-
-    // The token goes to the credential store only, and the bot starts.
-    pick(&mut f, "telegram-token");
-    for c in "123:secret-token".chars() {
-        f.rt.key(KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() });
-    }
-    pick(&mut f, "telegram-token-save");
-    f.settle("the bot", |s| s.tg_state == BotState::On("cedar_test_bot".to_string()));
-    let settings = f.disk("../config/settings.toml");
-    assert!(settings.contains("telegram = \"on\"") && !settings.contains("secret-token"));
-    assert!(f.rt.find("telegram-code").is_some());
-
-    // A stranger and a wrong code get no answer; the code from Settings ties the chat.
-    let code = f.rt.state.tg_code.clone();
-    INBOX.lock().unwrap().extend([message(1, 666, "Fix the gate"), message(2, 666, "/start 000000x")]);
-    f.settle("the strangers", |s| s.settings.telegram_chat == 0 && POLLS.lock().unwrap().last().is_some_and(|o| *o == 3));
-    assert!(sent().is_empty() && f.rt.state.proposals.is_empty());
-    INBOX.lock().unwrap().push(message(3, 42, &format!("/start {code}")));
-    f.settle("the tie", |s| s.settings.telegram_chat == 42);
-    f.settle("the greeting", |_| SENT.lock().unwrap().len() == 1);
-    assert!(sent()[0].0 == 42 && sent()[0].1.starts_with("This chat is tied"));
-    assert!(f.disk("../config/settings.toml").contains("telegram_chat = \"42\""));
-
-    // A message is a task proposal, /block a block proposal; another chat is still passed over.
-    INBOX.lock().unwrap().extend([message(4, 42, "Fix the gate\nIt sticks at night."), message(5, 666, "Delete everything"), message(6, 42, "/block Night watch\nThe lamp burns oil.")]);
-    f.settle("the proposals", |s| s.proposals.len() == 2);
-    f.settle("the answers", |_| SENT.lock().unwrap().len() == 3);
-    let proposals: Vec<_> = f.rt.state.proposals.iter().map(|p| (p.action, p.source.clone(), p.title.clone(), p.body_md.clone())).collect();
-    assert_eq!(proposals, [
-        (Action::NewTask, "Telegram (Marty)".to_string(), "Fix the gate".to_string(), "It sticks at night.".to_string()),
-        (Action::NewBlock, "Telegram (Marty)".to_string(), "Night watch".to_string(), "The lamp burns oil.".to_string()),
-    ]);
-    assert!(sent()[1].1.contains("task proposal: Fix the gate") && sent().iter().all(|(chat, _)| *chat == 42));
-    assert!(f.rt.state.tasks.is_empty() && f.rt.state.blocks.is_empty(), "nothing is a task or a block before the Inbox");
-
-    // A proposal from outside (an MCP client) is announced once, by its source and title.
-    let store = Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
-    store.add_proposal("Claude Code", Action::NewTask, None, "Record wind", "", "").unwrap();
-    f.settle("the news", |_| SENT.lock().unwrap().len() == 4);
-    assert_eq!(sent()[3], (42, "CedarHub: new in the Inbox\nClaude Code: Record wind".to_string()));
-
-    // Untie forgets the chat; off stops the reading.
-    pick(&mut f, "telegram-unpair");
-    assert_eq!(f.rt.state.settings.telegram_chat, 0);
-    assert_ne!(f.rt.state.tg_code, code);
-    pick(&mut f, "telegram-toggle");
-    assert_eq!(f.rt.state.tg_state, BotState::Off);
-    let polls = POLLS.lock().unwrap().len();
-    INBOX.lock().unwrap().push(message(7, 42, "Late"));
-    for _ in 0..10 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        f.rt.frame(0.02);
-    }
-    assert!(POLLS.lock().unwrap().len() <= polls + 1 && f.rt.state.proposals.len() == 3 && sent().len() == 4);
-}
-
-#[test]
-fn an_mcp_request_is_asked_in_telegram_and_done_only_after_do_it() {
-    use cedarhub::ai::{Ask, KeyOp, Mode};
-    use cedarhub::app::BotState;
-    use cedarhub::remote::{Job, Press, Verb};
-    use cedarhub::telegram::{Call, Reply, SERVICE, Update};
-    use cedarhub::keys::Credentials;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static INBOX: Mutex<Vec<Update>> = Mutex::new(Vec::new());
-    // What went to the chat: the text or caption, the buttons' data, and a file's name.
-    static SENT: Mutex<Vec<(String, Vec<String>, String)>> = Mutex::new(Vec::new());
-    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
-    static DRAWN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-    fn telegram(call: &Call, _: &Credentials) -> Result<Reply, String> {
-        let data = |buttons: &[(String, String)]| buttons.iter().map(|(_, data)| data.clone()).collect::<Vec<_>>();
-        match call {
-            Call::Me => return Ok(Reply::Me("cedar_test_bot".to_string())),
-            Call::Updates { .. } => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                return Ok(Reply::Updates(std::mem::take(&mut *INBOX.lock().unwrap())));
-            }
-            Call::Send { text, .. } => SENT.lock().unwrap().push((text.clone(), Vec::new(), String::new())),
-            Call::Ask { text, buttons, .. } => SENT.lock().unwrap().push((text.clone(), data(buttons), String::new())),
-            Call::File { name, caption, buttons, bytes, .. } => {
-                assert_eq!(bytes[..], TINY_PNG);
-                SENT.lock().unwrap().push((caption.clone(), data(buttons), name.clone()));
-            }
-            Call::Pressed { .. } => {}
-        }
-        Ok(Reply::Sent)
-    }
-    fn writer(ask: &Ask, _: &Credentials) -> Result<String, String> {
-        assert!(ask.mode == Mode::Prompt && ask.text.contains("A gate at night") && ask.images.len() == 1, "{}", ask.text);
-        WRITTEN.fetch_add(1, Ordering::SeqCst);
-        Ok("A stone gate under lamps\nNegative: fog".to_string())
-    }
-    fn painter(request: &cedarhub::generate::Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
-        DRAWN.lock().unwrap().push((request.prompt.clone(), cedarhub::leonardo::COUNTS[request.leonardo.count]));
-        Ok(vec![TINY_PNG.to_vec()])
-    }
-    let sent = || SENT.lock().unwrap().clone();
-    let press = |id: i64, chat: i64, data: String| Update { id, chat, private: true, from: "Marty".to_string(), text: data, pressed: Some(format!("cb{id}")) };
-
-    let mut f = fixture();
-    fs::create_dir_all(f.root().join("art")).unwrap();
-    fs::write(f.root().join("art/gate.png"), TINY_PNG).unwrap();
-    let root = cedarhub::workspace::Root::open(&f.root()).unwrap();
-    let store = Store::create(&root).unwrap();
-    let task = store.add_task("Fix the gate").unwrap();
-    f.rt.state.keys = Credentials::memory();
-    cedarhub::ai::service_key_op(SERVICE, KeyOp::Save("123:token".to_string()), &f.rt.state.keys);
-    (f.rt.state.tg_runner, f.rt.state.ai_runner, f.rt.state.gen_runner) = (telegram, writer, painter);
-    f.rt.state.clock = || Some(("2026-12-04".to_string(), 21));
-    f.rt.update(|s, _| {
-        s.settings.telegram_chat = 42;
-        s.toggle_telegram();
-    });
-    f.settle("the bot", |s| matches!(s.tg_state, BotState::On(_)));
-
-    // A request is put to the chat with two buttons; nothing has happened yet.
-    let ask = |job: Job| store.add_request("Dictator", job.kind(), &job.args()).unwrap();
-    let moving = ask(Job::MoveTask { task: task.clone(), title: "Fix the gate".to_string(), status: "doing".to_string() });
-    f.settle("the question", |_| SENT.lock().unwrap().len() == 1);
-    assert_eq!(sent()[0], ("Dictator asks:\nMove the task \"Fix the gate\" to Doing?".to_string(), vec![format!("req:{moving}:yes"), format!("req:{moving}:no")], String::new()));
-    assert_eq!(store.tasks().unwrap()[0].status, "todo");
-    // A press from another chat does nothing; the tied chat's "Do it" moves the task.
-    INBOX.lock().unwrap().push(press(1, 666, Press::Request { id: moving.clone(), yes: true }.data()));
-    INBOX.lock().unwrap().push(press(2, 42, Press::Request { id: moving.clone(), yes: true }.data()));
-    f.settle("the move", |_| SENT.lock().unwrap().len() == 2);
-    assert_eq!((sent()[1].0.as_str(), store.tasks().unwrap()[0].status.as_str()), ("Moved \"Fix the gate\" to doing.", "doing"));
-    assert!(store.requests().unwrap().is_empty());
-
-    // A sound costs credits: the question says where the text goes, and Drop spends nothing.
-    let sound = ask(Job::Sound { description: "Wind in a pipe".to_string() });
-    f.settle("the second question", |_| SENT.lock().unwrap().len() == 3);
-    assert!(sent()[2].0.contains("Generate a sound?\nWind in a pipe") && sent()[2].0.contains("ElevenLabs"), "{}", sent()[2].0);
-    INBOX.lock().unwrap().push(press(3, 42, Press::Request { id: sound, yes: false }.data()));
-    f.settle("the drop", |_| SENT.lock().unwrap().len() == 4);
-    assert!(sent()[3].0.starts_with("Dropped") && DRAWN.lock().unwrap().is_empty() && store.requests().unwrap().is_empty());
-
-    // Concept art: the question names who writes and who draws; after Do it the prompt is
-    // written, one picture is drawn and sent with three buttons, and nothing is saved.
-    let concept = ask(Job::Concept { description: "A gate at night".to_string(), refs: vec!["art/gate.png".to_string()] });
-    f.settle("the third question", |_| SENT.lock().unwrap().len() == 5);
-    assert!(sent()[4].0.contains("LM Studio") && sent()[4].0.contains("Leonardo") && sent()[4].0.contains("art/gate.png"), "{}", sent()[4].0);
-    assert_eq!((WRITTEN.load(Ordering::SeqCst), DRAWN.lock().unwrap().len()), (0, 0));
-    INBOX.lock().unwrap().push(press(4, 42, Press::Request { id: concept.clone(), yes: true }.data()));
-    f.settle("the picture", |_| SENT.lock().unwrap().len() == 7);
-    assert_eq!(*DRAWN.lock().unwrap(), [("A stone gate under lamps".to_string(), 1)]);
-    let picture = sent()[6].clone();
-    assert_eq!((picture.0.as_str(), picture.2.as_str()), ("A stone gate under lamps", "a-stone-gate-under-lamps.png"));
-    assert_eq!(picture.1, [Verb::Save, Verb::Retry, Verb::Discard].map(|verb| Press::Result { id: concept.clone(), index: 0, verb }.data()));
-    assert!(!f.root().join("generated").exists());
-    // Save writes the file into generated/; a second press finds nothing left.
-    INBOX.lock().unwrap().push(press(5, 42, picture.1[0].clone()));
-    f.settle("the save", |_| SENT.lock().unwrap().len() == 8);
-    assert_eq!(sent()[7].0, "Saved generated/a-stone-gate-under-lamps.png");
-    assert_eq!(fs::read(f.root().join("generated/a-stone-gate-under-lamps.png")).unwrap(), TINY_PNG);
-    INBOX.lock().unwrap().push(press(6, 42, picture.1[0].clone()));
-    f.settle("the second press", |_| SENT.lock().unwrap().len() == 9);
-    assert!(sent()[8].0.starts_with("That result is gone") && WRITTEN.load(Ordering::SeqCst) == 1);
-
-    // The evening summary goes out once the clock is past the hour, once a day.
-    f.rt.update(|s, _| s.toggle_tg_summary());
-    f.settle("the summary", |_| SENT.lock().unwrap().len() == 10);
-    assert!(sent()[9].0.contains("Open tasks: 1 (doing 1)") && sent()[9].0.contains("Next:\n1. Fix the gate"), "{}", sent()[9].0);
-    for _ in 0..10 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        f.rt.frame(0.02);
-    }
-    assert_eq!(sent().len(), 10);
-    assert!(fs::read_to_string(f.settings()).unwrap().contains("telegram_summary_day = \"2026-12-04\""));
-}
-
-#[test]
 fn the_leonardo_key_is_kept_in_the_credential_store_only() {
     let mut f = fixture();
     f.rt.state.keys = Credentials::memory();
@@ -3043,8 +2992,10 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     f.click_path("notes");
     assert!(f.rt.find("game-page").is_none());
 
-    // The game's folder also shows the page. Nothing is written by opening it.
+    // So is the game's folder; the Overview row shows the page. Nothing is written by opening it.
     f.click_path("Game");
+    assert!(f.rt.find("game-page").is_none());
+    f.click("tree-overview");
     assert!(f.rt.find("game-page").is_some() && f.rt.find("game-unsaved").is_none());
     assert!(!f.root().join(".cedarhub/game.json").exists());
     assert!(f.rt.find("game-stat:open").is_some() && f.rt.find("game-next:1").is_some() && f.rt.find("game-next:3").is_none());
@@ -3084,8 +3035,12 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     // A file row puts the page away; the folder brings it back with what was saved.
     f.click_path("other.txt");
     assert!(f.rt.find("game-page").is_none());
-    f.click_path("Game");
+    f.click("tree-overview");
     assert!(f.rt.find("game-page").is_some());
+    // The file that was open comes back by its row.
+    f.click_path("other.txt");
+    assert!(f.rt.find("game-page").is_none() && f.rt.find("editor").is_some());
+    f.click("tree-overview");
     assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "Cozy survival");
 
     // A task of "Next up" opens in Tasks.
@@ -3731,18 +3686,18 @@ fn settings_manage_the_mcp_server() {
     let saved = |f: &Fixture| fs::read_to_string(f.settings()).unwrap_or_default();
     assert!(!saved(&f).contains("mcp"));
     press(&mut f, "mcp-tool:read_file");
-    press(&mut f, "mcp-tool:generate_sound");
-    assert!(saved(&f).contains("mcp_off = \"generate_sound,read_file\""), "{}", saved(&f));
+    press(&mut f, "mcp-tool:add_note");
+    assert!(saved(&f).contains("mcp_off = \"add_note,read_file\""), "{}", saved(&f));
     press(&mut f, "mcp-proposals");
     press(&mut f, "mcp-toggle");
     assert!(saved(&f).contains("mcp = \"off\"") && saved(&f).contains("mcp_proposals = \"on\""));
     // The server reads the same file.
     let policy = cedarhub::mcp::Policy::of(&Settings::load(&f.settings()));
-    assert!(policy.off && policy.propose && policy.hidden == ["generate_sound", "read_file"]);
+    assert!(policy.off && policy.propose && policy.hidden == ["add_note", "read_file"]);
     // And back.
     press(&mut f, "mcp-toggle");
     press(&mut f, "mcp-proposals");
     press(&mut f, "mcp-tool:read_file");
-    press(&mut f, "mcp-tool:generate_sound");
+    press(&mut f, "mcp-tool:add_note");
     assert!(!saved(&f).contains("mcp"), "{}", saved(&f));
 }

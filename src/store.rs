@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 6] = ["
+const MIGRATIONS: [&str; 7] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -152,8 +152,8 @@ ALTER TABLE document ADD COLUMN exported_path TEXT;
 ALTER TABLE document ADD COLUMN exported_hash TEXT;
 ALTER TABLE document ADD COLUMN exported_at TEXT;
 ", "
--- Version 6: requests an MCP client leaves for the running app (generate, move a task, export).
--- A request does nothing until the user confirms it; `state` is waiting, asked or running.
+-- Version 6: requests an MCP client left for the running app, confirmed in Telegram. The bot
+-- and those requests are gone (2026-12-09); the table stays in older databases and is not read.
 CREATE TABLE request (
     id         TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
@@ -187,6 +187,25 @@ CREATE TABLE file_comment (
     body       TEXT NOT NULL
 );
 CREATE INDEX file_comment_by_path ON file_comment (rel_path);
+", "
+-- Version 8. A build of 2026-12-06 marked a database as version 7 with `file_tag` alone, so
+-- `file_meta` and `file_comment` are made here when they are missing.
+CREATE TABLE IF NOT EXISTS file_meta (
+    rel_path    TEXT PRIMARY KEY,
+    rating      INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    prompt      TEXT NOT NULL DEFAULT '',
+    settings    TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS file_comment (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    body       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS file_comment_by_path ON file_comment (rel_path);
+-- A task can stand under one other task (its parent), which itself stands under none.
+ALTER TABLE task ADD COLUMN parent_id TEXT REFERENCES task (id) ON DELETE CASCADE;
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -361,30 +380,6 @@ pub struct FileComment {
     pub body: String,
 }
 
-pub fn local_clock() -> Option<(String, u32)> {
-    let conn = Connection::open_in_memory().ok()?;
-    conn.query_row("SELECT date('now', 'localtime'), CAST(strftime('%H', 'now', 'localtime') AS INTEGER)", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()
-}
-
-/// At most this many requests wait at once, each with arguments up to this size.
-pub const MAX_REQUESTS: usize = 20;
-pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
-
-/// Something an MCP client asks the running app to do, once the user confirms it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Request {
-    pub id: String,
-    pub created_at: String,
-    /// The client's own name; not verified.
-    pub source: String,
-    /// What to do; read by `crate::remote`.
-    pub kind: String,
-    /// The arguments as JSON.
-    pub args: String,
-    /// `waiting` (not shown to the user yet), `asked` or `running`.
-    pub state: String,
-}
-
 pub const PRIORITIES: [(i64, &str); 4] = [(0, "None"), (1, "Low"), (2, "Medium"), (3, "High")];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,6 +396,9 @@ pub struct Task {
     pub done_at: Option<String>,
     /// Tag names, in alphabetical order. Changed with [`Store::tag_task`], not by `save_task`.
     pub tags: Vec<String>,
+    /// The task this one stands under. A task with a parent has no tasks under it. Set when
+    /// the task is made ([`Store::add_subtask`]), not by `save_task`.
+    pub parent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,6 +524,22 @@ pub struct Linked {
 }
 
 /// Whether `s` is a calendar date written `YYYY-MM-DD`.
+/// The days of a month, and the weekday of its first day (0 is Monday).
+pub fn month_shape(year: i32, month: u32) -> (u32, u32) {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 31,
+    };
+    // Sakamoto's method gives 0 for Sunday.
+    let offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    let sunday_first = (y + y / 4 - y / 100 + y / 400 + offsets[(month.clamp(1, 12) - 1) as usize] + 1).rem_euclid(7);
+    (days, ((sunday_first + 6) % 7) as u32)
+}
+
 pub fn valid_date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !s.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
@@ -714,42 +728,6 @@ impl Store {
         Ok(id)
     }
 
-    /// The requests that wait for the user's word, oldest first.
-    pub fn requests(&self) -> Result<Vec<Request>> {
-        let mut q = self.conn.prepare("SELECT id, created_at, source, kind, args, state FROM request ORDER BY created_at, id")?;
-        let rows = q.query_map([], |r| Ok(Request { id: r.get(0)?, created_at: r.get(1)?, source: r.get(2)?, kind: r.get(3)?, args: r.get(4)?, state: r.get(5)? }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Stores a request for the running app. Nothing else changes: the app asks the user
-    /// before it does anything. Requests older than a day are dropped first.
-    pub fn add_request(&self, source: &str, kind: &str, args: &str) -> Result<String> {
-        if args.len() > MAX_REQUEST_BYTES {
-            return Err(StoreError::Invalid("The text is too long for a request".to_string()));
-        }
-        self.conn.execute("DELETE FROM request WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')", [])?;
-        let waiting: i64 = self.conn.query_row("SELECT count(*) FROM request", [], |r| r.get(0))?;
-        if waiting as usize >= MAX_REQUESTS {
-            return Err(StoreError::Invalid(format!("{MAX_REQUESTS} requests are waiting already; the user has to answer some first")));
-        }
-        let id = uuid::Uuid::now_v7().to_string();
-        let source: String = source.chars().filter(|c| !c.is_control()).take(80).collect();
-        self.conn.execute(&format!("INSERT INTO request (id, created_at, source, kind, args) VALUES (?1, {NOW}, ?2, ?3, ?4)"), params![id, source.trim(), kind, args])?;
-        Ok(id)
-    }
-
-    /// Marks a request as asked or running, so it is not asked twice.
-    pub fn set_request_state(&self, id: &str, state: &str) -> Result<()> {
-        self.conn.execute("UPDATE request SET state = ?2 WHERE id = ?1", params![id, state])?;
-        Ok(())
-    }
-
-    /// Removes a request: done, refused or failed.
-    pub fn drop_request(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM request WHERE id = ?1", params![id])?;
-        Ok(())
-    }
-
     /// Removes a proposal without doing what it asks.
     pub fn reject_proposal(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM proposal WHERE id = ?1", params![id])?;
@@ -793,7 +771,8 @@ impl Store {
     pub fn tasks(&self) -> Result<Vec<Task>> {
         let mut q = self.conn.prepare(
             "SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date, e.created_at, t.done_at,
-                    (SELECT group_concat(name, char(31)) FROM (SELECT g.name FROM task_tag x JOIN tag g ON g.name = x.tag WHERE x.task_id = t.id ORDER BY lower(g.name)))
+                    (SELECT group_concat(name, char(31)) FROM (SELECT g.name FROM task_tag x JOIN tag g ON g.name = x.tag WHERE x.task_id = t.id ORDER BY lower(g.name))),
+                    t.parent_id
              FROM task t JOIN entity e ON e.id = t.id
              ORDER BY t.status = 'done', t.priority DESC, e.created_at, t.id",
         )?;
@@ -809,6 +788,7 @@ impl Store {
                 created_at: r.get(6)?,
                 done_at: r.get(7)?,
                 tags: tags.map(|t| t.split('\u{1f}').map(str::to_string).collect()).unwrap_or_default(),
+                parent: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -866,11 +846,80 @@ impl Store {
         Ok(())
     }
 
+    /// Renames a task tag everywhere. A name another tag has joins the two under that tag.
+    pub fn rename_tag(&self, old: &str, new: &str) -> Result<()> {
+        let new = new.trim().trim_start_matches('#').trim();
+        if new.is_empty() || new.chars().count() > MAX_TAG_CHARS || new.chars().any(|c| c.is_control() || c == ',') {
+            return Err(StoreError::Invalid(format!("A tag is 1 to {MAX_TAG_CHARS} characters, without commas")));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if new.to_lowercase() == old.to_lowercase() {
+            // Only the spelling changes.
+            self.conn.execute("UPDATE tag SET name = ?2 WHERE name = ?1", params![old, new])?;
+        } else if let Some(other) = self.conn.query_row("SELECT name FROM tag WHERE name = ?1", params![new], |r| r.get::<_, String>(0)).optional()? {
+            self.conn.execute("INSERT OR IGNORE INTO task_tag (task_id, tag) SELECT task_id, ?2 FROM task_tag WHERE tag = ?1", params![old, other])?;
+            self.conn.execute("DELETE FROM tag WHERE name = ?1", params![old])?;
+        } else {
+            self.conn.execute("UPDATE tag SET name = ?2 WHERE name = ?1", params![old, new])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes a task tag off every task and forgets it.
+    pub fn delete_tag(&self, name: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM tag WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
+    /// Renames a file tag on every file. A name another tag has joins the two.
+    pub fn rename_file_tag(&self, old: &str, new: &str) -> Result<()> {
+        let new = new.trim().trim_start_matches('#').trim();
+        if new.is_empty() || new.chars().count() > MAX_TAG_CHARS || new.chars().any(|c| c.is_control() || c == ',' || c.is_whitespace()) {
+            return Err(StoreError::Invalid(format!("A file tag is 1 to {MAX_TAG_CHARS} characters, without commas and spaces")));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if new.to_lowercase() == old.to_lowercase() {
+            self.conn.execute("UPDATE file_tag SET tag = ?2 WHERE tag = ?1", params![old, new])?;
+        } else {
+            // The other tag keeps its spelling.
+            let known: Option<String> = self.conn.query_row("SELECT tag FROM file_tag WHERE tag = ?1 LIMIT 1", params![new], |r| r.get(0)).optional()?;
+            self.conn.execute("UPDATE OR IGNORE file_tag SET tag = ?2 WHERE tag = ?1", params![old, known.as_deref().unwrap_or(new)])?;
+            // What is left carried both tags already.
+            self.conn.execute("DELETE FROM file_tag WHERE tag = ?1", params![old])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes a file tag off every file.
+    pub fn delete_file_tag(&self, name: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM file_tag WHERE tag = ?1", params![name])?;
+        Ok(())
+    }
+
     pub fn add_task(&self, title: &str) -> Result<String> {
         let title = check_title(title)?;
         let tx = self.conn.unchecked_transaction()?;
         let id = self.new_entity(Kind::Task)?;
         self.conn.execute("INSERT INTO task (id, title) VALUES (?1, ?2)", params![id, title])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Adds a task under the task `parent`. Only one level: a task that stands under another
+    /// takes none under itself.
+    pub fn add_subtask(&self, parent: &str, title: &str) -> Result<String> {
+        let title = check_title(title)?;
+        let above: Option<Option<String>> = self.conn.query_row("SELECT parent_id FROM task WHERE id = ?1", params![parent], |r| r.get(0)).optional()?;
+        match above {
+            None => return Err(StoreError::Invalid("The task to add under is gone".to_string())),
+            Some(Some(_)) => return Err(StoreError::Invalid("A subtask cannot have subtasks of its own".to_string())),
+            Some(None) => {}
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.new_entity(Kind::Task)?;
+        self.conn.execute("INSERT INTO task (id, title, parent_id) VALUES (?1, ?2, ?3)", params![id, title, parent])?;
         tx.commit()?;
         Ok(id)
     }
@@ -1420,6 +1469,82 @@ mod tests {
         assert_eq!((t.status.as_str(), t.done_at, t.tags), ("backlog", None, vec!["art".to_string()]));
         s.delete(&a).unwrap();
         assert!(s.tags().unwrap().iter().all(|g| g.tasks == 0));
+    }
+
+    #[test]
+    fn a_version_7_database_without_the_media_tables_gets_them() {
+        // What a build of 2026-12-06 left: version 7 with the tags alone.
+        let conn = Connection::open_in_memory().unwrap();
+        let tags_only = MIGRATIONS[5].split("-- What the user says").next().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} {} {tags_only} PRAGMA user_version = 7;", MIGRATIONS[..5].concat())).unwrap();
+        conn.execute("INSERT INTO file_tag (rel_path, tag) VALUES ('art/russell.glb', 'hero')", []).unwrap();
+        let s = Store::init(conn).unwrap();
+        let rel = Path::new("art/russell.glb");
+        s.set_file_rating(rel, 2).unwrap();
+        s.add_file_comment(rel, "Good").unwrap();
+        assert_eq!(s.file_meta(rel).unwrap().rating, 2);
+        assert_eq!(s.file_tags(rel).unwrap(), ["hero"]);
+        // A database that had them keeps what they held.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} {} PRAGMA user_version = 7;", MIGRATIONS[..6].concat())).unwrap();
+        conn.execute("INSERT INTO file_meta (rel_path, rating) VALUES ('a.png', 3)", []).unwrap();
+        assert_eq!(Store::init(conn).unwrap().file_meta(Path::new("a.png")).unwrap().rating, 3);
+    }
+
+    #[test]
+    fn tags_are_renamed_joined_and_deleted() {
+        let s = Store::in_memory().unwrap();
+        let (a, b) = (s.add_task("A").unwrap(), s.add_task("B").unwrap());
+        s.tag_task(&a, "audio").unwrap();
+        s.tag_task(&b, "sound").unwrap();
+        s.tag_task(&b, "art").unwrap();
+        s.rename_tag("audio", "Audio").unwrap();
+        assert!(s.tags().unwrap().iter().any(|g| g.name == "Audio" && g.tasks == 1));
+        s.rename_tag("sound", "audio").unwrap();
+        let tags = s.tags().unwrap();
+        assert_eq!(tags.iter().map(|g| (g.name.as_str(), g.tasks)).collect::<Vec<_>>(), [("art", 1), ("Audio", 2)]);
+        assert!(s.rename_tag("art", "a,b").is_err());
+        s.delete_tag("art").unwrap();
+        assert_eq!(s.tasks().unwrap().iter().find(|t| t.id == b).unwrap().tags, ["Audio"]);
+
+        let (x, y) = (Path::new("a.png"), Path::new("b.png"));
+        s.tag_file(x, "dock").unwrap();
+        s.tag_file(y, "dock").unwrap();
+        s.tag_file(y, "harbour").unwrap();
+        s.rename_file_tag("dock", "Dock").unwrap();
+        assert_eq!(s.file_tags(x).unwrap(), ["Dock"]);
+        s.rename_file_tag("Dock", "harbour").unwrap();
+        assert_eq!(s.file_tag_counts().unwrap(), [("harbour".to_string(), 2)]);
+        assert!(s.rename_file_tag("harbour", "two words").is_err());
+        s.delete_file_tag("harbour").unwrap();
+        assert!(s.file_tag_counts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_month_has_its_days_and_its_first_weekday() {
+        assert_eq!(month_shape(2026, 12), (31, 1)); // 1 December 2026 is a Tuesday
+        assert_eq!(month_shape(2024, 2), (29, 3)); // 1 February 2024 is a Thursday
+        assert_eq!(month_shape(2026, 2), (28, 6)); // 1 February 2026 is a Sunday
+        assert_eq!(month_shape(2027, 1), (31, 4)); // 1 January 2027 is a Friday
+    }
+
+    #[test]
+    fn subtasks_stand_one_level_deep_and_go_with_their_task() {
+        let s = Store::in_memory().unwrap();
+        let top = s.add_task("Build the dock").unwrap();
+        let sub = s.add_subtask(&top, "Model the crane").unwrap();
+        assert!(s.add_subtask(&sub, "Too deep").is_err());
+        assert!(s.add_subtask("no-such-id", "Orphan").is_err());
+        let tasks = s.tasks().unwrap();
+        assert_eq!(tasks.iter().find(|t| t.id == sub).unwrap().parent.as_deref(), Some(top.as_str()));
+        assert_eq!(tasks.iter().find(|t| t.id == top).unwrap().parent, None);
+        // Saving a subtask keeps its place.
+        let mut t = tasks.into_iter().find(|t| t.id == sub).unwrap();
+        t.status = "done".to_string();
+        s.save_task(&t).unwrap();
+        assert_eq!(s.tasks().unwrap().iter().find(|t| t.id == sub).unwrap().parent.as_deref(), Some(top.as_str()));
+        s.delete(&top).unwrap();
+        assert!(s.tasks().unwrap().is_empty(), "subtasks go with their task");
     }
 
     #[test]

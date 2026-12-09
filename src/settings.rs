@@ -91,19 +91,13 @@ pub struct Settings {
     pub chat_open: bool,
     /// Mermaid diagrams are drawn beside the text they come from.
     pub diagrams: bool,
+    /// The project tree leaves out files CedarHub cannot show, and folders that hold only such.
+    pub hide_unsupported: bool,
     /// The command that starts the Blender MCP server.
     pub blender_mcp: String,
     /// The command that starts the Unity MCP relay; empty means the relay Unity installed.
     pub unity_mcp: String,
     /// Where the picture dialog starts: `openai` or `leonardo`.
-    /// The Telegram bot is on: CedarHub reads its messages while it runs.
-    pub telegram: bool,
-    /// The chat the bot is tied to (0: none yet). Messages from any other chat are passed over.
-    pub telegram_chat: i64,
-    /// The bot sends the day's summary to the tied chat after 20:00, once a day.
-    pub telegram_summary: bool,
-    /// The day (`YYYY-MM-DD`) the summary was last sent.
-    pub telegram_summary_day: String,
     pub image_via: String,
     /// The Leonardo model picked last, by its id; empty means the first one.
     pub leonardo_model: String,
@@ -118,7 +112,7 @@ pub struct Settings {
     pub media_tile: String,
     /// The MCP server (`cedarhub --mcp`) serves its tools. `mcp = "off"` switches it off.
     pub mcp: bool,
-    /// Proposals and requests are allowed even when the server was started without
+    /// Proposals are allowed even when the server was started without
     /// `--allow-proposals`. Off unless the user switches it on.
     pub mcp_proposals: bool,
     /// The MCP tools the user switched off: names joined by commas.
@@ -151,12 +145,9 @@ impl Default for Settings {
             lm_studio_url: LM_STUDIO_URL.to_string(),
             chat_open: false,
             diagrams: true,
+            hide_unsupported: false,
             blender_mcp: crate::blender::MCP_COMMAND.to_string(),
             unity_mcp: String::new(),
-            telegram: false,
-            telegram_chat: 0,
-            telegram_summary: false,
-            telegram_summary_day: String::new(),
             image_via: String::new(),
             leonardo_model: String::new(),
             gen_style: String::new(),
@@ -235,10 +226,7 @@ impl Settings {
                 "ai_provider" => s.ai_provider = Provider::parse(&value).unwrap_or_default(),
                 "ai_chat" => s.chat_open = value == "on",
                 "diagrams" => s.diagrams = value != "off",
-                "telegram" => s.telegram = value == "on",
-                "telegram_chat" => s.telegram_chat = value.trim().parse().unwrap_or(0),
-                "telegram_summary" => s.telegram_summary = value == "on",
-                "telegram_summary_day" => s.telegram_summary_day = value.trim().chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect(),
+                "hide_unsupported" => s.hide_unsupported = value == "on",
                 "blender_mcp" if !value.trim().is_empty() => s.blender_mcp = value.trim().to_string(),
                 "unity_mcp" => s.unity_mcp = value.trim().to_string(),
                 "image_via" => s.image_via = crate::generate::Via::from_id(value.trim()).filter(|via| *via != Default::default()).map(|via| via.id().to_string()).unwrap_or_default(),
@@ -283,7 +271,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -352,17 +340,8 @@ impl Settings {
         if !self.mcp_off.is_empty() {
             lines.push(format!("mcp_off = {}", quote(&self.mcp_off)));
         }
-        if self.telegram {
-            lines.push("telegram = \"on\"".to_string());
-        }
-        if self.telegram_summary {
-            lines.push("telegram_summary = \"on\"".to_string());
-        }
-        if !self.telegram_summary_day.is_empty() {
-            lines.push(format!("telegram_summary_day = {}", quote(&self.telegram_summary_day)));
-        }
-        if self.telegram_chat != 0 {
-            lines.push(format!("telegram_chat = \"{}\"", self.telegram_chat));
+        if self.hide_unsupported {
+            lines.push("hide_unsupported = \"on\"".to_string());
         }
         if !self.diagrams {
             lines.push("diagrams = \"off\"".to_string());

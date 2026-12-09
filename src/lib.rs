@@ -28,8 +28,6 @@ pub mod presets;
 pub mod stats;
 pub mod unity;
 pub mod store;
-pub mod remote;
-pub mod telegram;
 pub mod ui;
 pub mod workspace;
 
@@ -289,16 +287,29 @@ pub fn build() -> App<State> {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);
             }),
-            // The game's page: the first game folder of `<folder>`, as a press on it shows it.
+            // The project's overview, as a press on its row of the tree shows it.
             ("game", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Files);
-                if let Some(dir) = s.game_dirs.first().cloned() {
-                    s.selected = Some(dir);
-                    s.open_game_page();
-                }
+                s.selected = None;
+                s.open_game_page();
             }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
+            // An open task with two subtasks and the calendar of its due date; `tags` the tag editor.
+            ("calendar", |s| {
+                records_scene(s, app::Tab::Tasks);
+                if s.task_draft.as_ref().is_some_and(|d| s.subtasks(&d.id).next().is_none()) {
+                    for title in ["Find a windy day", "Cut the takes"] {
+                        s.subtask_edit = rune::TextEdit::new(title);
+                        s.add_subtask();
+                    }
+                }
+                s.open_calendar();
+            }),
+            ("tags", |s| {
+                records_scene(s, app::Tab::Tasks);
+                s.open_tag_editor();
+            }),
             ("board", |s| {
                 records_scene(s, app::Tab::Tasks);
                 if s.tags.is_empty() {

@@ -17,12 +17,11 @@ const ACCOUNT: &str = "CedarHub";
 
 /// The entries older versions kept, one per key. They are read once, when there is no vault
 /// yet, and are left as they are afterwards.
-pub const LEGACY: [&str; 5] = [
+pub const LEGACY: [&str; 4] = [
     "app.cedarhub.openai.api-key",
     "app.cedarhub.anthropic.api-key",
     crate::leonardo::SERVICE,
     crate::generate::ELEVENLABS_SERVICE,
-    crate::telegram::SERVICE,
 ];
 
 /// One stored key.
@@ -164,7 +163,7 @@ mod tests {
     fn old_entries_move_into_the_vault_once() {
         let store = Store::memory();
         store.write(LEGACY[1], "api-key", b"sk-ant-old").unwrap();
-        store.write(LEGACY[4], "api-key", b"123:token").unwrap();
+        store.write(LEGACY[3], "api-key", b"el-old").unwrap();
         let keys = Credentials::over(store.clone());
         assert_eq!(keys.read(LEGACY[1]).unwrap().unwrap().secret(), b"sk-ant-old");
         assert!(store.read(VAULT).unwrap().is_some());
@@ -176,7 +175,7 @@ mod tests {
         keys.delete(LEGACY[1]).unwrap();
         assert!(store.read(LEGACY[1]).unwrap().is_none());
         assert!(keys.read(LEGACY[1]).unwrap().is_none());
-        assert_eq!(keys.read(LEGACY[4]).unwrap().unwrap().secret(), b"123:token");
+        assert_eq!(keys.read(LEGACY[3]).unwrap().unwrap().secret(), b"el-old");
     }
 
     #[test]
