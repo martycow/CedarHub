@@ -141,8 +141,8 @@ fn records_scene(s: &mut State, tab: app::Tab) {
     }
 }
 
-/// Commits for the pictures of the dev log.
-#[cfg(debug_assertions)]
+/// Commits for the pictures of the dev log. Compiled in every build, like the scenes that
+/// use it: a debug-only gate here broke the release build.
 fn sample_commits() -> Vec<gitlog::Commit> {
     gitlog::parse("a41c9e2\u{1f}2026-12-09 18:40\u{1f}Dana\u{1f}Gate collider follows the hinge #1\u{1f}\u{1e}7be0d15\u{1f}2026-12-09 15:12\u{1f}Dana\u{1f}Relay tower: first blockout #2\u{1f}\u{1e}c03f7aa\u{1f}2026-12-09 11:05\u{1f}Dana\u{1f}Lamp oil drains while the keeper walks\u{1f}\u{1e}")
 }

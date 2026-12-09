@@ -26,6 +26,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 | `CEDARHUB_BLENDER_SAMPLE=<model> cargo test real_blender -- --ignored --nocapture` | Converts one `.blend` / `.fbx` with the installed Blender and reads the result | passed with Blender 5.3.0 on a `.blend` and an `.fbx` |
 | `cargo test real_update_check -- --ignored --nocapture` | Fetches from the remote of this checkout and counts the commits the build does not have | answered `behind: 0` on 2026-12-05 |
 | `cargo clippy --all-targets` | Lints | no warnings |
+| `cargo build --release` | The build the app and its updates use; run before every commit | passes (0.8.1, 2026-12-09; 0.8.0 failed here with E0425) |
 | `scripts/make-app.sh` | Release build wrapped as `dist/CedarHub.app` (inside the repository) | bundle built, signature and `Info.plist` valid, 42 MB |
 | `scripts/make-signing-identity.sh` | Once: makes the self-signed identity "CedarHub Local Signing" in the login keychain, which `make-app.sh` then signs with | not run (it writes to the login keychain, so the user runs it); the same commands were run against a throwaway keychain, and two different bundles signed with that identity got one and the same designated requirement |
 | `scripts/install-app.sh` | The same, then installs or replaces `/Applications/CedarHub.app` (`--pull` first takes the newest commits; a folder argument installs elsewhere) | not run yet (it writes outside the repository, so the user runs it) |
