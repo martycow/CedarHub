@@ -1,8 +1,15 @@
 # CedarHub
 
-A desktop tool for one or two people who are making the game **Cedar Station**. It keeps the project's files, design texts, tasks and generated media in one window, drawn in the manner of a 16-bit console game.
+## AI Usage Disclaimer
 
-CedarHub is not the game. Cedar Station is a separate Unity project; CedarHub opens its folder and, apart from a few confirmed actions, only reads it.
+```PlainText
+CedarHub was created using Claude Code. Even though it was made by AI and has AI pictures/sounds/models generators, the author urges you NOT to use AI-generated art in final
+version of the game. The purpose of AI art generators are only for CONCEPTING!
+```
+
+## What it is
+
+A desktop tool for people who make video games. It keeps the project's files, design texts, tasks and generated media in one window, drawn in the manner of a 16-bit console game.
 
 ![A Markdown file in the editor, with the AI buttons above the text](docs/screenshots/editor.png)
 
