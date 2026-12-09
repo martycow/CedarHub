@@ -318,7 +318,7 @@ impl From<std::io::Error> for StoreError {
 
 type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Task,
     Block,
@@ -1317,6 +1317,15 @@ impl Store {
     pub fn unlink(&self, a: &str, b: &str) -> Result<()> {
         self.conn.execute("DELETE FROM link WHERE (from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1)", params![a, b])?;
         Ok(())
+    }
+
+    /// Every link between tasks, blocks, documents and files, as the two titles (a file by its
+    /// path), for the link graph.
+    pub fn link_titles(&self) -> Result<Vec<(String, String)>> {
+        let name = |side: &str| format!("(SELECT coalesce(b.title, t.title, f.rel_path, d.title) FROM entity e LEFT JOIN block b ON b.id = e.id LEFT JOIN task t ON t.id = e.id LEFT JOIN file_ref f ON f.id = e.id LEFT JOIN document d ON d.id = e.id WHERE e.id = l.{side})");
+        let mut q = self.conn.prepare(&format!("SELECT {}, {} FROM link l ORDER BY l.created_at, l.from_id, l.to_id", name("from_id"), name("to_id")))?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter_map(|(a, b)| Some((a?, b?))).collect())
     }
 
     /// Everything linked to `id`, by kind, then title.

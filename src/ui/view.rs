@@ -97,6 +97,11 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(divider(t.line_dim, 22.0))
         .child(project)
         .child(spacer())
+        .child(row().key("palette-open").role("button").label("Search and commands").help("Find a file, a task, a block, a tag or a command (Cmd+K)").focusable(true)
+            .h(33.0).px(11.0).gap(11.0).items_center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .child(text("Search").font(t.body).color(t.text))
+            .child(text(if cfg!(target_os = "macos") { "Cmd+K" } else { "Ctrl+K" }).font(t.small).color(t.muted))
+            .on_press(|s: &mut State| s.ask_palette(false)))
         .children(update)
         .children(unity)
         .child(el().key("chat-toggle").role("button").label("AI chat").focusable(true).checked(s.settings.chat_open)
@@ -943,7 +948,8 @@ fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
         Some(pane) => row().w_full().grow(1.0).min_h(0.0).child(col().w(0.0).grow(1.0).min_w(0.0).h_full().child(edit_area(s, t, tools, viewport))).child(pane),
         None => edit_area(s, t, tools, viewport),
     };
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(ai_row).child(area);
+    let wiki = wiki_row(s, t);
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(ai_row).children(wiki).child(area);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
@@ -1045,7 +1051,9 @@ fn format_bar(t: &Theme) -> El {
     // A picture: one of the project's, or a new one from the disk.
     bar = bar.child(divider(t.line_dim, 22.0))
         .child(small_button(t, "format:image".to_string(), "Img", "Insert a picture: one of the project's, or a new one from the disk").keyboard_focus_only()
-            .on_press(|s: &mut State| s.ask_picture()));
+            .on_press(|s: &mut State| s.ask_picture()))
+        .child(small_button(t, "format:wiki".to_string(), "[[ ]]", "Insert a link to a block, a task, a document or a file (Cmd+Shift+K)").keyboard_focus_only()
+            .on_press(|s: &mut State| s.ask_palette(true)));
     bar
 }
 
@@ -1330,6 +1338,113 @@ fn picture_dialog(s: &State, t: &Theme) -> El {
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
 
+/// The palette (Cmd+K): one field, and under it the commands and what the project holds for
+/// the words typed. Up and Down move the mark, Return does the marked line.
+fn palette_dialog(s: &State, t: &Theme) -> El {
+    let found = s.palette_results();
+    let at = s.palette_at.min(found.len().saturating_sub(1));
+    let mut list = col().key("palette-list").role("listbox").label("Results").w_full().gap(2.0);
+    for (i, item) in found.iter().enumerate() {
+        let on = i == at;
+        let mut line = row().key(format!("palette:{i}")).role("option").label(format!("{}: {}", item.kind, item.title)).checked(on)
+            .w_full().min_h(33.0).px(8.0).py(4.0).gap(11.0).items_center()
+            .fill(if on { t.selected } else { t.panel }).border(2.0, if on { t.accent_hi } else { t.panel }).hover_fill(t.selected)
+            .child(el().w(55.0).child(text(item.kind.to_uppercase()).font(t.small).color(if item.kind == "do" || item.kind == "go" { t.accent_hi } else { t.muted })))
+            .child(text(item.title.clone()).font(t.body).color(t.text).max_w(330.0).truncate());
+        if !item.line.is_empty() {
+            line = line.child(text(item.line.clone()).font(t.small).color(t.muted).w(0.0).grow(1.0).min_w(0.0).truncate());
+        }
+        list = list.child(line.on_press_tx(move |s: &mut State, tx| s.palette_run(i, tx)));
+    }
+    if found.is_empty() {
+        list = list.child(text("Nothing in the project goes by these words or holds them.").key("palette-none").font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    let (title, hint) = if s.palette_insert {
+        ("Insert a link", "a block, a task, a document or a file")
+    } else {
+        ("Search and commands", "a command, a file, a task, a block, a tag, or words of a text")
+    };
+    let field = boxed_input(t, &s.palette_query, "palette-input", title, hint).autofocus()
+        .on_edit(|s: &mut State| { s.palette_at = 0; &mut s.palette_query })
+        .on_submit(|s: &mut State, tx| { let at = s.palette_at; s.palette_run(at, tx) });
+    let inner = col().w_full().padding(16.0).gap(11.0)
+        .child(row().w_full().items_center().child(text(title).font(t.heading).color(t.title)).child(spacer())
+            .child(text(if s.palette_insert { "Return puts [[name]] at the caret" } else { "Up / Down, Return, Esc" }).font(t.small).color(t.muted)))
+        .child(in_box(t, field).w_full())
+        .child(list);
+    let dialog = col().key("prompt").role("dialog").label(title).w(770.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).child(col().w_full().pt(66.0).items_center().child(dialog))
+}
+
+/// The link graph: every `[[...]]` link of the texts and every link made by hand, drawn as
+/// one diagram.
+fn graph_dialog(s: &State, t: &Theme) -> El {
+    let (source, count) = s.link_graph();
+    let mut style = rune_mermaid::DiagramStyle::neutral(false).min_scale(0.5);
+    (style.text, style.muted, style.line) = (t.ink, t.ink_muted, t.ink);
+    (style.surface, style.surface_border) = (t.paper, t.paper);
+    (style.node_fill, style.node_border, style.cluster_fill) = (t.paper_inset, t.ink, t.paper_line);
+    (style.font, style.max_width) = (t.body, 1400.0);
+    let drawn = if count == 0 {
+        text("Nothing is linked yet. Write [[the name of a block, task, document or file]] in a text and save it, or use \"+ Link\" on a task or a block.").key("graph-none").font(t.body).color(t.ink_muted).w_full().wrap_anywhere()
+    } else {
+        match rune_mermaid::try_render(&source, &style) {
+            Ok(drawn) => col().key("graph").role("img").label(format!("Link graph, {count} links")).child(drawn),
+            Err(e) => text(format!("The graph cannot be drawn: {e}")).key("graph-error").font(t.body).color(t.accent).w_full().wrap_anywhere(),
+        }
+    };
+    let inner = col().w_full().padding(22.0).gap(11.0)
+        .child(row().w_full().items_center().child(text("Link graph").font(t.heading).color(t.title)).child(spacer())
+            .child(text(format!("{count} links{}", if count == 80 { " (the first 80)" } else { "" })).font(t.small).color(t.muted)))
+        .child(col().key("graph-scroll").w_full().h((t.window.1 - 242.0).clamp(220.0, 620.0)).padding(11.0).fill(t.paper).border(2.0, t.ink_muted)
+            .scroll_xy().child(drawn).scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal()))
+        .child(row().w_full().child(spacer()).child(button(t, "prompt-cancel", "Close", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())));
+    let dialog = col().key("prompt").role("dialog").label("Link graph").w(1100.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// The `[[...]]` links of the text on screen and the texts that link to it. `None` when
+/// there are neither.
+fn wiki_row(s: &State, t: &Theme) -> Option<El> {
+    let (out, back) = (s.links_here(), s.backlinks_here());
+    if out.is_empty() && back.is_empty() {
+        return None;
+    }
+    let chip = |key: String, name: String, to: Option<crate::find::Ref>| {
+        let known = to.is_some();
+        let chip = row().key(key).role("link").label(if known { format!("Open {name}") } else { format!("Nothing is called {name}") }).focusable(known)
+            .h(27.0).px(6.0).items_center().max_w(275.0).border(2.0, if known { t.ink_muted } else { t.paper_line }).fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
+            .child(text(if known { name } else { format!("{name} ?") }).font(t.body).color(if known { t.ink } else { t.ink_muted }).truncate());
+        match to {
+            Some(to) => chip.hover_border(t.accent_hi).on_press_tx(move |s: &mut State, tx| s.go(&to, tx)),
+            None => chip.help("Nothing in the project goes by this name yet"),
+        }
+    };
+    let label = |name: &str| text(name.to_string()).font(t.small).color(t.ink_muted);
+    let mut line = row().key("wiki").w_full().py(8.0).gap(8.0).items_center().flex_wrap();
+    if !out.is_empty() {
+        line = line.child(label("LINKS TO"));
+        for (i, (name, to)) in out.into_iter().take(12).enumerate() {
+            line = line.child(chip(format!("wiki-to:{i}"), name, to));
+        }
+    }
+    if !back.is_empty() {
+        line = line.child(label("LINKED FROM"));
+        for (i, from) in back.into_iter().take(12).enumerate() {
+            if let Some(name) = s.ref_title(&from) {
+                line = line.child(chip(format!("wiki-from:{i}"), name, Some(from)));
+            }
+        }
+    }
+    let line = line.border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted);
+    Some(el().w_full().px(22.0).child(line.child(spacer()).child(el().key("wiki-graph").role("button").label("Link graph").focusable(true).h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+        .child(text("Graph").font(t.body).color(t.ink)).on_press(|s: &mut State| s.ask_graph()))))
+}
+
 fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if let Prompt::Name(op) = prompt {
         return name_dialog(s, t, op);
@@ -1342,6 +1457,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     if *prompt == Prompt::Picture {
         return picture_dialog(s, t);
+    }
+    if *prompt == Prompt::Palette {
+        return palette_dialog(s, t);
+    }
+    if *prompt == Prompt::Graph {
+        return graph_dialog(s, t);
     }
     if *prompt == Prompt::History {
         return history_dialog(s, t);
@@ -1369,7 +1490,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -3084,7 +3205,8 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
     let viewport = scroll_text(s, t, col().key(format!("record-scroll:{}", d.id)).w_full().grow(1.0).min_h(0.0)
         .child(col().w_full().padding(22.0).pb(if s.editing { 88.0 } else { 22.0 }).child(body)));
     let ai = ai_row(s, t).map(|row| row.mx(22.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).children(ai).child(edit_area(s, t, true, viewport));
+    let wiki = wiki_row(s, t);
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).child(meta).children(ai).children(wiki).child(edit_area(s, t, true, viewport));
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
 }
 
@@ -4135,8 +4257,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 /// Window-wide shortcuts: Cmd+S saves, Cmd+O chooses the project folder, and Cmd+B / Cmd+I
 /// make the selection of a Markdown document bold / italic, Cmd+Z / Cmd+Shift+Z undo / redo.
 pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.prompt == Some(Prompt::Palette) && !ev.mods.alt && !ev.mods.cmd && matches!(ev.key, Key::Up | Key::Down) {
+        s.palette_step(if ev.key == Key::Up { -1 } else { 1 });
+        return true;
+    }
     if s.prompt.is_some() || ev.mods.alt {
         return false;
+    }
+    if ev.is_command('k') && !s.settings_open {
+        // Cmd+K finds and does; Cmd+Shift+K puts a [[...]] link into the text.
+        s.ask_palette(ev.mods.shift);
+        return true;
     }
     // Undo and redo reach the document even when the focus is on the tree or a button. In
     // Tasks and Blocks the focused field undoes its own text.

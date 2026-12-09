@@ -21,7 +21,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 |---|---|---|
 | `cargo run` | Opens the window on the left half of the screen (full height of the work area) with the last project folder | starts, window stays up |
 | `cargo run -- <folder>` | Opens `<folder>` as the project root | works |
-| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 189 passed, 3 ignored |
+| `cargo test` | Unit tests + headless acceptance tests on a temp fixture | 194 passed, 3 ignored |
 | `cargo test real_blender_mcp -- --ignored --nocapture` | Starts the Blender MCP server and asks for the add-on status (read-only) | not run yet |
 | `CEDARHUB_BLENDER_SAMPLE=<model> cargo test real_blender -- --ignored --nocapture` | Converts one `.blend` / `.fbx` with the installed Blender and reads the result | passed with Blender 5.3.0 on a `.blend` and an `.fbx` |
 | `cargo test real_update_check -- --ignored --nocapture` | Fetches from the remote of this checkout and counts the commits the build does not have | answered `behind: 0` on 2026-12-05 |
@@ -33,7 +33,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 | `cargo run -- --mcp <folder>` | Read-only MCP server for `<folder>` on stdin / stdout, no window | answers `initialize`, `server/discover`, `tools/list`, `tools/call` |
 | `cargo run -- --mcp <folder> --allow-proposals` | The same server plus the three `propose_*` tools | a proposal from Claude Code reached the Inbox |
 | (README screenshots) | The three pictures in `docs/screenshots/` are `--snap --scale 2` pictures of the scenes `doc`, `board` and `document` on a sample folder, with the status bar (which shows the folder's path) cut off | made 2026-12-09 |
-| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`; `model` opens the first 3D model of `<folder>`, `media` its gallery and `game` the game's page; `generate` opens the Generate tab on a Leonardo picture, `generated` the first saved picture inside Generate, `cards` the same form with a card its brief names, `waiting` the same tab with a generation in work, and `confirm` a confirmation with a long text; `tasks`, `board`, `calendar` (an open task with subtasks and the due date's calendar), `picker` (an open task with the tag picker), `picture` (the picture picker over the open file), `tags` (the tag editor), `stats`, `chat`, `blocks`, `presets`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
+| `cargo run -- --snap out.png --scale 2 --scene dirty <folder>` | Headless PNG (scenes: `doc`, `dirty`, `prompt`, `settings`, `rename`, `image`, `table`, `palette`, `graph`; `model` opens the first 3D model of `<folder>`, `media` its gallery and `game` the game's page; `generate` opens the Generate tab on a Leonardo picture, `generated` the first saved picture inside Generate, `cards` the same form with a card its brief names, `waiting` the same tab with a generation in work, and `confirm` a confirmation with a long text; `tasks`, `board`, `calendar` (an open task with subtasks and the due date's calendar), `picker` (an open task with the tag picker), `picture` (the picture picker over the open file), `tags` (the tag editor), `stats`, `chat`, `blocks`, `presets`, `history`, `document`, `ai` and `inbox` write sample records into `<folder>` when it has none) | works |
 
 ## The macOS app and its updates
 
@@ -46,7 +46,7 @@ Needs Rust via rustup; `rust-toolchain.toml` pins 1.99.1. Verified on macOS arm6
 - **Limits:** The headless `--snap` scenes exist only in debug builds (`cargo run`), not in the app. `scripts/make-icon.py` redraws `assets/icon/CedarHub.icns` when the icon changes.
 - Verified on macOS arm64, 2026-12-04: the bundle is built, its signature and `Info.plist` are valid, the binary inside starts and stays up, and it answers MCP `initialize` and `tools/list`. Not verified: the install into `/Applications` and a start from Finder.
 
-Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
+Keys: `Cmd+K` search and commands, `Cmd+Shift+K` insert a link, `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` delete the focused tree row, `Cmd+Z` / `Cmd+Shift+Z` undo / redo, `Cmd+B` / `Cmd+I` bold / italic and `Cmd+Shift+F` Beautify (Markdown), arrows / Return in the tree, Left / Right on the focused tree grip, `Tab` between controls.
 
 ## How Stage 1 behaves
 
@@ -81,6 +81,16 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 - **A skin of one's own (user request 2026-12-06):** the seventh chip, Custom, is the one skin the user makes. The first press copies the skin in use; then Appearance shows a field per colour (22, named by what they paint), typed as `#RRGGBB`. A valid colour shows at once; Return in a field, another skin or closing Settings stores the palette (`skin_custom` in the settings, with `skin = "custom"`). A field that is not a colour keeps the colour it had. "Start again from" replaces the palette with a built-in skin's, on the second press. Pairs of colours that stand closer than the built-in skins allow are named under the fields ("Hard to read: Text on Panel ..."); nothing is refused. The built-in skins' chips stay in their own colours, so there is always a way back. Verified by unit and acceptance tests and a headless picture.
 - **Context files (removed, user decision 2026-12-03):** Settings no longer lists `AGENTS.md` and the like, and no project file goes with an AI request on its own. An `ai_context` line of an older `settings.toml` is dropped on the next save.
 - **Pixel text:** Departure Mono (MIT, `assets/fonts/`) at 11 / 16.5 / 22 / 33 pt. Sizes are snapped so that size x window scale is a multiple of 11 px; the window scale must be an integer (macOS: 1 or 2).
+
+## Palette, search and links (user request 2026-12-09)
+
+- **Palette (`Cmd+K`, or "Search" in the top bar; `src/find.rs`):** one field over any screen. With nothing typed it lists the commands (Save, New file, New folder, Project overview, Link graph, Insert a link, Insert a picture, the three generators, Edit tags, Collapse the tree, AI chat, Settings, Choose folder) and the eight screens. Typed words narrow them and add what the project holds. Up and Down move the mark (going round at the ends), Return or a press does the line, Esc closes. At most 12 lines show.
+- **Search of the whole project:** in the same field. First what goes by the words: tasks, blocks, design documents, files (by path; any kind of file, up to 6,000) and tags of tasks and of media, five of each kind at most (three for tags). Then the texts that hold every word, best first, each with the line that matched best: the notes of tasks, the texts of blocks and the `.md` / `.txt` / `.mmd` files up to 256 KB (600 files at most). A word under three letters is looked for in names only. Plain matching, no AI, nothing leaves the computer. A hit opens the file, task, block or document; a tag opens the board or the gallery narrowed to it. Not done: jumping to the matched line, and search inside the assembled text of a design document (its blocks are found).
+- **Links `[[...]]`:** `[[name]]` in a Markdown file, the notes of a task or the text of a block names another thing: a block, a task or a design document by its title, else a file by its path or name, with or without the extension (`[[night-watch]]`, `[[design/night-watch]]`); `[[name|shown words]]` names `name`. Not case-sensitive; a block wins over a task, a task over a document, a document over a file. Nothing is stored: links are read from the texts when the project opens, on Save and when the palette opens. The text stays as typed.
+- **The links row:** over a text that has links, or that other texts link to: "LINKS TO" (as typed in the editor now; a name nothing goes by is faint with `?`) and "LINKED FROM" (the texts that name this one, as saved last). A press goes there. A design document can be linked to but has no row of its own.
+- **Inserting a link:** `[[ ]]` in the formatting bar, `Cmd+Shift+K`, or "Insert a link" in the palette: the same field lists blocks, tasks, documents and files, and a pick puts `[[name]]` at the caret as one undoable edit (a file by its name while no other file has it, else by its path). Like typing, nothing is written before Save.
+- **Link graph:** "Graph" in the links row, or "Link graph" in the palette: one diagram (drawn with `rune-mermaid`) of the `[[...]]` links and the links made with "+ Link" and "+ File", one line per pair, the first 80. Read-only: nodes cannot be pressed or moved.
+- Verified by unit tests (`src/find.rs`) and an acceptance test (palette, search hit with its line, links both ways, the graph, inserting a link) and by headless pictures. Not looked at in a real window.
 
 ## Unity project (Stage 5)
 
@@ -196,6 +206,6 @@ Keys: `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Backspace` del
 
 ## Code layout
 
-- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/media.rs`, `src/model.rs`, `src/presets.rs`, `src/unity.rs`, `src/blender.rs`, `src/generate.rs`, `src/leonardo.rs`, `src/mcp_client.rs`, `src/styles.rs`, `src/spend.rs`, `src/update.rs`, `src/game.rs`, `src/cards.rs`, `src/keys.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
+- `src/workspace.rs`, `src/settings.rs`, `src/markdown.rs`, `src/store.rs`, `src/document.rs`, `src/stats.rs`, `src/media.rs`, `src/model.rs`, `src/presets.rs`, `src/unity.rs`, `src/blender.rs`, `src/generate.rs`, `src/leonardo.rs`, `src/mcp_client.rs`, `src/styles.rs`, `src/spend.rs`, `src/update.rs`, `src/game.rs`, `src/cards.rs`, `src/keys.rs`, `src/find.rs`, `src/ai.rs`, `src/mcp.rs`: core logic, no UI.
 - `src/app.rs`: state and actions. `src/ui/`: Rune views (theme tokens, pixel icons, the Files, Media, Tasks, Blocks, GDD, Inbox and Statistics screens).
 - `tests/acceptance.rs`: acceptance tests driven through a headless Rune runtime.

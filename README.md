@@ -17,6 +17,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 ## What it does
 
 - **Files.** Browse the project folder, create, rename, move and delete files. Text is edited in place; Markdown gets a live preview (headings, tables, pictures, Mermaid diagrams) while the source stays as typed. Nothing is written before Save.
+- **Search and links.** `Cmd+K` finds any file, task, block, tag or command, and searches the texts. `[[name]]` links one text to another; each text shows what links to it, and a graph draws all links.
 - **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. Models that Blender can read are previewed through Blender.
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks.
 - **Blocks and GDD.** A design block describes one part of the game and keeps every version. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
@@ -45,7 +46,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (189 pass, 3 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (194 pass, 3 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |
@@ -55,7 +56,7 @@ The installed app can also check for new commits and update itself from Settings
 
 ## Main keys
 
-`Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Z` / `Cmd+Shift+Z` undo and redo, `Cmd+B` / `Cmd+I` bold and italic, `Cmd+Shift+F` tidy the Markdown. On Windows, Ctrl stands in for Cmd.
+`Cmd+K` search and commands, `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Z` / `Cmd+Shift+Z` undo and redo, `Cmd+B` / `Cmd+I` bold and italic, `Cmd+Shift+F` tidy the Markdown. On Windows, Ctrl stands in for Cmd.
 
 ## Not done yet
 

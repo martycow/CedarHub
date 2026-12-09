@@ -21,6 +21,7 @@ pub mod settings;
 pub mod spend;
 pub mod styles;
 pub mod update;
+pub mod find;
 pub mod media;
 pub mod model;
 pub mod paths;
@@ -318,6 +319,16 @@ pub fn build() -> App<State> {
             ("picture", |s| {
                 scene(s, false, false, false);
                 s.ask_picture();
+            }),
+            // The palette with a few words typed, and the link graph.
+            ("palette", |s| {
+                scene(s, false, false, false);
+                s.ask_palette(false);
+                s.palette_query = rune::TextEdit::new("lamp");
+            }),
+            ("graph", |s| {
+                scene(s, false, false, false);
+                s.ask_graph();
             }),
             // An open task with the tag picker shown, as after a press on the tag field.
             ("picker", |s| {

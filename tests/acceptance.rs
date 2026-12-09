@@ -3881,3 +3881,71 @@ fn settings_manage_the_mcp_server() {
     press(&mut f, "mcp-tool:add_note");
     assert!(!saved(&f).contains("mcp"), "{}", saved(&f));
 }
+
+#[test]
+fn the_palette_finds_and_does_and_links_lead_both_ways() {
+    let mut f = fixture();
+    fs::write(f.root().join("notes/watch.md"), "# Night watch\nThe keeper fills the lamp. See [[relay]] and [[Lamp oil]] and [[nowhere]].\n").unwrap();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.click("tab:Blocks");
+    let block = f.add("Lamp oil");
+    f.click("record-body");
+    f.enter("Six minutes of light. Written up in [[notes/watch]].");
+    f.cmd('s');
+    assert_eq!(f.error(), None);
+
+    // Cmd+K: with nothing typed, the commands and the screens.
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+    f.cmd('k');
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Palette));
+    assert!(f.rt.state.palette_results().iter().any(|r| r.title == "Settings") && f.rt.find("palette:0").is_some());
+    // Words find things by name, and texts by what they say, with the line that matched.
+    f.enter("keeper lamp");
+    let found = f.rt.state.palette_results();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].kind, found[0].title.as_str(), found[0].line.as_str()), ("file", "notes/watch.md", "The keeper fills the lamp. See [[relay]] and [[Lamp oil]] and [[nowhere]]."));
+    // Return goes there.
+    f.rt.key(key(Key::Enter));
+    f.rt.frame(0.0);
+    assert!(f.rt.state.prompt.is_none());
+    assert_eq!((f.rt.state.tab, f.rt.state.doc.as_ref().map(|d| d.rel.clone())), (Tab::Files, Some(PathBuf::from("notes/watch.md"))));
+
+    // The file names what it links to; a name nothing goes by is marked and leads nowhere.
+    let links = f.rt.state.links_here();
+    assert_eq!(links.iter().map(|(n, to)| (n.as_str(), to.is_some())).collect::<Vec<_>>(), [("relay", true), ("Lamp oil", true), ("nowhere", false)]);
+    assert_eq!(f.rt.state.backlinks_here(), [cedarhub::find::Ref::Record(Kind::Block, block.clone())]);
+    assert!(f.rt.find("wiki-to:2").is_some() && f.rt.find("wiki-from:0").is_some());
+    // A link leads to the block, and the block shows where it is linked from.
+    f.click("wiki-to:1");
+    assert_eq!((f.rt.state.tab, f.rt.state.block_draft.as_ref().map(|d| d.id.clone())), (Tab::Blocks, Some(block.clone())));
+    assert_eq!(f.rt.state.backlinks_here(), [cedarhub::find::Ref::File(PathBuf::from("notes/watch.md"))]);
+    f.click("wiki-from:0");
+    assert_eq!(f.rt.state.tab, Tab::Files);
+
+    // The arrows move the mark; a command is done by Return.
+    f.cmd('k');
+    f.enter("graph");
+    assert_eq!(f.rt.state.palette_results()[0].title, "Link graph");
+    f.rt.key(key(Key::Down));
+    f.rt.key(key(Key::Up));
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.palette_at, 0);
+    f.rt.key(key(Key::Enter));
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Graph));
+    let (graph, count) = f.rt.state.link_graph();
+    // The block and the file name each other: one line for the pair.
+    assert_eq!(count, 2, "{graph}");
+    assert!(graph.contains("\"Lamp oil\"") && graph.contains("\"notes/relay.md\"") && f.rt.find("graph").is_some(), "{graph}");
+    f.click("prompt-cancel");
+
+    // A link is put into the text from the same list; nothing is written before Save.
+    f.click("editor");
+    f.rt.update(|s, _| { let e = &mut s.doc.as_mut().unwrap().edit; e.set_selection(0, 0); });
+    f.click("format:wiki");
+    assert!(f.rt.state.palette_insert && f.rt.state.palette_results().iter().all(|r| r.kind != "do"));
+    f.enter("relay");
+    f.click("palette:0");
+    assert!(f.rt.state.doc.as_ref().unwrap().edit.text.starts_with("[[relay]]# Night watch"));
+    assert!(fs::read_to_string(f.root().join("notes/watch.md")).unwrap().starts_with("# Night watch"));
+}

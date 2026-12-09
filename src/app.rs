@@ -313,6 +313,10 @@ pub enum Prompt {
     SaveInto,
     /// The picker of a picture to put into the text of the editor.
     Picture,
+    /// The command palette and search of the whole project (Cmd+K).
+    Palette,
+    /// The graph of the links between texts, tasks, blocks and files.
+    Graph,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
 }
@@ -416,6 +420,70 @@ pub struct ChatTurn {
     /// What went along with the message, or who replied.
     pub note: String,
 }
+
+/// A command of the palette that is not "go to this thing".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Settings,
+    Chat,
+    NewFile,
+    NewFolder,
+    Overview,
+    Graph,
+    ChooseFolder,
+    CollapseTree,
+    TagEditor,
+    GenImage,
+    GenModel,
+    GenSound,
+    Save,
+    InsertPicture,
+    InsertLink,
+}
+
+/// The commands the palette offers: what each does, and the words it is found by.
+pub const ACTS: [(Act, &str, &str); 15] = [
+    (Act::Save, "Save", "write store cmd+s"),
+    (Act::NewFile, "New file", "create add document note"),
+    (Act::NewFolder, "New folder", "create add directory"),
+    (Act::Overview, "Project overview", "game page about dashboard"),
+    (Act::Graph, "Link graph", "links backlinks map connections"),
+    (Act::InsertLink, "Insert a link [[...]]", "wiki backlink reference"),
+    (Act::InsertPicture, "Insert a picture", "image img"),
+    (Act::GenImage, "Generate: AI image", "picture concept art leonardo openai"),
+    (Act::GenModel, "Generate: AI 3D", "model blender"),
+    (Act::GenSound, "Generate: AI sound", "audio effect elevenlabs"),
+    (Act::TagEditor, "Edit tags", "rename delete colour"),
+    (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
+    (Act::Chat, "Show or hide the AI chat", "assistant panel"),
+    (Act::Settings, "Settings", "preferences skin keys provider mcp"),
+    (Act::ChooseFolder, "Choose the project folder", "open root cmd+o"),
+];
+
+/// Where a line of the palette leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Go {
+    Tab(Tab),
+    Act(Act),
+    Ref(crate::find::Ref),
+    /// The board narrowed to one tag of tasks.
+    TaskTag(String),
+    /// The media that carry one tag.
+    MediaTag(String),
+}
+
+/// One line of the palette: what it is, its name, and for a search hit the line that matched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub go: Go,
+    pub kind: &'static str,
+    pub title: String,
+    pub line: String,
+}
+
+/// The most lines the palette shows: they fit without scrolling, so the arrow keys never
+/// leave what is in sight.
+pub const PALETTE_LINES: usize = 12;
 
 /// A text the user edits, as the AI buttons name it: they are the same set wherever text is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -736,6 +804,17 @@ pub struct State {
     pub tags: Vec<Tag>,
     pub tag_filter: Option<String>,
     pub tag_edit: TextEdit,
+    /// The project's files as read last, for the palette, the search and the `[[...]]` links;
+    /// and the links found in the texts: (from, to).
+    pub project: crate::find::Files,
+    pub wiki: Vec<(crate::find::Ref, crate::find::Ref)>,
+    /// The texts changed since the links were read.
+    links_stale: bool,
+    /// The palette: what is typed, the line the arrow keys are on, and whether a pick puts a
+    /// `[[...]]` link into the text instead of going there.
+    pub palette_query: TextEdit,
+    pub palette_at: usize,
+    pub palette_insert: bool,
     /// The picture picker: the project's pictures, newest first, what is typed to narrow
     /// them, and how many show.
     pub pictures: Vec<media::Item>,
@@ -994,6 +1073,12 @@ impl State {
             tags: Vec::new(),
             tag_filter: None,
             tag_edit: TextEdit::new(""),
+            project: Default::default(),
+            wiki: Vec::new(),
+            links_stale: true,
+            palette_query: TextEdit::new(""),
+            palette_at: 0,
+            palette_insert: false,
             pictures: Vec::new(),
             picture_query: TextEdit::new(""),
             picture_shown: PICTURE_PAGE,
@@ -1220,6 +1305,7 @@ impl State {
                     }
                 }
                 self.reload_records();
+                self.refresh_links();
             }
             Err(e) => self.error(e),
         }
@@ -1228,6 +1314,8 @@ impl State {
     /// Re-reads the visible part of the tree from disk.
     pub fn rebuild_rows(&mut self) {
         self.rows.clear();
+        // Files may have come, gone or moved.
+        self.links_stale = true;
         let Some(root) = self.root.clone() else { return };
         let mut failed = None;
         self.push_rows(&root, Path::new(""), 0, &mut failed);
@@ -1602,6 +1690,9 @@ impl State {
 
     fn load(&mut self, rel: &Path) {
         self.overview = false;
+        if self.links_stale {
+            self.refresh_links();
+        }
         let name = rel.to_string_lossy();
         if is_image(&name) {
             return self.load_image(rel);
@@ -1630,6 +1721,15 @@ impl State {
     /// Explicit Save. Returns whether the document is now saved; asks first when the file
     /// changed on disk since it was loaded.
     pub fn save(&mut self) -> bool {
+        let saved = self.save_now();
+        if saved {
+            // A saved text may name other things with `[[...]]`: the links are read again.
+            self.refresh_links();
+        }
+        saved
+    }
+
+    fn save_now(&mut self) -> bool {
         match self.tab.kind() {
             // A design document has nothing unsaved: every change to it is written at once.
             None if self.tab.immediate() => true,
@@ -3812,6 +3912,287 @@ impl State {
         });
         if done.is_some() {
             self.reload_records();
+        }
+    }
+
+    // ── The palette, the search and the `[[...]]` links ─────────────────────────────────────
+
+    /// Reads the project's files again and finds the `[[...]]` links of every text: files up
+    /// to the search limits, the notes of tasks and the texts of blocks. Only reads.
+    pub fn refresh_links(&mut self) {
+        use crate::find::{self, Ref};
+        self.project = self.root.as_ref().map(find::scan).unwrap_or_default();
+        self.links_stale = false;
+        let mut wiki = Vec::new();
+        let texts = self.project.texts.iter().map(|(rel, text)| (Ref::File(rel.clone()), text.as_str()))
+            .chain(self.tasks.iter().map(|t| (Ref::Record(Kind::Task, t.id.clone()), t.notes_md.as_str())))
+            .chain(self.blocks.iter().map(|b| (Ref::Record(Kind::Block, b.id.clone()), b.body_md.as_str())));
+        for (from, text) in texts {
+            for name in find::wiki_links(text) {
+                if let Some(to) = self.resolve_link(&name).filter(|to| *to != from) {
+                    wiki.push((from.clone(), to));
+                }
+            }
+        }
+        self.wiki = wiki;
+    }
+
+    /// What a `[[name]]` link means: a block, a task or a design document by its title, else
+    /// a file by its path or name. Not case-sensitive.
+    pub fn resolve_link(&self, name: &str) -> Option<crate::find::Ref> {
+        use crate::find::Ref;
+        let want = name.trim().to_lowercase();
+        let is = |title: &str| title.trim().to_lowercase() == want;
+        self.blocks.iter().find(|b| is(&b.title)).map(|b| Ref::Record(Kind::Block, b.id.clone()))
+            .or_else(|| self.tasks.iter().find(|t| is(&t.title)).map(|t| Ref::Record(Kind::Task, t.id.clone())))
+            .or_else(|| self.documents.iter().find(|d| is(&d.title)).map(|d| Ref::Document(d.id.clone())))
+            .or_else(|| crate::find::file_named(&self.project.paths, name).map(|rel| Ref::File(rel.clone())))
+    }
+
+    /// The name a thing goes by: a title, or a file's path. `None` when it is gone.
+    pub fn ref_title(&self, at: &crate::find::Ref) -> Option<String> {
+        use crate::find::Ref;
+        match at {
+            Ref::File(rel) => Some(workspace::slashed(rel)),
+            Ref::Record(Kind::Task, id) => self.tasks.iter().find(|t| &t.id == id).map(|t| t.title.clone()),
+            Ref::Record(_, id) => self.blocks.iter().find(|b| &b.id == id).map(|b| b.title.clone()),
+            Ref::Document(id) => self.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()),
+        }
+    }
+
+    /// The text on screen as a thing that links: the open file, or the open task or block.
+    pub fn here(&self) -> Option<crate::find::Ref> {
+        use crate::find::Ref;
+        match self.tab.kind() {
+            None if self.tab == Tab::Files && self.asset.is_none() && !self.game_shown() => self.doc.as_ref().map(|d| Ref::File(d.rel.clone())),
+            None => None,
+            Some(kind) => self.draft(kind).map(|d| Ref::Record(kind, d.id.clone())),
+        }
+    }
+
+    /// The `[[...]]` links of the text on screen, as it is in the editor: each name, and what
+    /// it means when something goes by that name.
+    pub fn links_here(&self) -> Vec<(String, Option<crate::find::Ref>)> {
+        let text = match self.tab.kind() {
+            None => self.doc.as_ref().map(|d| d.edit.text.as_str()),
+            Some(kind) => self.draft(kind).map(|d| d.body.text.as_str()),
+        };
+        let here = self.here();
+        if here.is_none() {
+            return Vec::new();
+        }
+        crate::find::wiki_links(text.unwrap_or_default()).into_iter().map(|name| { let to = self.resolve_link(&name).filter(|to| Some(to) != here.as_ref()); (name, to) }).collect()
+    }
+
+    /// The texts that name the one on screen with a `[[...]]` link, as saved last.
+    pub fn backlinks_here(&self) -> Vec<crate::find::Ref> {
+        let Some(here) = self.here() else { return Vec::new() };
+        let mut out: Vec<crate::find::Ref> = Vec::new();
+        for (from, to) in &self.wiki {
+            if *to == here && !out.contains(from) {
+                out.push(from.clone());
+            }
+        }
+        out
+    }
+
+    /// Goes to a file, a task, a block or a design document.
+    pub fn go(&mut self, to: &crate::find::Ref, tx: &mut Tx) {
+        use crate::find::Ref;
+        let link = match to {
+            Ref::File(rel) => Linked { id: String::new(), kind: Kind::File, title: workspace::slashed(rel), relation: String::new() },
+            Ref::Record(kind, id) => Linked { id: id.clone(), kind: *kind, title: String::new(), relation: String::new() },
+            Ref::Document(id) => Linked { id: id.clone(), kind: Kind::Document, title: String::new(), relation: String::new() },
+        };
+        self.follow(&link, tx);
+    }
+
+    /// The link graph as a Mermaid flowchart, and how many links it draws: the `[[...]]`
+    /// links of the texts and the links made with "+ Link" and "+ File". At most 80.
+    pub fn link_graph(&self) -> (String, usize) {
+        let mut edges: Vec<(String, String)> = Vec::new();
+        let mut add = |a: String, b: String| if a != b && !edges.contains(&(a.clone(), b.clone())) && !edges.contains(&(b.clone(), a.clone())) { edges.push((a, b)) };
+        for (from, to) in &self.wiki {
+            if let (Some(a), Some(b)) = (self.ref_title(from), self.ref_title(to)) {
+                add(a, b);
+            }
+        }
+        for (a, b) in self.store.as_ref().and_then(|store| store.link_titles().ok()).unwrap_or_default() {
+            add(a, b);
+        }
+        edges.truncate(80);
+        (crate::find::graph(&edges), edges.len())
+    }
+
+    /// Opens the palette (Cmd+K). With `insert` a pick puts a `[[...]]` link to the picked
+    /// thing into the text on screen instead of going there.
+    pub fn ask_palette(&mut self, insert: bool) {
+        if self.prompt.is_some() || (insert && !self.can_format()) {
+            return;
+        }
+        self.refresh_links();
+        self.palette_query = TextEdit::new("");
+        self.palette_at = 0;
+        self.palette_insert = insert;
+        self.prompt = Some(Prompt::Palette);
+    }
+
+    /// The lines of the palette for what is typed. With nothing typed: the commands and the
+    /// screens. Else everything whose name holds every word (commands, screens, tasks,
+    /// blocks, design documents, files, tags), then the texts that hold the words, each with
+    /// the line that matched. In insert mode only things a link can name.
+    pub fn palette_results(&self) -> Vec<Found> {
+        use crate::find::{self, Ref};
+        const TABS: [(Tab, &str); 8] = [(Tab::Files, "Files"), (Tab::Media, "Media"), (Tab::Generate, "Generate"), (Tab::Tasks, "Tasks"), (Tab::Blocks, "Blocks"), (Tab::Documents, "GDD"), (Tab::Inbox, "Inbox"), (Tab::Stats, "Stats")];
+        let words = find::words(&self.palette_query.text);
+        let mut out: Vec<Found> = Vec::new();
+        if !self.palette_insert {
+            for (act, title, more) in ACTS {
+                if words.is_empty() || find::in_title(&words, &format!("{title} {more}")) {
+                    out.push(Found { go: Go::Act(act), kind: "do", title: title.to_string(), line: String::new() });
+                }
+            }
+            for (tab, title) in TABS {
+                if words.is_empty() || find::in_title(&words, &format!("go to {title} screen tab")) {
+                    out.push(Found { go: Go::Tab(tab), kind: "go", title: format!("Go to {title}"), line: String::new() });
+                }
+            }
+        }
+        if words.is_empty() {
+            if self.palette_insert {
+                // Nothing typed yet: the blocks and the tasks, the likeliest things to name.
+                out.extend(self.blocks.iter().map(|b| Found { go: Go::Ref(Ref::Record(Kind::Block, b.id.clone())), kind: "block", title: b.title.clone(), line: String::new() }));
+                out.extend(self.tasks.iter().map(|t| Found { go: Go::Ref(Ref::Record(Kind::Task, t.id.clone())), kind: "task", title: t.title.clone(), line: String::new() }));
+            }
+            out.truncate(if self.palette_insert { PALETTE_LINES } else { ACTS.len() + TABS.len() });
+            return out;
+        }
+        // By name first: these are what the words most likely mean.
+        const EACH: usize = 5;
+        let named = out.len();
+        out.extend(self.tasks.iter().filter(|t| find::in_title(&words, &t.title)).take(EACH).map(|t| Found { go: Go::Ref(Ref::Record(Kind::Task, t.id.clone())), kind: "task", title: t.title.clone(), line: String::new() }));
+        out.extend(self.blocks.iter().filter(|b| find::in_title(&words, &b.title)).take(EACH).map(|b| Found { go: Go::Ref(Ref::Record(Kind::Block, b.id.clone())), kind: "block", title: b.title.clone(), line: String::new() }));
+        out.extend(self.documents.iter().filter(|d| find::in_title(&words, &d.title)).take(EACH).map(|d| Found { go: Go::Ref(Ref::Document(d.id.clone())), kind: "gdd", title: d.title.clone(), line: String::new() }));
+        out.extend(self.project.paths.iter().filter(|p| find::in_title(&words, &workspace::slashed(p))).take(EACH).map(|p| Found { go: Go::Ref(Ref::File(p.clone())), kind: "file", title: workspace::slashed(p), line: String::new() }));
+        if !self.palette_insert {
+            let bare: Vec<String> = words.iter().map(|w| w.trim_start_matches('#').to_string()).filter(|w| !w.is_empty()).collect();
+            out.extend(self.tags.iter().filter(|g| find::in_title(&bare, &g.name)).take(3).map(|g| Found { go: Go::TaskTag(g.name.clone()), kind: "tag", title: format!("Tasks tagged {}", g.name), line: String::new() }));
+            let media_tags = self.store.as_ref().and_then(|store| store.file_tag_counts().ok()).unwrap_or_default();
+            out.extend(media_tags.iter().filter(|(name, _)| find::in_title(&bare, name)).take(3).map(|(name, n)| Found { go: Go::MediaTag(name.clone()), kind: "tag", title: format!("Media tagged {name}"), line: format!("{n} files") }));
+        }
+        // Then by what the texts say, best first, each with its best line. A thing found by
+        // name already gets the line too.
+        let mut hits: Vec<(usize, Found)> = Vec::new();
+        let mut look = |go: Ref, kind: &'static str, title: &str, text: &str| {
+            if let Some((score, line)) = find::in_text(&words, title, text) {
+                match out[named..].iter_mut().find(|f| f.go == Go::Ref(go.clone())) {
+                    Some(known) => known.line = line,
+                    None => hits.push((score, Found { go: Go::Ref(go), kind, title: title.to_string(), line })),
+                }
+            }
+        };
+        for t in &self.tasks {
+            look(Ref::Record(Kind::Task, t.id.clone()), "task", &t.title, &t.notes_md);
+        }
+        for b in &self.blocks {
+            look(Ref::Record(Kind::Block, b.id.clone()), "block", &b.title, &b.body_md);
+        }
+        for (rel, text) in &self.project.texts {
+            look(Ref::File(rel.clone()), "file", &workspace::slashed(rel), text);
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        out.extend(hits.into_iter().map(|(_, found)| found));
+        out.truncate(PALETTE_LINES);
+        out
+    }
+
+    /// The palette: moves the marked line up or down, going round at the ends.
+    pub fn palette_step(&mut self, by: i32) {
+        let count = self.palette_results().len() as i32;
+        if count > 0 {
+            self.palette_at = (self.palette_at.min(count as usize - 1) as i32 + by).rem_euclid(count) as usize;
+        }
+    }
+
+    /// The palette: does what line `at` says and closes.
+    pub fn palette_run(&mut self, at: usize, tx: &mut Tx) {
+        if self.prompt != Some(Prompt::Palette) {
+            return;
+        }
+        let Some(found) = self.palette_results().into_iter().nth(at) else { return };
+        self.prompt = None;
+        if self.palette_insert {
+            if let Go::Ref(to) = &found.go {
+                let name = match to {
+                    crate::find::Ref::File(rel) => {
+                        // A file goes by its name while no other file has it, else by its path.
+                        let title = crate::find::file_title(rel);
+                        if crate::find::file_named(&self.project.paths, &title) == Some(rel) { title } else { workspace::slashed(rel) }
+                    }
+                    _ => found.title.clone(),
+                };
+                self.insert_link(&name);
+            }
+            return;
+        }
+        match found.go {
+            Go::Tab(tab) => self.set_tab(tab),
+            Go::Ref(to) => self.go(&to, tx),
+            Go::TaskTag(tag) => {
+                self.set_tab(Tab::Tasks);
+                self.request(Intent::Board, tx);
+                self.tag_filter = Some(tag);
+            }
+            Go::MediaTag(tag) => {
+                self.set_tab(Tab::Media);
+                self.search_tag(&tag);
+            }
+            Go::Act(act) => match act {
+                Act::Settings => self.open_settings(),
+                Act::Chat => self.toggle_chat(),
+                Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
+                Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
+                Act::Overview => { self.set_tab(Tab::Files); self.open_game_page() }
+                Act::Graph => self.ask_graph(),
+                Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
+                Act::CollapseTree => { self.set_tab(Tab::Files); self.collapse_tree() }
+                Act::TagEditor => self.open_tag_editor(),
+                Act::GenImage | Act::GenModel | Act::GenSound => {
+                    self.set_tab(Tab::Generate);
+                    self.ask_generate(match act {
+                        Act::GenImage => crate::generate::What::Image,
+                        Act::GenModel => crate::generate::What::Model,
+                        _ => crate::generate::What::Sound,
+                    });
+                }
+                Act::Save => { self.save(); }
+                Act::InsertPicture => self.ask_picture(),
+                Act::InsertLink => self.ask_palette(true),
+            },
+        }
+    }
+
+    /// Puts `[[name]]` into the text on screen at the caret. Like typing, it changes only the
+    /// editor text.
+    pub fn insert_link(&mut self, name: &str) {
+        if !self.can_format() {
+            return;
+        }
+        let link = format!("[[{}]]", name.replace(['[', ']', '|'], " ").trim());
+        if let Some(edit) = self.active_edit() {
+            let (start, end) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
+            edit.undo_group(|e| {
+                e.set_selection(start, end);
+                e.insert(&link);
+            });
+        }
+    }
+
+    /// Opens the link graph.
+    pub fn ask_graph(&mut self) {
+        if self.prompt.is_none() {
+            self.refresh_links();
+            self.prompt = Some(Prompt::Graph);
         }
     }
 
