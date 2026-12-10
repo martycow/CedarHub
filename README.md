@@ -12,7 +12,7 @@ version of the game. The purpose of AI art generators are only for CONCEPTING an
 
 A desktop tool for people who make video games. It keeps the project's files, design texts, tasks and generated media in one window, drawn in the manner of a 16-bit console game.
 
-![A Markdown file in the editor, with the AI buttons above the text](docs/screenshots/editor.png)
+![A Markdown file with its picture and diagram drawn live, and the AI buttons (skin Cedar)](docs/screenshots/editor.png)
 
 ## What it does
 
@@ -28,9 +28,15 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **MCP server.** An AI client can read the project and, when you allow it, leave proposals that wait in the Inbox for Apply or Reject.
 - **Unity and Blender.** A read-only overview of the Unity project, export of a file into it, import of a model into the running Blender, each on a confirmed press.
 
-![The task board](docs/screenshots/tasks.png)
+## Screenshots
 
-![A design document assembled from blocks](docs/screenshots/gdd.png)
+Each picture uses another of the built-in skins. The pixel art in them is drawn by a script for the demo.
+
+| | |
+|---|---|
+| ![The task board with tags and priorities (skin Starport)](docs/screenshots/tasks.png) | ![A design document assembled from blocks (skin Sunset)](docs/screenshots/gdd.png) |
+| ![A generated picture with stars, tags and comments (skin Reef)](docs/screenshots/generate.png) | ![A world map: places joined by paths (skin Lava)](docs/screenshots/map.png) |
+| ![A moodboard of pictures and notes (skin Candy)](docs/screenshots/moodboard.png) | |
 
 ## Safety rules it keeps
 
