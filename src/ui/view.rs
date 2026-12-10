@@ -815,17 +815,11 @@ fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> 
 
     // The description.
     let mut fields = col().key("game-fields").role("group").label("About the game").grow(1.4).w(0.0).min_w(0.0).gap(11.0);
-    // The AI buttons act on the field that had the focus last, which is named next to them.
-    if let Some(ai) = ai_row(s, t) {
-        let on = crate::game::FIELDS.get(s.game_field).map_or("", |f| f.1);
-        fields = fields.child(col().w_full().gap(2.0).child(ai).child(text(format!("They act on the field with the caret: {on}")).key("game-ai-field").font(t.small).color(t.ink_muted)));
-    }
     for (i, (id, label, hint)) in crate::game::FIELDS.iter().enumerate() {
         let Some(edit) = page.fields.get(i) else { continue };
         let tall = matches!(*id, "story" | "core_loop" | "setting" | "art_style");
         fields = fields.child(col().w_full().gap(4.0)
-            .on_focus_within_change(move |s: &mut State, within, _| if within { s.game_field = i })
-            .child(text(label.to_string()).font(t.body).color(if s.game_field == i { t.accent } else { t.ink }))
+            .child(text(label.to_string()).font(t.body).color(t.ink))
             .child(col().key(format!("game-field-scroll:{id}")).w_full().h(if tall { 143.0 } else { 77.0 }).padding(8.0).fill(t.paper_inset).border(2.0, t.ink_muted)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(text_input(edit, t.body).key(format!("game-field:{id}")).label(label.to_string()).color(t.ink)
@@ -1330,16 +1324,18 @@ fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
 /// them, and a button for a file from the disk.
 fn picture_dialog(s: &State, t: &Theme) -> El {
     let found = s.picture_choices();
+    // The tiles take the size picked here or in Media (one setting, so thumbnails stay sharp).
+    let side = s.tile();
     let mut tiles = row().key("pictures").role("listbox").label("Pictures of the project").w_full().gap(8.0).flex_wrap();
     for item in found.iter().take(s.picture_shown) {
         let rel = item.rel.clone();
         let picture = match s.thumb(&item.rel, t.scale) {
-            Some(image) => el().size(132.0, 99.0).fill(t.paper).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
-            None => el().size(132.0, 99.0).center().border(2.0, t.line_dim).child(text("?").font(t.body).color(t.muted)),
+            Some(image) => el().size(side, side * 0.75).fill(t.paper).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
+            None => el().size(side, side * 0.75).center().border(2.0, t.line_dim).child(text("?").font(t.body).color(t.muted)),
         };
         let folder = item.rel.parent().map(crate::workspace::slashed).filter(|d| !d.is_empty()).unwrap_or_else(|| "project folder".to_string());
         tiles = tiles.child(col().key(path_key("picture", &item.rel)).role("option").label(format!("Insert {}", crate::workspace::slashed(&item.rel))).help(crate::workspace::slashed(&item.rel)).focusable(true)
-            .w(144.0).padding(4.0).gap(2.0).border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.focus)
+            .w(side + 12.0).padding(4.0).gap(2.0).border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.focus)
             .child(picture)
             .child(text(item.name.clone()).font(t.small).color(t.text).w_full().truncate())
             .child(text(folder).font(t.small).color(t.muted).w_full().truncate())
@@ -1355,14 +1351,24 @@ fn picture_dialog(s: &State, t: &Theme) -> El {
     }
     let search = boxed_input(t, &s.picture_query, "picture-search", "Narrow the pictures by words of the path", "search by name or folder")
         .on_edit(|s: &mut State| { s.picture_shown = crate::app::PICTURE_PAGE; &mut s.picture_query });
+    let mut sizes = row().key("picture-tiles").role("radiogroup").label("Preview size").gap(4.0).items_center().child(text("Previews").font(t.body).color(t.muted));
+    for (id, label, help) in [("s", "S", "Small previews"), ("", "M", "Middle previews"), ("l", "L", "Large previews")] {
+        let on = s.settings.media_tile == id;
+        sizes = sizes.child(el().key(format!("picture-tile:{}", if id.is_empty() { "m" } else { id })).role("radio").label(help.to_string()).help(help.to_string()).focusable(true).checked(on)
+            .h(27.0).px(8.0).center().border(2.0, t.line_dim).fill(if on { t.text } else { t.bar }).focus_ring(2.0, 2.0, t.focus)
+            .child(text(label.to_string()).font(t.body).color(if on { t.bar } else { t.text }))
+            .on_press(move |s: &mut State| s.set_media_tile(id)));
+    }
+    // As large as the window allows, with room around it.
+    let (width, height) = ((t.window.0 - 88.0).clamp(704.0, 1320.0), (t.window.1 - 330.0).max(352.0));
     let inner = col().w_full().padding(22.0).gap(11.0)
         .child(text("Insert a picture").font(t.heading).color(t.title))
         .child(text("It goes into the text at the caret as a Markdown image on its own line. A picture from the disk is first copied into attachments/ in the project; nothing is replaced.").font(t.body).color(t.muted).w_full().wrap_anywhere())
-        .child(in_box(t, search).w_full())
-        .child(col().key("pictures-scroll").w_full().h(352.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
+        .child(row().w_full().gap(11.0).items_center().child(in_box(t, search).grow(1.0).min_w(0.0)).child(sizes))
+        .child(col().key("pictures-scroll").w_full().h(height).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(row().w_full().pt(11.0).child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())).child(spacer())
             .child(button(t, "picture-file", "From disk...", true, false).help("Pick a picture file on this computer; it is copied into the project").on_press_tx(|s: &mut State, tx| s.ask_picture_file(tx))));
-    let dialog = col().key("prompt").role("dialog").label("Insert a picture").w(704.0).max_w(t.window.0 - 44.0)
+    let dialog = col().key("prompt").role("dialog").label("Insert a picture").w(width).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1825,7 +1831,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
             )
         }
         Prompt::Delete(rel) => {
-            let is_dir = s.rows.iter().any(|r| &r.rel == rel && r.is_dir);
+            let is_dir = s.is_folder(rel);
             let how = if s.delete == crate::workspace::Delete::Trash { format!("It moves to {}.", crate::paths::TRASH) } else { "This cannot be undone.".to_string() };
             let mut body = format!("Delete {}{}? {how}", rel.display(), if is_dir { " and everything in it" } else { "" });
             if s.delete_drops_edits(rel) {
@@ -3545,7 +3551,9 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
             .on_edit(move |s: &mut State| draft_field(s, kind, 2))
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
         // The field keeps its width (the row wraps instead), so the date never breaks in two.
-        meta = meta.child(row().gap(11.0).items_center().child(label("Priority")).child(row_)).child(row().gap(11.0).items_center().child(label("Due")).child(in_box(t, due).w(187.0).min_w(187.0))
+        meta = meta.child(row().gap(11.0).items_center().child(label("Priority")).child(row_)).child(row().gap(11.0).items_center().child(label("Due")).child(in_box(t, due).w(187.0).min_w(187.0)
+            // A press on the field opens the calendar too; the date can still be typed.
+            .on_any_press(|s: &mut State, _, p: rune::PointerEvent, _| if p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h && s.calendar.is_none() { s.open_calendar() }))
             .child(paper_button("due-calendar", "Calendar").help("Pick the due date from a calendar").on_press(|s: &mut State| s.open_calendar())));
         // Tags are written at once: press a tag to change its colour, x to take it off.
         let mut tags = row().key("task-tags").gap(4.0).items_center().flex_wrap().child(label("Tags"));
@@ -3596,7 +3604,27 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
         let category = boxed_input(t, &d.extra, "record-extra", "Category", "e.g. mechanic")
             .on_edit(move |s: &mut State| draft_field(s, kind, 2))
             .on_submit(move |s: &mut State, _| { s.save_record(kind); });
-        meta = meta.child(row().gap(11.0).items_center().child(label("Category")).child(in_box(t, category).w(264.0).min_w(264.0)))
+        // Typed, or picked from the categories other blocks have: they show while the field
+        // (or one of them) has the focus.
+        let mut field = row().key("category-picker").gap(4.0).items_center().flex_wrap()
+            .on_focus_within_change(|s: &mut State, within, _| s.category_picking = within)
+            .child(in_box(t, category).w(264.0).min_w(264.0));
+        if s.category_picking {
+            let mut offers = row().key("category-offers").role("listbox").label("Categories of other blocks").gap(4.0).items_center().flex_wrap().preserve_focus_on_press(true);
+            let choices = s.category_choices();
+            if choices.is_empty() {
+                offers = offers.child(text("type a new category, or Return").font(t.small).color(t.ink_muted));
+            }
+            for name in choices {
+                let pick = name.clone();
+                offers = offers.child(el().key(format!("category-pick:{name}")).role("option").label(format!("Category {name}")).focusable(true).keyboard_focus_only()
+                    .h(22.0).px(6.0).center().border(2.0, t.ink_muted).fill(t.paper_inset).hover_border(t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text(name.clone()).font(t.small).color(t.ink))
+                    .on_press(move |s: &mut State| s.pick_category(&pick)));
+            }
+            field = field.child(offers);
+        }
+        meta = meta.child(row().gap(11.0).items_center().child(label("Category")).child(field))
             .child(text(format!("Version {version}")).key("record-version").font(t.body).color(t.ink_muted))
             .child(el().key("record-history").role("button").label("Version history").focusable(true)
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
@@ -3790,7 +3818,7 @@ fn calendar_popup(s: &State, t: &Theme) -> El {
         .child(step("calendar-next", ">", "The month after", 1));
     let mut grid = col().key("calendar-days").role("grid").label("Days").focus_group().gap(2.0)
         .child(row().gap(2.0).children(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].into_iter().map(|d| el().size(cell, 22.0).center().child(text(d).font(t.small).color(t.ink_muted)))));
-    let mut day = 1;
+    let (mut day, mut weeks) = (1, 0);
     while day <= days {
         let mut week = row().gap(2.0);
         for slot in 0..7 {
@@ -3808,6 +3836,12 @@ fn calendar_popup(s: &State, t: &Theme) -> El {
             day += 1;
         }
         grid = grid.child(week);
+        weeks += 1;
+    }
+    // Always six rows, so the dialog keeps its height (and its top) from month to month.
+    while weeks < 6 {
+        grid = grid.child(row().gap(2.0).child(el().size(cell, 33.0)));
+        weeks += 1;
     }
     let today = s.today.clone();
     let foot = row().w_full().gap(8.0).items_center()
@@ -4160,7 +4194,9 @@ fn media_list(s: &State, t: &Theme) -> El {
                 .h(33.0).min_w(33.0).px(8.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
                 .child(icon(icons::COLLAPSE, (7.0, 7.0), 2.0, t.text))
                 .on_press(|s: &mut State| s.fold_media_tree()))
-            .child(small_button(t, "media-new-folder".to_string(), "+", "New folder in the shown folder").on_press(|s: &mut State| s.ask_media_folder())))
+            .child(small_button(t, "media-new-folder".to_string(), "+", "New folder in the shown folder").on_press(|s: &mut State| s.ask_media_folder()))
+            .children((!s.media_dir.as_os_str().is_empty() && !s.locked(&s.media_dir)).then(|| small_button(t, "media-delete-folder".to_string(), "Del", "Delete the shown folder and everything in it (asks first)")
+                .on_press(|s: &mut State| s.ask_delete_media_folder()))))
         .child(col().key("media-folders-scroll").w_full().grow(1.0).min_h(0.0).pt(8.0).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)));
     col().w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
@@ -4281,7 +4317,19 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
             .w_full().gap(6.0).focus_ring(2.0, 2.0, t.accent_hi)
             .child(picture)
             .child(text(item.name.clone()).font(t.small).color(t.ink).truncate())
-            .on_press_tx(move |s: &mut State, tx| s.open_media(&open, tx))
+            // Shift ticks a range, Cmd ticks this one; a plain press opens.
+            .on_press_tx(move |s: &mut State, tx| {
+                let mods = tx.mods();
+                if locked {
+                    s.open_media(&open, tx)
+                } else if mods.shift {
+                    s.pick_range(&open)
+                } else if mods.cmd || mods.ctrl {
+                    s.toggle_pick(&open)
+                } else {
+                    s.open_media(&open, tx)
+                }
+            })
             .drag_payload(MediaDrag(drag)).drag_preview_label(item.name.clone())
             .on_payload_drag_start(move |s: &mut State, _, _| {
                 s.lift(&lift_name, Some(&start));
@@ -4294,8 +4342,10 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
         let tick = el().key(path_key("media-pick", &item.rel)).role("checkbox").label(format!("Select {}", item.name)).focusable(true).checked(ticked)
             .size(16.0, 16.0).center().border(2.0, t.ink).fill(if ticked { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
             .children(ticked.then(|| icon(icons::CHECK, (8.0, 8.0), 1.0, t.paper)))
-            .on_press(move |s: &mut State| s.toggle_pick(&pick));
-        grid = grid.child(col().w(tile + 20.0).padding(8.0).gap(6.0).fill(if ticked { t.paper } else { t.paper_inset }).border(2.0, if ticked { t.ink } else { t.ink_muted }).hover_fill(t.paper)
+            .on_press_tx(move |s: &mut State, tx| if tx.mods().shift { s.pick_range(&pick) } else { s.toggle_pick(&pick) });
+        let place = item.rel.clone();
+        grid = grid.child(col().key(path_key("media-tile", &item.rel)).w(tile + 20.0)
+            .on_layout(move |s: &mut State, r| { s.media_rects.insert(place.clone(), r); }).padding(8.0).gap(6.0).fill(if ticked { t.paper } else { t.paper_inset }).border(2.0, if ticked { t.ink } else { t.ink_muted }).hover_fill(t.paper)
             .opacity(if lifted { 0.45 } else { 1.0 })
             .child(face)
             .child(row().w_full().gap(6.0).items_center()
@@ -4304,7 +4354,23 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
                 .child(spacer())
                 .children((0..s.stars(&item.rel)).map(|_| icon(icons::STAR, (7.0, 7.0), 1.0, t.accent)))));
     }
-    let mut body = col().w_full().gap(16.0).pr(16.0);
+    let mut body = col().key("media-body").w_full().gap(16.0).pr(16.0)
+        .on_layout(|s: &mut State, r| s.media_origin = [r[0], r[1]]);
+    if !locked && !shown.is_empty() {
+        // A drag that starts between the tiles draws a rectangle; the tiles it touches are
+        // ticked (added to the ticked ones while Shift or Cmd is held).
+        body = body.on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            let at = [s.media_origin[0] + d.x, s.media_origin[1] + d.y];
+            match d.phase {
+                Phase::Down => {
+                    let mods = tx.mods();
+                    s.marquee_start(at, mods.shift || mods.cmd || mods.ctrl);
+                }
+                Phase::Move => s.marquee_move(at),
+                Phase::Up => s.marquee = None,
+            }
+        });
+    }
     if shown.is_empty() {
         body = body.child(text(if s.root.is_none() { "Choose a project folder first." } else { "No pictures, sounds, videos or models in this folder." }).key("media-empty").font(t.body).color(t.ink_muted));
     } else {
@@ -4317,6 +4383,12 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
                 .child(text("More").font(t.body).color(t.ink))
                 .on_press(|s: &mut State| s.media_shown += crate::app::MEDIA_PAGE))
             .child(text(format!("Showing {} of {}", s.media_shown, shown.len())).font(t.body).color(t.ink_muted)));
+    }
+    // The rectangle stands over the tiles.
+    if let Some(([x0, y0, x1, y1], _)) = s.marquee.as_ref().filter(|_| !locked) {
+        let (x, y) = (x0.min(*x1) - s.media_origin[0], y0.min(*y1) - s.media_origin[1]);
+        body = body.child(el().key("media-marquee").absolute(x, y).size((x1 - x0).abs(), (y1 - y0).abs())
+            .fill(t.accent_hi.alpha(0.15)).border(2.0, t.accent_hi).border_dash(4.0, 4.0));
     }
     let inner = col().w_full().grow(1.0).min_h(0.0)
         .child(header)

@@ -583,8 +583,6 @@ pub enum TextPlace {
     Doc(PathBuf),
     /// The notes of a task or the text of a block, by the record's id.
     Record(Kind, String),
-    /// A field of the game's page, by its place in [`crate::game::FIELDS`].
-    Game(usize),
 }
 
 /// One AI request, from the confirmation to the reviewed reply.
@@ -951,6 +949,8 @@ pub struct State {
     pub picture_shown: usize,
     /// The focus is in a tag field or among the tags offered next to it: the picker shows.
     pub tag_picking: bool,
+    /// The focus is in the category field of a block or among the categories offered next to it.
+    pub category_picking: bool,
     /// The tag editor: the tag being renamed (whether it is a file tag, its name) with the
     /// field of the new name, and the tag whose Delete was pressed once.
     pub tag_rename: Option<(bool, String)>,
@@ -1052,8 +1052,6 @@ pub struct State {
     /// The game's page, once the game's folder was pressed; its pictures, decoded small; the
     /// timer of their turns; and whether the last poll moved them (so the change is animated).
     pub game_page: Option<GamePage>,
-    /// The field of the game's page that had the focus last: the AI buttons act on it.
-    pub game_field: usize,
     /// Files: the project's overview stands in place of the editor (the Overview row of the
     /// tree was pressed last, not a file or a folder).
     pub overview: bool,
@@ -1121,6 +1119,15 @@ pub struct State {
     pub media_collapsed: std::collections::BTreeSet<PathBuf>,
     /// Gallery: the ticked files; the commands above the tiles act on them.
     pub media_picked: std::collections::BTreeSet<PathBuf>,
+    /// Gallery: the file a Shift-press ticks from (the last one ticked or unticked by hand).
+    pub media_anchor: Option<PathBuf>,
+    /// Gallery: where each tile stands, in window points, for the selection rectangle.
+    pub media_rects: std::collections::HashMap<PathBuf, [f32; 4]>,
+    /// Gallery: the top left corner of the tiles' area, in window points.
+    pub media_origin: [f32; 2],
+    /// Gallery: the selection rectangle being drawn (start and current point, window points),
+    /// with the files ticked before it began (kept when Shift or Cmd was held).
+    pub marquee: Option<([f32; 4], std::collections::BTreeSet<PathBuf>)>,
     /// Batch rename: the rule and the first number.
     pub batch_rule: TextEdit,
     /// The block presets dialog: the built-in and the user's presets, and the one shown.
@@ -1233,7 +1240,7 @@ impl State {
             picture_query: TextEdit::new(""),
             picture_shown: PICTURE_PAGE,
             tag_picking: false,
-            game_field: 0,
+            category_picking: false,
             tag_rename: None,
             tag_rename_edit: TextEdit::new(""),
             tag_doomed: None,
@@ -1340,6 +1347,10 @@ impl State {
             image_peers: Vec::new(),
             media_collapsed: Default::default(),
             media_picked: Default::default(),
+            media_anchor: None,
+            media_rects: Default::default(),
+            media_origin: [0.0, 0.0],
+            marquee: None,
             batch_rule: TextEdit::new(""),
             batch_error: None,
             blender_mcp_edit: TextEdit::new(""),
@@ -1830,13 +1841,23 @@ impl State {
         if src.is_empty() || src.contains("://") || src.starts_with('/') || !is_image(src) {
             return None;
         }
-        let rel = workspace::normalize(&doc.parent().unwrap_or(Path::new("")).join(src.replace("%20", " ")))?;
-        if let Some(known) = self.inline.borrow().get(&rel) {
-            return known.clone();
+        // Relative to the document first, then to the project folder: a path written from the
+        // project's top (`Art/Logo/x.png` in `docs/spec.md`) is found too.
+        let src = src.replace("%20", " ");
+        let near = workspace::normalize(&doc.parent().unwrap_or(Path::new("")).join(&src));
+        let top = workspace::normalize(Path::new(&src));
+        for rel in [near, top].into_iter().flatten() {
+            let known = self.inline.borrow().get(&rel).cloned();
+            let image = known.unwrap_or_else(|| {
+                let image = self.decode(&rel).ok().map(|(image, _, _)| image);
+                self.inline.borrow_mut().insert(rel.clone(), image.clone());
+                image
+            });
+            if image.is_some() {
+                return image;
+            }
         }
-        let image = self.decode(&rel).ok().map(|(image, _, _)| image);
-        self.inline.borrow_mut().insert(rel, image.clone());
-        image
+        None
     }
 
     fn load(&mut self, rel: &Path) {
@@ -2388,6 +2409,10 @@ impl State {
                 }
                 self.selected = next;
                 self.expanded.retain(|p| !p.starts_with(&rel));
+                // A gallery that showed the folder goes up to the folder around it.
+                if self.media_dir.starts_with(&rel) {
+                    self.media_dir = rel.parent().map(Path::to_path_buf).unwrap_or_default();
+                }
                 self.inline.borrow_mut().clear();
                 let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let how = if self.delete == Delete::Trash { format!("Moved to {}", crate::paths::TRASH) } else { "Deleted".to_string() };
@@ -3234,6 +3259,21 @@ impl State {
         }
     }
 
+    /// Media: asks before the shown folder is deleted with everything in it (moved to the Trash).
+    /// The project folder itself is never offered.
+    pub fn ask_delete_media_folder(&mut self) {
+        let rel = self.media_dir.clone();
+        if rel.as_os_str().is_empty() || self.prompt.is_some() || self.refuse_locked(&rel) {
+            return;
+        }
+        self.prompt = Some(Prompt::Delete(rel));
+    }
+
+    /// Whether `rel` is a folder of the project (for the words of the Delete question).
+    pub fn is_folder(&self, rel: &Path) -> bool {
+        self.root.as_ref().and_then(|root| root.file_path(rel).ok()).is_some_and(|p| p.is_dir())
+    }
+
     /// Viewer: asks before the open file is deleted (moved to the Trash).
     pub fn ask_delete_asset(&mut self) {
         let (Some(rel), None) = (self.asset.as_ref().map(|a| a.rel.clone()), &self.prompt) else { return };
@@ -3318,6 +3358,30 @@ impl State {
             return Some("No category".to_string());
         }
         self.blocks.iter().find(|b| b.category.trim().to_lowercase() == key).map(|b| b.category.trim().to_string())
+    }
+
+    /// The categories other blocks have that the open block's category field could take:
+    /// those whose name holds what is typed, not the one typed in full, 12 at most.
+    pub fn category_choices(&self) -> Vec<String> {
+        let typed = self.block_draft.as_ref().map(|d| d.extra.text.trim().to_lowercase()).unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        for block in &self.blocks {
+            let name = block.category.trim();
+            let key = name.to_lowercase();
+            if !name.is_empty() && key != typed && key.contains(&typed) && !names.iter().any(|n| n.to_lowercase() == key) {
+                names.push(name.to_string());
+            }
+        }
+        names.sort_by_key(|n| n.to_lowercase());
+        names.truncate(12);
+        names
+    }
+
+    /// Puts an existing category into the open block's category field (as an edit, written by Save).
+    pub fn pick_category(&mut self, name: &str) {
+        if let Some(draft) = self.block_draft.as_mut() {
+            draft.extra = TextEdit::new(name);
+        }
     }
 
     /// Whether the category `key` (in lower case) is folded in the list of blocks.
@@ -3530,6 +3594,43 @@ impl State {
         if !self.media_picked.remove(rel) {
             self.media_picked.insert(rel.to_path_buf());
         }
+        self.media_anchor = Some(rel.to_path_buf());
+    }
+
+    /// Gallery, Shift-press: ticks every shown file from the anchor to `rel`, both included
+    /// (from the first file when nothing was ticked by hand yet).
+    pub fn pick_range(&mut self, rel: &Path) {
+        let shown: Vec<PathBuf> = self.shown_media().map(|i| i.rel.clone()).collect();
+        let Some(to) = shown.iter().position(|p| p == rel) else { return };
+        let from = self.media_anchor.as_ref().and_then(|a| shown.iter().position(|p| p == a)).unwrap_or(0);
+        let (a, b) = (from.min(to), from.max(to));
+        self.media_picked.extend(shown[a..=b].iter().cloned());
+        self.media_anchor = Some(rel.to_path_buf());
+    }
+
+    /// Gallery: the selection rectangle starts at `at` (window points). With `keep` the files
+    /// ticked now stay ticked.
+    pub fn marquee_start(&mut self, at: [f32; 2], keep: bool) {
+        let before = if keep { self.media_picked.clone() } else { Default::default() };
+        self.marquee = Some(([at[0], at[1], at[0], at[1]], before));
+    }
+
+    /// Gallery: the selection rectangle reaches `at`: the shown files whose tiles it touches
+    /// are ticked, with those kept from before.
+    pub fn marquee_move(&mut self, at: [f32; 2]) {
+        let Some((rect, before)) = self.marquee.as_mut() else { return };
+        (rect[2], rect[3]) = (at[0], at[1]);
+        let (x0, x1) = (rect[0].min(rect[2]), rect[0].max(rect[2]));
+        let (y0, y1) = (rect[1].min(rect[3]), rect[1].max(rect[3]));
+        let mut picked = before.clone();
+        for item in self.shown_media().take(self.media_shown) {
+            if let Some([x, y, w, h]) = self.media_rects.get(&item.rel)
+                && *x < x1 && x + w > x0 && *y < y1 && y + h > y0
+            {
+                picked.insert(item.rel.clone());
+            }
+        }
+        self.media_picked = picked;
     }
 
     /// Gallery: ticks every shown file, or unticks all when all are ticked.
@@ -5493,10 +5594,9 @@ impl State {
     /// a field of the game's page, the open file, the notes of a task or the text of a block.
     /// `None` where there is no text to change (a read-only file, a picture, a list).
     pub fn ai_place(&self) -> Option<(TextPlace, String)> {
+        // The project's overview has no AI buttons (user request 2026-12-10).
         if self.tab == Tab::Files && self.game_shown() {
-            let page = self.game_page.as_ref()?;
-            let at = self.game_field.min(page.fields.len().checked_sub(1)?);
-            return Some((TextPlace::Game(at), format!("the field \"{}\" of the project's overview", crate::game::FIELDS.get(at)?.1)));
+            return None;
         }
         match self.tab.kind() {
             None if self.tab == Tab::Files && self.asset.is_none() => {
@@ -5517,7 +5617,6 @@ impl State {
         match place {
             TextPlace::Doc(rel) => self.doc.as_mut().filter(|d| &d.rel == rel).map(|d| &mut d.edit),
             TextPlace::Record(kind, id) => self.draft_slot(*kind).as_mut().filter(|d| &d.id == id).map(|d| &mut d.body),
-            TextPlace::Game(at) => self.game_page.as_mut().and_then(|page| page.fields.get_mut(*at)),
         }
     }
 

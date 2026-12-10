@@ -691,7 +691,11 @@ fn tasks_are_edited_saved_explicitly_and_checked_off() {
 
     // Text fields wait for Save; status and priority are written when picked.
     f.set_field("record-title", "Sketch the north gate");
-    f.set_field("record-extra", "2027-02-30");
+    // A press on the date field opens the calendar; closed, the date is typed.
+    f.click("record-extra");
+    f.click("calendar-close");
+    f.cmd('a');
+    f.enter("2027-02-30");
     f.click("record-body");
     f.enter("ink");
     f.click("format:bold");
@@ -700,7 +704,11 @@ fn tasks_are_edited_saved_explicitly_and_checked_off() {
     f.click("record-save");
     assert!(f.error().unwrap().contains("YYYY-MM-DD"), "a wrong date is refused");
     assert!(f.rt.state.dirty());
-    f.set_field("record-extra", "2027-02-28");
+    // A press on the date field opens the calendar; closed, the date is typed.
+    f.click("record-extra");
+    f.click("calendar-close");
+    f.cmd('a');
+    f.enter("2027-02-28");
     f.cmd('s');
     assert!(!f.rt.state.dirty());
     f.click("priority:3");
@@ -1169,7 +1177,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     f.click("ai-keep");
     assert_eq!((f.error(), text(&f)), (None, "# Relay\nLamp\n".to_string()));
 
-    // The same buttons stand over the notes of a task, the text of a block and the overview.
+    // The same buttons stand over the notes of a task and the text of a block.
     f.cmd('s');
     f.click("tab:Blocks");
     f.add("Lamp");
@@ -1182,18 +1190,10 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     f.click("ai-keep");
     assert_eq!(f.rt.state.draft(Kind::Block).unwrap().body.text, "A lamp that eats oil, refilled at the tower");
     f.cmd('s');
+    // The project's overview has none.
     f.click("tab:Files");
     f.click("tree-overview");
-    f.click("game-field:genre");
-    f.enter("A lamp that eats oil");
-    assert_eq!(f.rt.state.game_field, 1);
-    f.click("text-ai:develop");
-    f.click("ai-send");
-    f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
-    f.click("ai-keep");
-    assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "A lamp that eats oil, refilled at the tower");
-    assert!(f.rt.state.game_page.as_ref().unwrap().fields[0].text.is_empty());
-    assert!(!f.root().join(".cedarhub/game.json").exists(), "the overview is written only by Save");
+    assert!(f.rt.find("game-field:genre").is_some() && f.rt.find("text-ai:develop").is_none());
 }
 
 #[test]
@@ -4379,4 +4379,109 @@ fn blocks_fold_by_category_move_by_hand_and_a_category_has_a_page() {
     assert_eq!(f.rt.state.block_draft.as_ref().unwrap().title.text, "Boats");
     f.click("block-page:Systems");
     assert_eq!(f.rt.state.block_draft.as_ref().unwrap().body.text, "How the station's systems fit together.");
+}
+
+#[test]
+fn pictures_tick_by_range_and_rectangle_and_a_media_folder_is_deleted() {
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("refs/old")).unwrap();
+    for name in ["a", "b", "c", "d", "e"] {
+        fs::write(f.root().join(format!("refs/{name}.png")), TINY_PNG).unwrap();
+    }
+    fs::write(f.root().join("refs/old/x.png"), TINY_PNG).unwrap();
+    f.click("tab:Media");
+    f.click("media-folder:refs");
+    let picked = |f: &Fixture| f.rt.state.media_picked.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+
+    // A tick, then Shift on another file ticks everything between.
+    f.click("media-pick:refs|b.png");
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    f.click("media:refs|d.png");
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    assert_eq!(picked(&f), ["b.png", "c.png", "d.png"]);
+    assert!(f.rt.state.asset.is_none(), "a Shift-press ticks, it does not open");
+    // Cmd on a file ticks or unticks only that one.
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods { cmd: true, ..Mods::default() }));
+    f.click("media:refs|c.png");
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    assert_eq!(picked(&f), ["b.png", "d.png"]);
+
+    // A rectangle drawn from the space around the tiles ticks the tiles it touches, in place of
+    // the ticks before.
+    let at = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let ([bx, by, bw, bh], [ex, ey, ew, _], [cx, cy, cw, ch]) = (at(&f, "media-body"), at(&f, "media-tile:refs|e.png"), at(&f, "media-tile:refs|d.png"));
+    let start = (ex + ew + 6.0, ey + 4.0);
+    assert!(start.0 < bx + bw - 4.0 && start.1 > by && start.1 < by + bh, "the press is inside the tiles' area, beside the last tile");
+    f.rt.pointer_move(start.0, start.1);
+    f.rt.pointer_down(start.0, start.1);
+    f.rt.pointer_move(start.0 + 20.0, start.1 + 10.0);
+    f.rt.pointer_move(cx + cw / 2.0, cy + ch / 2.0);
+    f.rt.frame(0.0);
+    assert!(f.rt.find("media-marquee").is_some());
+    f.rt.pointer_up(cx + cw / 2.0, cy + ch / 2.0);
+    f.rt.frame(0.0);
+    assert_eq!(picked(&f), ["d.png", "e.png"]);
+    assert!(f.rt.find("media-marquee").is_none());
+
+    // The shown folder is deleted with what it holds, after a question.
+    f.click("media-folder:refs|old");
+    f.click("media-delete-folder");
+    assert!(matches!(&f.rt.state.prompt, Some(Prompt::Delete(rel)) if rel == Path::new("refs/old")));
+    f.click("prompt-delete");
+    assert_eq!(f.error(), None);
+    assert!(!f.root().join("refs/old").exists() && f.root().join("refs/a.png").exists());
+    assert_eq!(f.rt.state.media_dir, Path::new("refs"));
+    // The project folder itself is never offered.
+    f.rt.update(|s, _| s.media_dir = PathBuf::new());
+    f.rt.frame(0.0);
+    assert!(f.rt.find("media-delete-folder").is_none());
+}
+
+#[test]
+fn a_picture_path_from_the_project_top_shows_and_the_picker_and_calendar_behave() {
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("Art/Logo")).unwrap();
+    fs::create_dir_all(f.root().join("docs")).unwrap();
+    fs::write(f.root().join("Art/Logo/Logo_Mark_512x512.png"), TINY_PNG).unwrap();
+    // A path written from the project's top, in a text one folder down, is found too.
+    assert!(f.rt.state.inline_image(Path::new("docs/spec.md"), "Art/Logo/Logo_Mark_512x512.png").is_some());
+    assert!(f.rt.state.inline_image(Path::new("docs/spec.md"), "../Art/Logo/Logo_Mark_512x512.png").is_some());
+    assert!(f.rt.state.inline_image(Path::new("docs/spec.md"), "Art/Logo/none.png").is_none());
+
+    // The picture picker: larger, with a size for the previews.
+    f.click("tab:Blocks");
+    f.add("Lamp");
+    f.click("record-body");
+    f.rt.update(|s, _| s.ask_picture());
+    f.rt.frame(0.0);
+    let [_, _, w, _] = f.rt.presented("prompt").unwrap().0;
+    assert!(w > 704.0, "the dialog takes the room it has: {w}");
+    f.click("picture-tile:l");
+    assert_eq!(f.rt.state.settings.media_tile, "l");
+    f.click("picture-tile:m");
+    f.click("prompt-cancel");
+
+    // The category of a block: typed, or picked from those of other blocks.
+    f.click("record-extra");
+    f.enter("Systems");
+    f.cmd('s');
+    f.add("Gate");
+    f.click("record-extra");
+    f.click("category-pick:Systems");
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().extra.text, "Systems");
+    f.cmd('s');
+    assert_eq!(f.rt.state.blocks.iter().filter(|b| b.category == "Systems").count(), 2);
+
+    // The calendar opens on a press of the due date field and keeps its top from month to month.
+    f.click("tab:Tasks");
+    f.add("Oil");
+    f.click("record-extra");
+    assert!(f.rt.state.calendar.is_some());
+    let top = |f: &Fixture| f.rt.presented("calendar").unwrap().0;
+    let first = top(&f);
+    for _ in 0..12 {
+        f.click("calendar-next");
+        assert_eq!(top(&f)[1], first[1], "{:?}", f.rt.state.calendar);
+        assert_eq!(top(&f)[3], first[3]);
+    }
 }
