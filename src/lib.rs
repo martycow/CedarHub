@@ -28,6 +28,7 @@ pub mod media;
 pub mod model;
 pub mod paths;
 pub mod presets;
+pub mod project;
 pub mod stats;
 pub mod unity;
 pub mod store;
@@ -92,12 +93,15 @@ fn init() -> State {
     state.update_at_start = state.update_dest.is_some();
     // Delete moves entries to the Trash, where they can be put back.
     state.delete = workspace::Delete::Trash;
+    // The project's overview is the first thing seen.
+    state.set_tab(app::Tab::Overview);
     state
 }
 
 /// Headless snapshot scenes (`--snap out.png --scene dirty`): the first text file of the open root,
 /// optionally edited, with the unsaved-changes prompt or with the settings dialog.
 fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
+    s.set_tab(app::Tab::Files);
     if settings {
         s.open_settings();
     }
@@ -158,6 +162,24 @@ pub fn build() -> App<State> {
             ("dirty", |s| scene(s, true, false, false)),
             ("prompt", |s| scene(s, true, true, false)),
             ("settings", |s| scene(s, false, false, true)),
+            // The other sections of the settings.
+            ("settings-editor", |s| { s.settings_page = app::SettingsPage::Editor; scene(s, false, false, true) }),
+            ("settings-ai", |s| { s.settings_page = app::SettingsPage::Ai; scene(s, false, false, true) }),
+            ("settings-generation", |s| { s.settings_page = app::SettingsPage::Generation; scene(s, false, false, true) }),
+            ("settings-mcp", |s| { s.settings_page = app::SettingsPage::Mcp; scene(s, false, false, true) }),
+            ("settings-updates", |s| { s.settings_page = app::SettingsPage::Updates; scene(s, false, false, true) }),
+            // The wizard of a new project: its first step, and the one with the presets.
+            ("wizard", |s| s.open_wizard()),
+            ("wizard-blocks", |s| {
+                s.open_wizard();
+                if let Some(w) = s.wizard.as_mut() {
+                    (w.name, w.step, w.preset) = (rune::TextEdit::new("Night Line"), 2, Some(0));
+                }
+            }),
+            ("music", |s| {
+                s.set_tab(app::Tab::Generate);
+                s.ask_generate(generate::What::Music);
+            }),
             ("rename", |s| {
                 scene(s, false, false, false);
                 s.selected = s.doc.as_ref().map(|d| d.rel.clone());
@@ -257,8 +279,8 @@ pub fn build() -> App<State> {
                 s.ask_generate(generate::What::Image);
                 s.gen_via(generate::Via::Leonardo);
                 s.gen_set(|job| {
-                    job.leonardo.model = leonardo::model_index("concept-art").unwrap_or(0);
-                    job.leonardo.level = Some(1);
+                    job.leonardo.model = 0;
+                    job.leonardo.complexity = Some(1);
                     job.prompt = rune::TextEdit::new("The gate of the station at night, wide shot, fog");
                 });
             }),
@@ -304,12 +326,10 @@ pub fn build() -> App<State> {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Stats);
             }),
-            // The project's overview, as a press on its row of the tree shows it.
+            // The project's overview.
             ("game", |s| {
                 records_scene(s, app::Tab::Tasks);
-                s.set_tab(app::Tab::Files);
-                s.selected = None;
-                s.open_game_page();
+                s.set_tab(app::Tab::Overview);
             }),
             ("tasks", |s| records_scene(s, app::Tab::Tasks)),
             // An open task with two subtasks and the calendar of its due date; `tags` the tag editor.

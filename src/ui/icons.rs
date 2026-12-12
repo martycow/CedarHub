@@ -17,6 +17,8 @@ pub const PENCIL: &str = "M5 0h2v2h-2zM4 1h2v2h-2zM3 2h2v2h-2zM2 3h2v2h-2zM1 4h2
 pub const TRASH: &str = "M2 0h3v1h-3zM0 1h7v1h-7zM1 3h1v5h-1zM3 3h1v4h-1zM5 3h1v5h-1zM2 7h3v1h-3z";
 /// The mark of an AI operation: a four-point spark with a small one beside it.
 pub const SPARK: &str = "M3 0h1v7h-1zM0 3h7v1h-7zM2 2h3v3h-3zM7 6h1v3h-1zM6 7h3v1h-3z";
+/// A closed padlock: a folder that stays.
+pub const LOCK: &str = "M2 0h3v1h-3zM1 1h1v2h-1zM5 1h1v2h-1zM0 3h7v5h-7z";
 /// A star for the rating of a file.
 pub const STAR: &str = "M3 0h1v1h-1zM2 1h3v1h-3zM0 2h7v1h-7zM1 3h5v1h-5zM1 4h5v1h-5zM1 5h2v1h-2zM4 5h2v1h-2zM0 6h2v1h-2zM5 6h2v1h-2z";
 /// Fold everything: a bar with an arrow pointing up at it.
@@ -44,6 +46,33 @@ pub fn layered(layers: &[(&str, Color)], grid: (f32, f32), px: f32) -> El {
     icon
 }
 
+/// The logo, the Cedar Clerk: a letter per pixel (22 x 25), a dot for nothing. The app icon is
+/// made from the same file by `scripts/make-icon.py`.
+const LOGO: &str = include_str!("../../assets/icon/logo.txt");
+pub const LOGO_GRID: (f32, f32) = (22.0, 25.0);
+/// The colours of the letters, and the paper the logo stands on. The same in every skin.
+const LOGO_COLORS: [(char, u32); 7] = [('K', 0x0A2118), ('D', 0x143324), ('M', 0x24553A), ('L', 0x4A8A5A), ('R', 0xD95B48), ('r', 0xA33B32), ('o', 0xF49A7C)];
+const LOGO_PAPER: u32 = 0xFFF6E8;
+
+/// The logo on its paper tile, `px` points a pixel, with `margin` pixels of paper around it.
+pub fn logo(px: f32, margin: f32) -> El {
+    let color = |rgb: u32| rune::color::hex(&format!("#{rgb:06X}")).expect("a colour of the table");
+    let mut sprite = el().size(LOGO_GRID.0 * px, LOGO_GRID.1 * px);
+    for (y, line) in LOGO.lines().enumerate() {
+        let letters: Vec<char> = line.chars().collect();
+        let mut x = 0;
+        // Neighbours of one colour are one box.
+        while x < letters.len() {
+            let run = letters[x..].iter().take_while(|c| **c == letters[x]).count();
+            if let Some((_, rgb)) = LOGO_COLORS.iter().find(|(c, _)| *c == letters[x]) {
+                sprite = sprite.child(el().absolute(x as f32 * px, y as f32 * px).size(run as f32 * px, px).fill(color(*rgb)));
+            }
+            x += run;
+        }
+    }
+    el().a11y_hidden().padding(margin * px).fill(color(LOGO_PAPER)).child(sprite)
+}
+
 pub fn icon(path: &str, grid: (f32, f32), px: f32, color: Color) -> El {
     layered(&[(path, color)], grid, px)
 }
@@ -52,6 +81,15 @@ pub fn icon(path: &str, grid: (f32, f32), px: f32, color: Color) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_logo_fills_its_grid_with_known_letters() {
+        assert_eq!(LOGO.lines().count() as f32, LOGO_GRID.1);
+        for line in LOGO.lines() {
+            assert_eq!(line.chars().count() as f32, LOGO_GRID.0);
+            assert!(line.chars().all(|c| c == '.' || LOGO_COLORS.iter().any(|(l, _)| *l == c)), "{line}");
+        }
+    }
 
     #[test]
     fn every_icon_parses_inside_its_grid() {
@@ -69,6 +107,7 @@ mod tests {
             (PLUS, (5.0, 5.0), 2),
             (PENCIL, (7.0, 7.0), 6),
             (TRASH, (7.0, 8.0), 6),
+            (LOCK, (7.0, 8.0), rects(LOCK).count()),
         ] {
             let all: Vec<_> = rects(path).collect();
             assert_eq!(all.len(), count, "{path}");

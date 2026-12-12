@@ -68,6 +68,10 @@ impl Fixture {
         }
         panic!("timed out waiting for {what}");
     }
+    /// Nothing generated was saved: the usual folder is empty.
+    fn saved_none(&self) -> bool {
+        fs::read_dir(self.root().join("Concept")).unwrap().next().is_none()
+    }
     fn error(&self) -> Option<String> {
         match &self.rt.state.notice {
             Some(Notice::Error(e)) => Some(e.clone()),
@@ -80,6 +84,8 @@ fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
     fs::create_dir_all(root.join("notes")).unwrap();
+    // The project spells one of the folders every project has in its own way.
+    fs::create_dir_all(root.join("art")).unwrap();
     fs::write(root.join("notes/relay.md"), "# Relay\n").unwrap();
     fs::write(root.join("other.txt"), "other").unwrap();
     fs::write(root.join("win.txt"), "a\r\nb\r\n").unwrap();
@@ -102,7 +108,7 @@ fn fixture() -> Fixture {
 fn tree_shows_the_chosen_root_and_expands_folders() {
     let mut f = fixture();
     let names: Vec<_> = f.rt.state.rows.iter().map(|r| r.name.clone()).collect();
-    assert_eq!(names, ["notes", "blob.bin", "other.txt", "win.txt"]);
+    assert_eq!(names, ["art", "Concept", "Docs", "notes", "References", "Screenshots", "blob.bin", "other.txt", "win.txt"]);
     assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_none());
     f.click_path("notes");
     assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_some());
@@ -286,9 +292,9 @@ fn top_bar_starts_after_the_window_buttons() {
     let free = f.rt.find("logo-icon").unwrap().0;
     f.rt.set_titlebar_inset(78.0);
     f.rt.frame(0.0);
-    // `find` gives the centre of the 22 pt icon.
+    // `find` gives the centre of the 28 pt logo.
     let (x, _) = f.rt.find("logo-icon").unwrap();
-    assert!(x > free && x - 11.0 > 78.0, "the logo starts right of the macOS window buttons: {x}");
+    assert!(x > free && x - 14.0 > 78.0, "the logo starts right of the macOS window buttons: {x}");
 }
 
 #[test]
@@ -297,6 +303,7 @@ fn heading_sizes_change_within_limits_and_persist() {
     let mut f = fixture();
     f.open_relay();
     f.click("settings");
+    f.click("settings-page:editor");
     f.click("h1-inc");
     f.click("h2-dec");
     assert_eq!((f.rt.state.settings.h1_steps, f.rt.state.settings.h2_steps), (H1_STEPS.default + 1, H2_STEPS.default - 1));
@@ -1067,6 +1074,7 @@ fn api_keys_go_to_the_credential_store_and_never_to_a_file() {
     let keys = Credentials::memory();
     f.rt.state.keys = keys.clone();
     f.click("settings");
+    f.click("settings-page:ai");
     assert_eq!(f.rt.state.settings.ai_provider, Provider::LmStudio);
     assert!(f.rt.find("ai-key").is_none() && f.rt.find("ai-url").is_some());
     f.click("provider:claude");
@@ -1192,7 +1200,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     f.cmd('s');
     // The project's overview has none.
     f.click("tab:Files");
-    f.click("tree-overview");
+    f.click("tab:Overview");
     assert!(f.rt.find("game-field:genre").is_some() && f.rt.find("text-ai:develop").is_none());
 }
 
@@ -1469,7 +1477,7 @@ fn statistics_count_the_tracker_and_the_files_and_open_the_heaviest() {
         assert!(f.rt.find(key).is_some(), "{key} is shown");
     }
     let files = f.rt.state.files.clone().expect("the files are counted");
-    assert_eq!((files.files, files.folders), (5, 1), "the database folder is hidden and not counted");
+    assert_eq!((files.files, files.folders), (5, 6), "the required folders count, the hidden database folder does not");
     assert_eq!(files.heaviest[0], (PathBuf::from("notes/big.png"), 5000));
     assert_eq!(files.largest_folder.as_ref().map(|(p, _)| p.clone()), Some(PathBuf::from("notes")));
     let k = cedarhub::stats::tracker(&f.rt.state.tasks, &f.rt.state.tags, &f.rt.state.today);
@@ -1498,9 +1506,11 @@ fn settings_show_sections_and_a_stored_key_loads_the_model_list() {
     f.rt.state.models_runner = listed;
     f.rt.state.keys = Credentials::memory();
     f.click("settings");
-    for key in ["settings-appearance", "settings-editor", "settings-ai", "settings-generation"] {
-        assert!(f.rt.find(key).is_some(), "{key} is a section");
+    for id in ["appearance", "editor", "generation", "mcp", "updates", "ai"] {
+        f.click(&format!("settings-page:{id}"));
+        assert!(f.rt.find(&format!("settings-{id}")).is_some(), "{id} is a section");
     }
+    assert!(f.rt.find("settings-appearance").is_none(), "one section shows at a time");
     assert!(f.rt.find("context-files").is_none(), "context files are gone from Settings");
 
     // Without a key nothing is asked.
@@ -2408,11 +2418,11 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     assert!(f.rt.find("gen-picture").is_some());
-    assert!(!f.root().join("generated").exists(), "nothing is written before Save");
+    assert!(f.saved_none(), "nothing is written before Save");
 
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("generated/a-lamp-in-fog.png").is_file());
+    assert!(f.root().join("Concept/a-lamp-in-fog.png").is_file());
     assert_eq!(f.rt.state.tab, Tab::Generate);
     assert!(f.rt.find("asset-image").is_some(), "the saved picture is open, in Generate");
 
@@ -2420,14 +2430,14 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     // The form kept the prompt and the size, and the saved file is listed in the tab.
     f.click("asset-close");
     f.click("tab:Generate");
-    assert!(f.rt.find(&path_key("generated", Path::new("generated/a-lamp-in-fog.png"))).is_some());
+    assert!(f.rt.find(&path_key("generated", Path::new("Concept/a-lamp-in-fog.png"))).is_some());
     f.click("gen-send");
     f.settle("the second picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     // Another kind cannot take the form's place while a result waits.
     f.click("gen-start:sound");
     assert!(f.error().is_some() && f.rt.state.gen_job.as_ref().unwrap().what == What::Image);
     f.click("gen-cancel");
-    assert_eq!(fs::read_dir(f.root().join("generated")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(f.root().join("Concept")).unwrap().count(), 1);
     let job = f.rt.state.gen_job.as_ref().unwrap();
     assert!(job.stage == GenStage::Edit && job.results.is_empty() && job.prompt.text == "A lamp in fog");
     // Close puts the form away.
@@ -2527,7 +2537,7 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     f.click("tab:Generate");
     f.click("gen-start:image");
     f.click("gen-via:leonardo");
-    f.click("gen-model:concept-art");
+    f.click("gen-model:openai/gpt-image-2.6-flare");
     assert!(f.rt.find("gen-game-style:none").is_some() && f.rt.find("gen-style-delete").is_none());
 
     // A style needs its words and a name; it is a file next to the settings, never in the project.
@@ -2541,7 +2551,7 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     assert_eq!(f.error(), None);
     let file = f.root().join("../config/styles/Cedar.json");
     let saved = fs::read_to_string(&file).unwrap();
-    assert!(saved.contains("muted teal and rust") && saved.contains("concept-art"), "{saved}");
+    assert!(saved.contains("muted teal and rust") && saved.contains("gpt-image-2.6-flare"), "{saved}");
     assert!(f.disk("../config/settings.toml").contains("gen_style = \"Cedar\""));
     assert!(f.rt.find("gen-game-style:Cedar").is_some());
     // The same name again is refused: a style is never replaced.
@@ -2557,7 +2567,7 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     f.click("gen-send");
     f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     let sent = SENT.lock().unwrap().clone();
-    assert_eq!((sent[0].prompt.as_str(), sent[0].via, sent[0].model()), ("A gate at night, muted teal and rust, pixel grain", Via::Leonardo, "Concept Art"));
+    assert_eq!((sent[0].prompt.as_str(), sent[0].via, sent[0].model()), ("A gate at night, muted teal and rust, pixel grain", Via::Leonardo, "GPT Image 2.6 Flare"));
     f.click("gen-cancel");
 
     // A form opened later starts in the style, on its model.
@@ -2569,7 +2579,7 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     });
     f.click("gen-start:image");
     let job = f.rt.state.gen_job.as_ref().unwrap();
-    assert_eq!((job.via, job.leonardo.model().id, job.style_text.text.as_str()), (Via::Leonardo, "concept-art", "muted teal and rust, pixel grain"));
+    assert_eq!((job.via, job.leonardo.model().id, job.style_text.text.as_str()), (Via::Leonardo, "openai/gpt-image-2.6-flare", "muted teal and rust, pixel grain"));
 
     // None takes the words away; Delete takes two presses and removes only the style's file.
     f.click("gen-game-style:none");
@@ -2580,7 +2590,7 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     assert!(file.is_file(), "the first press only asks");
     f.click("gen-style-delete");
     assert!(!file.exists() && f.rt.find("gen-game-style:Cedar").is_none());
-    assert!(f.root().join("generated").read_dir().map_or(true, |mut d| d.next().is_none()), "nothing was saved into the project");
+    assert!(f.root().join("Concept").read_dir().map_or(true, |mut d| d.next().is_none()), "nothing was saved into the project");
 }
 
 #[test]
@@ -2604,18 +2614,20 @@ fn the_update_is_looked_for_and_installed_only_after_a_confirmation() {
     use cedarhub::app::UpdateState;
     use cedarhub::update::Found;
     static INSTALLED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    fn found() -> Result<Found, String> {
+    fn found(_: &Path) -> Result<Found, String> {
         Ok(Found { behind: 2, subjects: vec!["Style presets".to_string(), "Spending".to_string()] })
     }
-    fn install(dest: &Path) -> Result<String, String> {
+    fn install(repo: &Path, dest: &Path) -> Result<String, String> {
+        assert!(cedarhub::update::is_checkout(repo));
         INSTALLED.lock().unwrap().push(dest.to_path_buf());
         Ok("Installed /Applications/CedarHub.app".to_string())
     }
     let mut f = fixture();
-    f.rt.state.update_checker = || Err("git fetch failed: no network".to_string());
+    f.rt.state.update_checker = |_| Err("git fetch failed: no network".to_string());
     f.rt.state.update_installer = install;
     assert_eq!(f.rt.state.update, UpdateState::Idle, "nothing is looked for on its own in a build that is not installed");
     f.click("settings");
+    f.click("settings-page:updates");
     assert!(f.rt.find("update-not-installed").is_some());
     f.click("update-check");
     f.settle("the check", |s| !matches!(s.update, UpdateState::Checking));
@@ -2669,34 +2681,31 @@ fn leonardo_takes_references_a_seed_and_a_size_of_ones_own_only_where_the_model_
         f.rt.frame(0.5);
         f.click(key);
     };
-    let style = leonardo::REF_KINDS.iter().position(|k| k.0 == "style").unwrap();
-    let pose = leonardo::REF_KINDS.iter().position(|k| k.0 == "pose").unwrap();
-
-    // Phoenix takes style, content, character and image to image, tiling, no transparency.
-    assert!(f.rt.find("gen-guide-add:style").is_some() && f.rt.find("gen-guide-add:pose").is_none());
-    assert!(f.rt.find("gen-tiling").is_some() && f.rt.find("gen-transparency").is_none());
-    f.rt.update(|s, _| s.gen_guide_path(pose, &gate));
-    assert!(f.error().is_some_and(|e| e.contains("takes no such reference")), "{:?}", f.error());
-    f.rt.update(|s, _| s.gen_guide_path(style, &bad));
+    // Nano Banana 3 takes only its listed sizes: a ratio, then one of three sizes of it.
+    assert!(f.rt.find("gen-guide-add").is_some() && f.rt.find("gen-size:custom").is_none() && f.rt.find("gen-levels").is_none());
+    pick(&mut f, "gen-ratio:16:9");
+    pick(&mut f, "gen-size:2720x1530");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.dimensions(), (2720, 1530));
+    pick(&mut f, "gen-ratio:1:1");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.dimensions(), (2048, 2048), "the scale stays with another ratio");
+    f.rt.update(|s, _| s.gen_guide_path(&bad));
     assert!(f.error().is_some_and(|e| e.contains("not a PNG")), "{:?}", f.error());
     assert!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.is_empty());
 
-    // Concept Art takes the pose too. One of a kind where the model says one.
-    pick(&mut f, "gen-model:concept-art");
-    assert!(f.rt.find("gen-guide-add:pose").is_some() && f.rt.find("gen-transparency").is_some());
-    f.rt.update(|s, _| s.gen_guide_path(style, &gate));
-    f.rt.update(|s, _| s.gen_guide_path(pose, &gate));
-    f.rt.update(|s, _| s.gen_guide_path(pose, &gate));
-    assert!(f.error().is_some_and(|e| e.contains("at most 1")), "{:?}", f.error());
+    // GPT Image 2.6 Flare takes a size of one's own; references stay with a change of model.
+    f.rt.update(|s, _| s.gen_guide_path(&gate));
+    pick(&mut f, "gen-model:openai/gpt-image-2.6-flare");
+    for _ in 0..leonardo::MAX_REFS {
+        f.rt.update(|s, _| s.gen_guide_path(&gate));
+    }
+    assert!(f.error().is_some_and(|e| e.contains("At most 6")), "{:?}", f.error());
     f.rt.frame(0.5);
-    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.len(), 2);
+    pick(&mut f, "gen-guide-drop:6");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.len(), 5);
     assert!(f.rt.find("gen-guides-note").is_some());
-    pick(&mut f, "gen-guide-strength:1:HIGH");
     pick(&mut f, "gen-transparency");
     pick(&mut f, "gen-count:3");
-    pick(&mut f, "gen-seed");
-    f.enter("42");
-    // A size of one's own starts from the listed one and is brought inside the model's limits.
+    // It starts from the listed size and is brought inside the model's limits.
     pick(&mut f, "gen-size:custom");
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().width.text, "1024");
     pick(&mut f, "gen-width");
@@ -2710,19 +2719,18 @@ fn leonardo_takes_references_a_seed_and_a_size_of_ones_own_only_where_the_model_
     let sent = SENT.lock().unwrap().clone();
     let body: serde_json::Value = serde_json::from_str(&leonardo::create(&sent[0].leonardo, &sent[0].prompt, "k").body).unwrap();
     let parameters = &body["parameters"];
-    assert_eq!((parameters["width"].as_u64(), parameters["height"].as_u64(), parameters["quantity"].as_u64(), parameters["seed"].as_u64()), (Some(1584), Some(768), Some(3), Some(42)));
+    assert_eq!((parameters["width"].as_u64(), parameters["height"].as_u64(), parameters["quantity"].as_u64()), (Some(3840), Some(1280), Some(3)));
     assert_eq!(parameters["transparency"], serde_json::json!(true));
-    assert_eq!(parameters["guidances"]["style"][0]["strength"], "HIGH");
-    assert_eq!(parameters["guidances"]["style"][0]["image"]["type"], "BASE64");
-    assert!(parameters["guidances"]["pose"][0]["image"]["data"].as_str().is_some_and(|d| !d.is_empty()));
+    let refs = parameters["guidances"]["image_reference"].as_array().unwrap();
+    assert_eq!((refs.len(), refs[0]["image"]["type"].as_str()), (5, Some("BASE64")));
+    assert!(refs[0]["image"]["data"].as_str().is_some_and(|d| !d.is_empty()));
     assert_eq!(body["public"], serde_json::json!(false));
 
-    // A model that takes none of this gets none of it.
+    // Back to the model with listed sizes: the size of one's own goes away.
     f.click("gen-cancel");
-    pick(&mut f, "gen-model:ideogram-v3.0");
-    assert!(f.rt.find("gen-guides").is_none() && f.rt.find("gen-transparency").is_none());
+    pick(&mut f, "gen-model:google/gemini-nano-banana-3");
     let job = f.rt.state.gen_job.as_ref().unwrap();
-    assert!(job.leonardo.refs.is_empty() && !job.leonardo.transparency);
+    assert_eq!((job.leonardo.custom, job.leonardo.dimensions(), job.leonardo.refs.len()), (None, (1024, 1024), 5));
 }
 
 #[test]
@@ -2743,7 +2751,7 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     f.click("gen-start:image");
     assert!(f.rt.find("gen-via:openai").is_some() && f.rt.find("gen-models").is_none(), "OpenAI is where it starts");
     f.click("gen-via:leonardo");
-    assert!(f.rt.find("gen-level:ULTRA").is_some(), "Phoenix has three modes");
+    assert!(f.rt.find("gen-models").is_some() && f.rt.find("gen-levels").is_none(), "Nano Banana 3 has no quality setting");
 
     // The settings scroll on their own, so each one is brought into sight before the press.
     let pick = |f: &mut Fixture, key: &str| {
@@ -2753,17 +2761,17 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
         f.click(key);
     };
     // Picks a model does not take go away with the model.
-    pick(&mut f, "gen-level:ULTRA");
-    pick(&mut f, "gen-model:concept-art");
-    assert!(f.rt.find("gen-level:ULTRA").is_none());
+    pick(&mut f, "gen-model:openai/gpt-image-2.6-flare");
+    pick(&mut f, "gen-level:HIGH");
+    pick(&mut f, "gen-model:google/gemini-nano-banana-3");
+    assert!(f.rt.find("gen-level:HIGH").is_none());
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.level, None);
-    pick(&mut f, "gen-level:QUALITY");
+    pick(&mut f, "gen-model:openai/gpt-image-2.6-flare");
+    pick(&mut f, "gen-level:HIGH");
     pick(&mut f, "gen-style:Game Concept");
-    pick(&mut f, "gen-contrast:HIGH");
-    pick(&mut f, "gen-size:1344x768");
+    pick(&mut f, "gen-complexity:MEDIUM");
+    pick(&mut f, "gen-size:1376x768");
     pick(&mut f, "gen-count:2");
-    pick(&mut f, "gen-negative");
-    f.enter("text, logo");
     f.click("gen-prompt");
     f.enter("The gate of the station at night");
     assert!(SENT.lock().unwrap().is_empty(), "nothing is sent before Send");
@@ -2773,28 +2781,28 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     let sent = SENT.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     let request = &sent[0];
-    assert_eq!((request.what, request.via, request.provider(), request.model()), (What::Image, Via::Leonardo, "Leonardo", "Concept Art"));
+    assert_eq!((request.what, request.via, request.provider(), request.model()), (What::Image, Via::Leonardo, "Leonardo", "GPT Image 2.6 Flare"));
     assert_eq!(request.prompt, "The gate of the station at night");
     let body: serde_json::Value = serde_json::from_str(&leonardo::create(&request.leonardo, &request.prompt, "k").body).unwrap();
     assert_eq!(body, serde_json::json!({
-        "model": "concept-art", "public": false,
-        "parameters": { "prompt": "The gate of the station at night", "width": 1344, "height": 768, "quantity": 2, "mode": "QUALITY",
-            "style_ids": ["09d2b5b5-d7c5-4c02-905d-9f84051640f4"], "contrast": "HIGH", "negative_prompt": "text, logo", "prompt_enhance": "OFF" },
+        "model": "openai/gpt-image-2.6-flare", "public": false,
+        "parameters": { "prompt": "The gate of the station at night", "width": 1376, "height": 768, "quantity": 2, "quality": "HIGH",
+            "style_ids": ["09d2b5b5-d7c5-4c02-905d-9f84051640f4"], "complexity": "MEDIUM", "prompt_enhance": "OFF" },
     }));
 
     // Both pictures are here; nothing is a file yet.
     assert!(f.rt.find("gen-picture").is_some() && f.rt.find("gen-result:2").is_some());
-    assert!(!f.root().join("generated").exists());
+    assert!(f.saved_none());
     f.click("gen-result:2");
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().shown, 1);
     f.click("gen-keep-all");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("generated/the-gate-of-the-station-at.png").is_file());
-    assert!(f.root().join("generated/the-gate-of-the-station-at 2.png").is_file());
+    assert!(f.root().join("Concept/the-gate-of-the-station-at.png").is_file());
+    assert!(f.root().join("Concept/the-gate-of-the-station-at 2.png").is_file());
 
     // The dialog opens on Leonardo and that model the next time, and "Save this one" keeps one.
-    assert_eq!((f.rt.state.settings.image_via.as_str(), f.rt.state.settings.leonardo_model.as_str()), ("leonardo", "concept-art"));
-    assert!(f.disk("../config/settings.toml").contains("leonardo_model = \"concept-art\""));
+    assert_eq!((f.rt.state.settings.image_via.as_str(), f.rt.state.settings.leonardo_model.as_str()), ("leonardo", "openai/gpt-image-2.6-flare"));
+    assert!(f.disk("../config/settings.toml").contains("leonardo_model = \"openai/gpt-image-2.6-flare\""));
     f.click("asset-close");
     f.click("tab:Generate");
     f.click("gen-cancel");
@@ -2805,8 +2813,8 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     f.click("gen-send");
     f.settle("the second pair", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     f.click("gen-keep");
-    assert!(f.root().join("generated/fog.png").is_file());
-    assert_eq!(fs::read_dir(f.root().join("generated")).unwrap().count(), 3);
+    assert!(f.root().join("Concept/fog.png").is_file());
+    assert_eq!(fs::read_dir(f.root().join("Concept")).unwrap().count(), 3);
 }
 
 #[test]
@@ -2855,28 +2863,27 @@ fn the_prompt_writer_asks_ai_for_a_prompt_for_the_picked_model_and_only_fills_th
     assert!(ASKS.lock().unwrap().is_empty(), "nothing is sent before Send");
     let ask = f.rt.state.ai_job.as_ref().unwrap().ask.clone();
     assert_eq!((ask.mode, ask.provider, ask.images.len()), (Mode::Prompt, Provider::LmStudio, 1));
-    assert!(ask.text.contains("Target model: Leonardo Phoenix 1.0 (phoenix-v1.0)") && ask.text.contains("Brief:\nthe gate at night"));
-    assert!(ask.text.contains("Negative prompt: taken") && ask.text.contains("1 attached (ref.png)"));
+    assert!(ask.text.contains("Target model: Leonardo Nano Banana 3 (google/gemini-nano-banana-3)") && ask.text.contains("Brief:\nthe gate at night"));
+    assert!(ask.text.contains("no separate negative prompt") && ask.text.contains("1 attached (ref.png)"));
     assert!(f.rt.state.ai_job.as_ref().unwrap().subject.contains("1 reference picture(s) (ref.png)"));
     f.click("ai-send");
     f.settle("the prompt", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done));
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().prompt.text, "", "the reply is reviewed first");
 
-    // Kept, it fills the prompt and the "leave out" field, and that is all.
+    // Kept, it fills the prompt, and that is all.
     f.click("ai-keep");
     let job = f.rt.state.gen_job.as_ref().unwrap();
-    assert_eq!((job.prompt.text.as_str(), job.negative.text.as_str()), ("A station gate at night in thick fog, one lamp, wide shot.", "text, logo"));
-    assert!(job.stage == GenStage::Edit && f.rt.state.prompt.is_none() && !f.root().join("generated").exists());
+    assert_eq!(job.prompt.text, "A station gate at night in thick fog, one lamp, wide shot.");
+    assert!(job.stage == GenStage::Edit && f.rt.state.prompt.is_none() && f.saved_none());
     assert_eq!(ASKS.lock().unwrap().len(), 1);
 
-    // A model with no negative prompt is told so, and the claude command gets no pictures.
-    f.click("gen-model:flux-dev");
+    // The claude command gets no pictures.
     f.rt.update(|s, _| s.settings.ai_provider = Provider::ClaudeCode);
     f.rt.frame(0.5);
     f.click("gen-write");
     let job = f.rt.state.ai_job.as_ref().unwrap();
     assert!(job.ask.images.is_empty() && job.subject.contains("not sent"));
-    assert!(job.ask.text.contains("Negative prompt: not taken") && job.ask.text.contains("picked but not attached"));
+    assert!(job.ask.text.contains("picked but not attached"));
     f.click("prompt-cancel");
     f.click("gen-ref-drop:1");
     assert!(f.rt.state.gen_job.as_ref().unwrap().refs.is_empty());
@@ -2901,6 +2908,7 @@ fn the_leonardo_key_is_kept_in_the_credential_store_only() {
     let mut f = fixture();
     f.rt.state.keys = Credentials::memory();
     f.click("settings");
+    f.click("settings-page:generation");
     f.settle("the key states", |s| s.media_keys.iter().all(|k| k.state == cedarhub::ai::KeyState::Missing));
     for (id, service, secret) in [("leonardo-key", cedarhub::leonardo::SERVICE, "leo-secret-1")] {
         f.click(id);
@@ -2946,7 +2954,7 @@ fn a_generated_sound_needs_its_own_key_and_opens_in_the_player() {
     f.settle("the sound", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     assert!(f.rt.find("gen-sound").is_some());
     f.click("gen-keep");
-    assert_eq!(fs::read(f.root().join("generated/wind-in-the-wires.mp3")).unwrap(), b"ID3 not really a sound");
+    assert_eq!(fs::read(f.root().join("Concept/wind-in-the-wires.mp3")).unwrap(), b"ID3 not really a sound");
     assert!(f.rt.find("player-play").is_some(), "the saved sound is in the player");
 }
 
@@ -3002,7 +3010,7 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     f.settle("the model", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("generated/a-rusty-lamp.glb").is_file());
+    assert!(f.root().join("Concept/a-rusty-lamp.glb").is_file());
     assert!(f.rt.find("model-view").is_some(), "the saved model is in the viewer");
 
     f.click("asset-to-blender");
@@ -3011,7 +3019,7 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     f.settle("the import", |s| s.to_blender_busy.is_none());
     let imports = IMPORTS.lock().unwrap().clone();
     assert_eq!(imports.len(), 1);
-    assert!(imports[0].0 == "uvx mcp-for-blender" && imports[0].1.ends_with("generated/a-rusty-lamp.glb"));
+    assert!(imports[0].0 == "uvx mcp-for-blender" && imports[0].1.ends_with("Concept/a-rusty-lamp.glb"));
     assert_eq!(f.error(), None);
 }
 
@@ -3111,7 +3119,7 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     // So is the game's folder; the Overview row shows the page. Nothing is written by opening it.
     f.click_path("Game");
     assert!(f.rt.find("game-page").is_none());
-    f.click("tree-overview");
+    f.click("tab:Overview");
     assert!(f.rt.find("game-page").is_some() && f.rt.find("game-unsaved").is_none());
     assert!(!f.root().join(".cedarhub/game.json").exists());
     assert!(f.rt.find("game-stat:open").is_some() && f.rt.find("game-next:1").is_some() && f.rt.find("game-next:3").is_none());
@@ -3148,15 +3156,16 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     assert!(!f.rt.state.dirty());
     assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "Cozy survival");
 
-    // A file row puts the page away; the folder brings it back with what was saved.
+    // Another tab puts the page away; Overview brings it back with what was saved.
+    f.click("tab:Files");
     f.click_path("other.txt");
     assert!(f.rt.find("game-page").is_none());
-    f.click("tree-overview");
+    f.click("tab:Overview");
     assert!(f.rt.find("game-page").is_some());
-    // The file that was open comes back by its row.
-    f.click_path("other.txt");
+    // The file that was open is still in Project Files.
+    f.click("tab:Files");
     assert!(f.rt.find("game-page").is_none() && f.rt.find("editor").is_some());
-    f.click("tree-overview");
+    f.click("tab:Overview");
     assert_eq!(f.rt.state.game_page.as_ref().unwrap().fields[1].text, "Cozy survival");
 
     // A task of "Next up" opens in Tasks.
@@ -3213,7 +3222,7 @@ fn a_card_gives_a_named_character_its_description_and_pictures_and_can_be_switch
 
     f.click("gen-start:image");
     f.click("gen-via:leonardo");
-    f.click("gen-model:phoenix-v1.0");
+    f.click("gen-model:google/gemini-nano-banana-3");
     assert!(f.rt.find("gen-cards").is_none(), "no card is named yet");
 
     // The brief names the card in Russian, with a case ending: the chip shows.
@@ -3231,14 +3240,13 @@ fn a_card_gives_a_named_character_its_description_and_pictures_and_can_be_switch
     f.click("ai-keep");
 
     // Send: the written prompt has the description, so it is not added again; the card's
-    // picture goes to Leonardo as a character reference.
+    // picture goes to Leonardo as a reference.
     f.click("gen-send");
     f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     let sent = SENT.lock().unwrap().clone();
     assert_eq!(sent[0].prompt, "A tall grey-bearded man of sixty in a navy coat on a beach at dusk.");
-    let kind = cedarhub::leonardo::REF_KINDS.iter().position(|k| k.0 == "character").unwrap();
     assert_eq!(sent[0].leonardo.refs.len(), 1);
-    assert_eq!((sent[0].leonardo.refs[0].kind, sent[0].leonardo.refs[0].name.as_str()), (kind, "russell.png (Russell)"));
+    assert_eq!(sent[0].leonardo.refs[0].name, "russell.png (Russell)");
     assert!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.is_empty(), "the form's own references are not changed");
     f.click("gen-cancel");
 
@@ -3485,9 +3493,9 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
     f.rt.state.gen_runner = fake;
     f.rt.state.keys = Credentials::memory();
     f.click("tab:Generate");
-    assert_eq!(f.rt.state.gen_dir(), Path::new("generated"));
+    assert_eq!(f.rt.state.gen_dir(), Path::new("Concept"));
     f.click("generated-folder");
-    assert!(f.rt.find(&path_key("save-into", Path::new("generated"))).is_some(), "the usual folder is offered before it exists");
+    assert!(f.rt.find(&path_key("save-into", Path::new("Concept"))).is_some(), "the usual folder is offered");
     f.click(&path_key("save-into", Path::new("art")));
     assert_eq!(f.error(), None);
     assert!(f.rt.state.prompt.is_none());
@@ -3505,7 +3513,7 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
     assert!(f.rt.find("gen-dir").is_some(), "the folder can still be changed before Save");
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("art/a-lamp-in-fog.png").is_file() && !f.root().join("generated").exists());
+    assert!(f.root().join("art/a-lamp-in-fog.png").is_file() && f.saved_none());
     // The saved picture is shown in Generate itself, next to the list; Close puts it away.
     assert_eq!(f.rt.state.tab, Tab::Generate);
     assert!(f.rt.find("asset-image").is_some() && f.rt.find("generated").is_some());
@@ -3537,7 +3545,7 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
 
     // A picked folder that is gone falls back to the usual one.
     f.rt.update(|s, _| s.settings.gen_dir = "no/such".to_string());
-    assert_eq!(f.rt.state.gen_dir(), Path::new("generated"));
+    assert_eq!(f.rt.state.gen_dir(), Path::new("Concept"));
     // Files of one prompt are one series; the number of a taken name tells them apart.
     assert_eq!(cedarhub::media::series("russel-an-anthro-upright 10.jpg"), ("russel an anthro upright".to_string(), Some(10)));
     assert_eq!(cedarhub::media::series("a-lamp-in-fog.png"), ("a lamp in fog".to_string(), None));
@@ -3833,7 +3841,7 @@ fn a_generated_picture_keeps_its_prompt_and_settings() {
     assert!(f.rt.state.asset_meta.settings.contains("OpenAI"), "{}", f.rt.state.asset_meta.settings);
     // It stays with the file when the file is renamed.
     let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
-    store.rename_path(Path::new("generated/a-lamp-in-fog.png"), Path::new("art/lamp.png")).unwrap();
+    store.rename_path(Path::new("Concept/a-lamp-in-fog.png"), Path::new("art/lamp.png")).unwrap();
     assert_eq!(store.file_meta(Path::new("art/lamp.png")).unwrap().prompt, "A lamp in fog");
 }
 
@@ -3841,6 +3849,7 @@ fn a_generated_picture_keeps_its_prompt_and_settings() {
 fn settings_manage_the_mcp_server() {
     let mut f = fixture();
     f.click("settings");
+    f.click("settings-page:mcp");
     assert!(f.rt.find("settings-mcp").is_some());
     // The card stands below the fold of the test window, so its switches are pressed by name.
     let press = |f: &mut Fixture, key: &str| {
@@ -4029,7 +4038,7 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    let first = PathBuf::from("generated/a-lamp-in-fog.png");
+    let first = PathBuf::from("Concept/a-lamp-in-fog.png");
     assert_eq!(f.rt.state.asset.as_ref().map(|a| a.rel.clone()), Some(first.clone()));
     f.click("asset-vary");
     assert_eq!(f.error(), None);
@@ -4045,7 +4054,7 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     // The new picture names its source, and the source lists the variation.
     let second = f.rt.state.asset.as_ref().map(|a| a.rel.clone()).unwrap();
     assert_ne!(second, first);
-    assert_eq!(f.rt.state.asset_meta.parent, "generated/a-lamp-in-fog.png");
+    assert_eq!(f.rt.state.asset_meta.parent, "Concept/a-lamp-in-fog.png");
     f.click("asset-parent");
     assert_eq!(f.rt.state.asset.as_ref().map(|a| a.rel.clone()), Some(first.clone()));
     assert_eq!(f.rt.state.asset_children, [cedarhub::workspace::slashed(&second)]);
@@ -4484,4 +4493,162 @@ fn a_picture_path_from_the_project_top_shows_and_the_picker_and_calendar_behave(
         assert_eq!(top(&f)[1], first[1], "{:?}", f.rt.state.calendar);
         assert_eq!(top(&f)[3], first[3]);
     }
+}
+
+#[test]
+fn every_project_has_its_folders_and_they_stay_while_their_contents_are_free() {
+    use cedarhub::workspace::REQUIRED_DIRS;
+    let mut f = fixture();
+    assert_eq!(REQUIRED_DIRS, ["Art", "Concept", "Docs", "References", "Screenshots"]);
+    for dir in REQUIRED_DIRS {
+        assert!(f.root().join(dir).is_dir(), "{dir} is made when the project opens");
+    }
+    assert!(matches!(&f.rt.state.notice, Some(Notice::Info(n)) if n.contains("Concept") && !n.contains("Art")), "what was added is said; `art` was there: {:?}", f.rt.state.notice);
+
+    // Neither Delete nor Rename opens its dialog, for the project's own spelling too.
+    for dir in ["art", "Concept"] {
+        f.click_path(dir);
+        f.rt.update(|s, _| s.ask_delete());
+        assert!(f.rt.state.prompt.is_none() && f.error().is_some_and(|e| e.contains("every project has")), "{dir}");
+        f.rt.update(|s, _| s.ask_rename());
+        assert!(f.rt.state.prompt.is_none(), "{dir}");
+    }
+    // Media refuses the same.
+    fs::write(f.root().join("Concept/a.txt"), "a").unwrap();
+    f.rt.update(|s, _| {
+        s.media_dir = PathBuf::from("Concept");
+        s.ask_delete_media_folder();
+    });
+    assert!(f.rt.state.prompt.is_none() && f.root().join("Concept/a.txt").is_file());
+
+    // What is inside, a folder of the same name deeper down included, is renamed and deleted as usual.
+    fs::create_dir_all(f.root().join("Concept/Art")).unwrap();
+    f.rt.update(|s, _| {
+        s.rebuild_rows();
+        s.selected = Some(PathBuf::from("Concept/Art"));
+        s.ask_delete();
+    });
+    assert!(f.rt.state.prompt.is_some());
+}
+
+#[test]
+fn the_wizard_makes_an_empty_project_and_opens_it() {
+    let mut f = fixture();
+    let parent = fs::canonicalize(f.tmp.path()).unwrap();
+    f.click("new-project");
+    assert!(f.rt.find("wizard-name").is_some());
+    assert_eq!(fs::canonicalize(&f.rt.state.wizard.as_ref().unwrap().parent).unwrap(), parent, "it starts beside the open project");
+    // A name that is taken is refused and nothing is made.
+    f.click("wizard-name");
+    f.enter("project");
+    f.click("wizard-next");
+    assert!(f.rt.find("wizard-error").is_some() && f.rt.state.wizard.as_ref().unwrap().step == 0);
+    f.cmd('a');
+    f.rt.update(|s, _| s.wizard.as_mut().unwrap().name = rune::TextEdit::new("Night Line"));
+    f.click("wizard-next");
+    f.click("wizard-field:pitch");
+    f.enter("A lamp keeper on the last line");
+    f.click("wizard-next");
+    f.click("wizard-back");
+    f.click("wizard-next");
+    f.click("wizard-preset:Platformer");
+    f.click("wizard-next");
+    assert!(!parent.join("Night Line").exists(), "nothing is written before Create");
+    f.click("wizard-next");
+    assert_eq!(f.error(), None);
+    let root = parent.join("Night Line");
+    for dir in cedarhub::workspace::REQUIRED_DIRS {
+        assert!(root.join(dir).is_dir(), "{dir}");
+    }
+    let s = &f.rt.state;
+    assert!(s.wizard.is_none() && s.prompt.is_none() && s.tab == Tab::Overview);
+    assert_eq!(fs::canonicalize(s.root.as_ref().unwrap().path()).unwrap(), root);
+    assert!(fs::read_to_string(root.join(".cedarhub/game.json")).unwrap().contains("A lamp keeper on the last line"));
+    f.click("tab:Blocks");
+    assert!(!f.rt.state.blocks.is_empty(), "the preset's blocks are there");
+    assert_eq!(f.disk("notes/relay.md"), "# Relay\n", "the project open before is as it was");
+}
+
+#[test]
+fn the_wizard_is_left_without_a_trace() {
+    let mut f = fixture();
+    let before = fs::read_dir(f.tmp.path()).unwrap().count();
+    f.click("new-project");
+    f.click("wizard-name");
+    f.enter("Never made");
+    f.click("wizard-next");
+    f.click("prompt-cancel");
+    assert!(f.rt.find("wizard-next").is_none());
+    assert_eq!(fs::read_dir(f.tmp.path()).unwrap().count(), before);
+}
+
+#[test]
+fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
+    let mut f = fixture();
+    let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
+    assert_eq!(labels[..10], ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "GDD", "Media", "Log", "Stats"]);
+    assert_eq!(labels[10..], ["Concepts Only"]);
+    f.click("tab:Overview");
+    assert!(f.rt.state.game_shown());
+    f.click("tab:Generate");
+    assert!(f.rt.find("gen-purpose").is_some());
+}
+
+#[test]
+fn music_is_asked_for_with_its_length_and_saved_into_concept() {
+    use cedarhub::app::GenStage;
+    use cedarhub::generate::{Request, What};
+    static SENT: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        Ok(vec![b"ID3 not really music".to_vec()])
+    }
+    let mut f = fixture();
+    f.rt.state.keys = Credentials::memory();
+    f.rt.state.gen_runner = fake;
+    f.click("tab:Generate");
+    f.click("gen-start:music");
+    f.click("gen-seconds:60");
+    f.click("gen-prompt");
+    f.enter("Slow synths for a night shift");
+    assert!(SENT.lock().unwrap().is_empty(), "nothing goes before Send");
+    f.click("gen-send");
+    f.settle("the music", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    {
+        let sent = SENT.lock().unwrap();
+        assert_eq!((sent.len(), sent[0].what, sent[0].seconds, sent[0].instrumental), (1, What::Music, 60, true));
+    }
+    f.click("gen-keep");
+    assert!(f.root().join("Concept/slow-synths-for-a-night-shift.mp3").is_file());
+    assert!(f.rt.find("player-play").is_some());
+}
+
+#[test]
+fn updates_come_from_the_repository_picked_and_a_wrong_folder_is_refused() {
+    use cedarhub::app::UpdateState;
+    use cedarhub::update::Found;
+    static ASKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    fn check(repo: &Path) -> Result<Found, String> {
+        ASKED.lock().unwrap().push(repo.to_path_buf());
+        Ok(Found { behind: 0, subjects: Vec::new() })
+    }
+    let mut f = fixture();
+    f.rt.state.update_checker = check;
+    let moved = f.tmp.path().join("moved/hub");
+    fs::create_dir_all(moved.join("scripts")).unwrap();
+    f.rt.update(|s, _| s.set_update_repo(&moved));
+    assert!(matches!(&f.rt.state.update, UpdateState::Failed(e) if e.contains("is not the CedarHub repository")));
+    assert_eq!(f.rt.state.settings.update_repo, "");
+
+    fs::create_dir_all(moved.join(".git")).unwrap();
+    fs::write(moved.join("scripts/install-app.sh"), "").unwrap();
+    fs::write(moved.join("Cargo.toml"), "[package]\nname = \"cedarhub\"\n").unwrap();
+    f.rt.update(|s, _| s.set_update_repo(&moved));
+    assert_eq!(Settings::load(&f.settings()).update_repo, moved.to_string_lossy());
+    f.click("settings");
+    f.click("settings-page:updates");
+    assert!(f.rt.find("update-repo").is_some());
+    f.click("update-check");
+    f.settle("the check", |s| s.update == UpdateState::UpToDate);
+    assert_eq!(ASKED.lock().unwrap().clone(), vec![moved]);
 }

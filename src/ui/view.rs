@@ -8,7 +8,7 @@ use rune::{Color, Cursor, Curve, Cx, Drag, Easing, Transition, El, PayloadHover,
 use super::icons::{self, icon, layered};
 use super::theme::{Theme, snap_size};
 use crate::ai::{KeyState, Mode, Provider};
-use crate::app::{AiStage, Asset, AssetKind, CardDrag, MediaDrag, Draft, Intent, NameOp, Notice, Prompt, Row, State, Tab};
+use crate::app::{AiStage, Asset, AssetKind, CardDrag, MediaDrag, Draft, Intent, NameOp, Notice, Prompt, Row, SettingsPage, State, Tab};
 use crate::document;
 use crate::store::{self, Action, Kind};
 use crate::markdown::{self, Format, Kind as Mark};
@@ -78,7 +78,10 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
             .h(33.0).px(11.0).center().border(2.0, t.accent_hi).fill(t.bar).hover_fill(t.selected)
             .focus_ring(2.0, 2.0, t.focus)
             .child(text("Update").font(t.body).color(t.accent_hi))
-            .on_press(|s: &mut State| s.open_settings())),
+            .on_press(|s: &mut State| {
+                s.settings_page = crate::app::SettingsPage::Updates;
+                s.open_settings();
+            })),
         _ => None,
     };
     let settings = el().key("settings").role("button").label("Settings").focusable(true)
@@ -92,10 +95,14 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .border_sides([0.0, 0.0, 2.0, 0.0], t.bar_line)
         .window_drag()
         .child(row().key("logo").gap(11.0).items_center()
-            .child(el().key("logo-icon").child(icon(icons::TREE, (11.0, 8.0), 2.0, t.title)))
+            .child(el().key("logo-icon").child(icons::logo(1.0, 3.0)))
             .child(text("CedarHub").font(t.heading).color(t.text)))
         .child(divider(t.line_dim, 22.0))
         .child(project)
+        .child(el().key("new-project").role("button").label("New project").help("Make a new, empty project in a few steps").focusable(true)
+            .size(33.0, 33.0).center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
+            .child(icon(icons::PLUS, (5.0, 5.0), 2.0, t.text))
+            .on_press_tx(|s: &mut State, tx| s.request(Intent::NewProject, tx)))
         .child(spacer())
         .child(row().key("palette-open").role("button").label("Search and commands").help("Find a file, a task, a block, a tag or a command (Cmd+K)").focusable(true)
             .h(33.0).px(11.0).gap(11.0).items_center().border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
@@ -114,40 +121,43 @@ fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(settings)
 }
 
-/// A tab of the top strip: label, icon, icon size, and the screen it opens (none yet: disabled).
-type TabEntry = (&'static str, &'static str, (f32, f32), Option<Tab>);
-
 fn tabs(s: &State, t: &Theme) -> El {
-    let entries: [TabEntry; 10] = [
-        ("Files", icons::FILE, (11.0, 10.0), Some(Tab::Files)),
-        ("Media", icons::ASSETS, (11.0, 8.0), Some(Tab::Media)),
-        ("Generate", icons::SPARK, (9.0, 9.0), Some(Tab::Generate)),
-        ("Tasks", icons::CHECK, (8.0, 8.0), Some(Tab::Tasks)),
-        ("Blocks", icons::BLOCKS, (11.0, 7.0), Some(Tab::Blocks)),
-        ("GDD", icons::FILE, (11.0, 10.0), Some(Tab::Documents)),
-        ("Inbox", icons::FILE, (11.0, 10.0), Some(Tab::Inbox)),
-        ("Boards", icons::ASSETS, (11.0, 8.0), Some(Tab::Boards)),
-        ("Log", icons::FILE, (11.0, 10.0), Some(Tab::Log)),
-        ("Stats", icons::ASSETS, (11.0, 8.0), Some(Tab::Stats)),
-    ];
-    let mut bar = row().role("tablist").label("Sections").focus_group().w_full().h(44.0).px(11.0).fill(t.panel)
+    let glyph = |tab: Tab| match tab {
+        Tab::Overview => (icons::TREE, (11.0, 8.0)),
+        Tab::Tasks => (icons::CHECK, (8.0, 8.0)),
+        Tab::Blocks => (icons::BLOCKS, (11.0, 7.0)),
+        Tab::Generate => (icons::SPARK, (9.0, 9.0)),
+        Tab::Media | Tab::Boards | Tab::Stats => (icons::ASSETS, (11.0, 8.0)),
+        Tab::Files => (icons::FOLDER_OUTLINE, (11.0, 8.0)),
+        _ => (icons::FILE, (11.0, 10.0)),
+    };
+    // Every name stays readable in a narrow window (it opens on half of the screen): first the
+    // icons go, then the space around the names, and at last the strip takes a second row.
+    // (Departure Mono is 7 px wide at 11 px.)
+    let letter = crate::ui::theme::snap_size(16.5, t.scale) * 7.0 / 11.0;
+    let count = Tab::ALL.len() as f32;
+    let names = Tab::ALL.iter().map(|tab| tab.label().chars().count()).sum::<usize>() as f32 * letter + 22.0 + 3.0 * letter;
+    let icons_fit = names + count * 65.0 <= t.window.0;
+    let side = if icons_fit || names + count * 32.0 <= t.window.0 { 16.0 } else { 8.0 };
+    let mut bar = row().role("tablist").label("Sections").focus_group().w_full().min_h(44.0).px(11.0).fill(t.panel).flex_wrap()
         .border_sides([0.0, 0.0, 2.0, 0.0], t.line);
-    for (name, path, grid, tab) in entries {
-        let on = tab == Some(s.tab);
-        let color = if on { t.text } else if tab.is_some() { t.muted } else { t.line_dim };
-        // Sections that do not exist yet are shown disabled.
-        let mut item = row().key(format!("tab:{name}")).role("tab").label(name).checked(on).disabled(tab.is_none()).focusable(tab.is_some())
-            .h(44.0).px(16.0).gap(11.0).items_center()
+    for tab in Tab::ALL {
+        let on = tab == s.tab;
+        let color = if on { t.text } else { t.muted };
+        let (path, grid) = glyph(tab);
+        let mut item = row().key(format!("tab:{}", tab.id())).role("tab").label(tab.label()).checked(on).focusable(true)
+            .h(44.0).px(side).gap(11.0).items_center()
             .border_sides([0.0, 0.0, if on { 4.0 } else { 0.0 }, 0.0], t.accent_hi)
             .focus_ring(2.0, -4.0, t.focus)
-            .child(icon(path, grid, 2.0, color))
-            .child(text(name).font(t.body).color(color));
-        // Waiting proposals are counted on the tab, so they are seen from any section.
-        if tab == Some(Tab::Inbox) && !s.proposals.is_empty() {
-            item = item.child(text(s.proposals.len().to_string()).key("inbox-count").font(t.body).color(t.accent_hi));
+            .children(icons_fit.then(|| icon(path, grid, 2.0, color)))
+            .child(text(tab.label()).font(t.body).color(color))
+            .on_press(move |s: &mut State| s.set_tab(tab));
+        if tab == Tab::Generate {
+            item = item.help("AI pictures, sounds, music and models for concepts and prototypes only, not for the final game");
         }
-        if let Some(tab) = tab {
-            item = item.on_press(move |s: &mut State| s.set_tab(tab));
+        // Waiting proposals are counted on the tab, so they are seen from any section.
+        if tab == Tab::Inbox && !s.proposals.is_empty() {
+            item = item.child(text(s.proposals.len().to_string()).key("inbox-count").font(t.body).color(t.accent_hi));
         }
         bar = bar.child(item);
     }
@@ -159,6 +169,7 @@ fn page_header(s: &State, t: &Theme) -> El {
     let ridge = row().items_end().a11y_hidden()
         .children(sizes.into_iter().enumerate().map(|(i, k)| icon(icons::TREE, (11.0, 8.0), k, t.ridge[i % 2]).ml(-k)));
     let (title, mark) = match s.tab {
+        Tab::Overview => ("Overview", icon(icons::TREE, (11.0, 8.0), 3.0, t.title)),
         Tab::Files => ("Project files", icon(icons::FOLDER_OUTLINE, (11.0, 8.0), 3.0, t.title)),
         Tab::Tasks => ("Tasks", icon(icons::CHECK, (8.0, 8.0), 3.0, t.title)),
         Tab::Blocks => ("Design blocks", icon(icons::BLOCKS, (11.0, 7.0), 3.0, t.title)),
@@ -168,7 +179,7 @@ fn page_header(s: &State, t: &Theme) -> El {
         Tab::Log => ("Dev log", icon(icons::FILE, (11.0, 10.0), 3.0, t.title)),
         Tab::Boards => ("Boards", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
         Tab::Media => ("Media", icon(icons::ASSETS, (11.0, 8.0), 3.0, t.title)),
-        Tab::Generate => ("Generate with AI", icon(icons::SPARK, (9.0, 9.0), 3.0, t.title)),
+        Tab::Generate => ("Concepts and prototypes only", icon(icons::SPARK, (9.0, 9.0), 3.0, t.title)),
     };
     row().w_full().h(66.0).px(26.0).gap(16.0).items_center()
         .child(mark)
@@ -210,15 +221,16 @@ fn move_dialog(s: &State, t: &Theme, rel: Option<&std::path::Path>) -> El {
             .children(locked.then(|| text("read only").font(t.body).color(t.muted)))
             .on_press(move |s: &mut State| if off { } else if saving { s.set_gen_dir(&to) } else { s.move_confirm(&to) }));
     }
-    let usual = std::path::Path::new(crate::app::GENERATED_DIR);
+    let usual = s.usual_gen_dir();
+    let usual = usual.as_path();
     if saving && !s.media_folders.iter().any(|f| f.rel == usual) {
         let here = current == usual;
-        list = list.child(row().key(path_key("save-into", usual)).role("option").label(format!("{} (made on the first save)", crate::app::GENERATED_DIR)).focusable(!here)
+        list = list.child(row().key(path_key("save-into", usual)).role("option").label(format!("{} (made on the first save)", usual.display())).focusable(!here)
             .w_full().h(33.0).pl(24.0).pr(8.0).gap(8.0).items_center().fill(t.panel).hover_fill(if here { t.panel } else { t.selected }).focus_ring(2.0, -2.0, t.focus).opacity(if here { 0.45 } else { 1.0 })
             .child(layered(&[(icons::FOLDER, t.folder), (icons::FOLDER_SHADE, t.folder_shade)], (11.0, 8.0), 2.0))
-            .child(el().grow(1.0).min_w(0.0).child(text(crate::app::GENERATED_DIR).font(t.body).color(t.text).truncate()))
+            .child(el().grow(1.0).min_w(0.0).child(text(usual.display().to_string()).font(t.body).color(t.text).truncate()))
             .child(text(if here { "picked" } else { "made on the first save" }).font(t.body).color(t.muted))
-            .on_press(move |s: &mut State| if !here { s.set_gen_dir(usual) }));
+            .on_press(move |s: &mut State| if !here { let usual = s.usual_gen_dir(); s.set_gen_dir(&usual) }));
     }
     let (title, about) = match rel {
         Some(rel) => (format!("Move {}", rel.file_name().unwrap_or_default().to_string_lossy()), "Pick the folder it goes into. Nothing is replaced; links from tasks and blocks follow.".to_string()),
@@ -301,12 +313,13 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         .child(el().shrink().min_w(0.0).opacity(if r.unsupported { 0.45 } else { 1.0 })
             .child(text(r.name.clone()).font(t.body).color(if s.game_dirs.contains(&r.rel) { t.accent_hi } else { t.text }).truncate()))
         .children(s.game_dirs.contains(&r.rel).then(|| game_badge(t, &r.rel)))
+        .children((r.is_dir && s.required(&r.rel)).then(|| el().key(path_key("tree-required", &r.rel)).label("Every project has this folder")
+            .help("Every project has this folder: it cannot be renamed or deleted. What is inside can.").child(icon(icons::LOCK, (7.0, 8.0), 1.0, t.muted))))
         // A format CedarHub cannot show: the name is faint and the row says so.
         .children(r.unsupported.then(|| el().key(path_key("tree-unsupported", &r.rel)).label("No preview for this format").help("CedarHub cannot show this format")
             .px(4.0).h(18.0).center().border(2.0, t.line_dim).child(text("?").font(t.small).color(t.muted))))
         .on_press_tx(move |s: &mut State, tx| {
             s.selected = Some(rel.clone());
-            s.overview = false;
             if is_dir {
                 s.toggle_dir(&rel);
             } else {
@@ -357,28 +370,14 @@ fn tree_panel(s: &State, t: &Theme) -> El {
             .child(text("No project folder is open.").font(t.body).color(t.muted))
             .child(row().child(button(t, "choose-root", "Choose folder", true, false)
                 .on_press_tx(|s: &mut State, tx| s.request(Intent::ChooseRoot, tx))))
+            .child(row().child(button(t, "new-root", "New project", false, false)
+                .on_press_tx(|s: &mut State, tx| s.request(Intent::NewProject, tx))))
     } else if s.rows.is_empty() {
         col().py(11.0).child(text("This folder is empty.").font(t.body).color(t.muted))
     } else {
         col().key("tree").role("tree").label("Project tree").focus_group().w_full().gap(4.0).padding(4.0)
             .children(s.rows.iter().map(|r| tree_row(s, t, r)))
     };
-    // The project's overview (what the game is, its screenshots, the dashboard) has a row of
-    // its own above the folders; the game's folder is a folder like any other.
-    let overview = s.root.is_some().then(|| {
-        let on = s.game_shown();
-        row().key("tree-overview").role("button").label("Overview: the project's description and dashboard").focusable(true)
-            .w_full().h(38.0).px(11.0).gap(8.0).items_center().mt(8.0)
-            .border(2.0, if on { t.focus } else { t.line_dim })
-            .fill(if on { t.selected } else { t.bar })
-            .hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
-            .child(icon(icons::SPARK, (9.0, 9.0), 2.0, t.accent_hi))
-            .child(el().grow(1.0).min_w(0.0).child(text("Overview").font(t.body).color(t.title).truncate()))
-            .on_press(|s: &mut State| {
-                s.selected = None;
-                s.open_game_page();
-            })
-    });
     let tool = |key: &str, name: &str, on: bool, content: El| {
         row().key(key.to_string()).role("button").label(name.to_string()).help(name.to_string()).focusable(true)
             .disabled(!on).opacity(if on { 1.0 } else { 0.45 })
@@ -409,7 +408,6 @@ fn tree_panel(s: &State, t: &Theme) -> El {
         .child(col().w_full().pb(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(text("PROJECT TREE").font(t.body).color(t.title))
             .child(tools))
-        .children(overview)
         .child(col().key("tree-scroll").w_full().grow(1.0).min_h(0.0).pt(7.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)));
     col().key("tree-panel").w(s.settings.tree_width as f32).h_full().child(t.frame(t.line, t.panel, inner))
 }
@@ -804,7 +802,11 @@ fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> 
             .child(picture);
         shots = shots.child(el().key(format!("game-panel:{panel}")).role("button").label(format!("Open the screenshot {label}")).focusable(true)
             .grow(1.0).w(0.0).min_w(0.0).h(198.0).fill(t.bar).border(2.0, t.ink).focus_ring(2.0, 2.0, t.focus)
-            .on_press_tx(move |s: &mut State, tx| s.request(Intent::Open(open.clone()), tx))
+            .on_press_tx(move |s: &mut State, tx| {
+                s.set_tab(Tab::Files);
+                s.selected = Some(open.clone());
+                s.request(Intent::Open(open.clone()), tx);
+            })
             .child(picture));
     }
     let shots_note = (!page.shots.is_empty()).then(|| {
@@ -908,10 +910,20 @@ fn game_panel(s: &State, t: &Theme, page: &crate::app::GamePage, scale: f32) -> 
     col().key("game-page").role("group").label("The game").grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.paper, inner))
 }
 
-fn editor_panel(s: &State, t: &Theme, scale: f32) -> El {
-    if let (true, Some(page)) = (s.game_shown(), s.game_page.as_ref()) {
+/// The Overview tab: the game's page, or the two ways to a project when none is open.
+fn overview_panel(s: &State, t: &Theme, scale: f32) -> El {
+    if let Some(page) = &s.game_page {
         return game_panel(s, t, page, scale);
     }
+    let inner = col().w_full().grow(1.0).center().gap(22.0)
+        .child(text("No project is open.").font(t.heading).color(t.ink))
+        .child(row().gap(16.0)
+            .child(button(t, "overview-choose", "Open a folder", false, true).on_press_tx(|s: &mut State, tx| s.request(Intent::ChooseRoot, tx)))
+            .child(button(t, "overview-new", "New project", true, true).on_press_tx(|s: &mut State, tx| s.request(Intent::NewProject, tx))));
+    col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.muted, t.paper, inner))
+}
+
+fn editor_panel(s: &State, t: &Theme) -> El {
     if let Some(asset) = &s.asset {
         return asset_panel(s, asset, t);
     }
@@ -1758,9 +1770,12 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::UnityEditor {
         return unity_dialog(s, t);
     }
+    if *prompt == Prompt::NewProject {
+        return wizard_dialog(s, t);
+    }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::Duck | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::Duck | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor | Prompt::NewProject => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -1794,7 +1809,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Update => (
             "Update CedarHub",
             format!("Take the new commits (git pull --ff-only in {}), build a release there and replace {}? It takes a few minutes and writes outside the project: only that app is replaced. CedarHub keeps running; the new build starts when you quit and open it again.",
-                crate::update::REPO, s.update_dest.as_ref().map(|d| d.join("CedarHub.app").display().to_string()).unwrap_or_default()),
+                s.update_repo.as_ref().map(|r| r.display().to_string()).unwrap_or_default(), s.update_dest.as_ref().map(|d| d.join("CedarHub.app").display().to_string()).unwrap_or_default()),
             row().gap(16.0)
                 .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
                 .child(spacer())
@@ -1892,18 +1907,28 @@ fn stepper(t: &Theme, id: &str, label: &str, steps: u16, limits: Limits, level: 
         small_button(t, key, sign, &name).disabled(!on).opacity(if on { 1.0 } else { 0.45 })
             .on_press(move |s: &mut State| s.step_heading(level, delta))
     };
-    row().w_full().gap(11.0).items_center()
-        .child(text(label.to_string()).font(t.body).color(t.text))
-        .child(spacer())
+    row().gap(11.0).items_center()
         .child(side(format!("{id}-dec"), "-", format!("Smaller {label}"), steps > limits.min, -1))
         .child(el().w(99.0).center().child(text(format!("{} pt", steps as f32 * SIZE_STEP)).key(format!("{id}-size")).font(t.body).color(t.title)))
         .child(side(format!("{id}-inc"), "+", format!("Larger {label}"), steps < limits.max, 1))
 }
 
+/// One setting: its name and what it does at the left, its control at the right, a line under
+/// it. In a narrow window the control goes under the words.
+fn setting(t: &Theme, name: &str, about: &str, control: El) -> El {
+    let narrow = t.window.0 < 1100.0;
+    let words = col().gap(4.0)
+        .child(text(name.to_string()).font(t.body).color(t.text).w_full().wrap_anywhere())
+        .children((!about.is_empty()).then(|| text(about.to_string()).font(t.body).color(t.muted).w_full().wrap_anywhere()));
+    let line = if narrow { col().gap(11.0).child(words.w_full()) } else { row().gap(33.0).items_start().child(words.w(374.0)) };
+    line.w_full().py(16.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
+        .child(if narrow { control.w_full() } else { col().grow(1.0).min_w(0.0).child(control) })
+}
+
 /// The AI part of the settings dialog: provider, model, LM Studio address and the API key.
 fn ai_settings(s: &State, t: &Theme) -> El {
     let provider = s.settings.ai_provider;
-    let mut providers = row().key("ai-provider").role("radiogroup").label("AI provider").focus_group().gap(4.0);
+    let mut providers = row().key("ai-provider").role("radiogroup").label("AI provider").focus_group().gap(4.0).flex_wrap();
     for p in Provider::ALL {
         let on = provider == p;
         providers = providers.child(el().key(format!("provider:{}", p.id())).role("radio").label(p.label()).focusable(true).checked(on)
@@ -1914,16 +1939,23 @@ fn ai_settings(s: &State, t: &Theme) -> El {
             .child(text(p.label()).font(t.body).color(if on { t.text } else { t.muted }))
             .on_press(move |s: &mut State| s.set_provider(p)));
     }
-    let name = |label: &str| text(label.to_string()).font(t.body).color(t.text);
     let model_hint = match (provider.default_model(), provider) {
         ("", Provider::ClaudeCode) => "the CLI default",
         ("", _) => "the first loaded model",
         (model, _) => model,
     };
-    let mut out = col().w_full().gap(16.0)
-        .child(providers)
-        .child(row().w_full().gap(11.0).items_center().child(name("Model")).child(spacer())
-            .child(in_box(t, boxed_input(t, &s.model_edit, "ai-model", "Model", model_hint).on_edit(|s: &mut State| &mut s.model_edit)).w(374.0)));
+    let note = if provider.service().is_some() {
+        format!("The key is kept in {}, never in a file. Text is sent only after you confirm it.", crate::paths::KEY_STORE)
+    } else if provider == Provider::ClaudeCode {
+        "Uses the claude command installed on this computer and its own sign-in. It runs without tools.".to_string()
+    } else {
+        "A local server: the text stays on this computer. Start the server in LM Studio first.".to_string()
+    };
+    let mut out = col().w_full()
+        .child(setting(t, "Provider", "One answers at a time.", col().w_full().gap(8.0).child(providers)
+            .child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap_anywhere())));
+    let mut models = col().w_full().gap(8.0)
+        .child(in_box(t, boxed_input(t, &s.model_edit, "ai-model", "Model", model_hint).on_edit(|s: &mut State| &mut s.model_edit)).w_full());
     // The claude command cannot be asked for its models; it takes these names for the latest ones.
     let fixed: Vec<String> = crate::ai::CLAUDE_CODE_MODELS.iter().map(|m| m.to_string()).collect();
     let list = if provider.lists_models() { &s.model_lists[provider.index()] } else { &fixed };
@@ -1935,15 +1967,13 @@ fn ai_settings(s: &State, t: &Theme) -> El {
             ModelsState::Idle if list.is_empty() => ("not loaded yet".to_string(), t.muted),
             ModelsState::Idle => (format!("{} listed; press one to use it", list.len()), t.muted),
         };
-        out = out.child(row().w_full().gap(11.0).items_center()
-            .child(name("Models"))
+        models = models.child(row().w_full().gap(11.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text(state).key("ai-models-state").font(t.body).color(color).truncate()))
             .child(button(t, "ai-models-load", if list.is_empty() { "Load models" } else { "Refresh" }, false, false)
                 .help("Ask the provider which models it offers. Only the key goes with the request, no project text.")
                 .on_press(|s: &mut State| s.load_models())));
     } else {
-        out = out.child(row().w_full().gap(11.0).items_center()
-            .child(name("Models"))
+        models = models.child(row().w_full().gap(11.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text("the names the claude command takes for its latest models; press one, or type a full model name").key("ai-models-state").font(t.body).color(t.muted).w_full().wrap_anywhere())));
     }
     if !list.is_empty() {
@@ -1957,14 +1987,13 @@ fn ai_settings(s: &State, t: &Theme) -> El {
                 .child(text(id.clone()).font(t.body).color(if on { t.text } else { t.muted }).truncate())
                 .on_press(move |s: &mut State| s.pick_model(&pick)));
         }
-        out = out.child(col().key("ai-models").w_full().max_h(176.0).padding(4.0).border(2.0, t.line_dim)
+        models = models.child(col().key("ai-models").w_full().max_h(176.0).padding(4.0).border(2.0, t.line_dim)
             .scroll(ScrollSpec { stick_bottom: false }).child(rows).scroll_bar_styled(bars(t, false)));
     }
     if provider == Provider::LmStudio {
-        out = out.child(row().w_full().gap(11.0).items_center().child(name("Server address")).child(spacer())
-            .child(in_box(t, boxed_input(t, &s.lm_url_edit, "ai-url", "LM Studio server address", crate::ai::LM_STUDIO_URL).on_edit(|s: &mut State| &mut s.lm_url_edit)).w(374.0)));
+        out = out.child(setting(t, "Server address", "Where LM Studio listens.", in_box(t, boxed_input(t, &s.lm_url_edit, "ai-url", "LM Studio server address", crate::ai::LM_STUDIO_URL).on_edit(|s: &mut State| &mut s.lm_url_edit)).w_full()));
     }
-    let note = if provider.service().is_some() {
+    if provider.service().is_some() {
         let (state, color) = match &s.key_state {
             KeyState::Stored => (format!("stored in {}", crate::paths::KEY_STORE_SHORT), t.title),
             KeyState::Missing => ("none stored".to_string(), t.accent),
@@ -1974,20 +2003,14 @@ fn ai_settings(s: &State, t: &Theme) -> El {
         let field = boxed_input(t, &s.key_edit, "ai-key", "New API key", "paste a new key").secure()
             .on_edit(|s: &mut State| &mut s.key_edit)
             .on_submit(|s: &mut State, _| s.save_key());
-        out = out.child(row().w_full().gap(11.0).items_center()
-            .child(name("API key"))
-            .child(el().grow(1.0).min_w(0.0).child(text(state).key("ai-key-state").font(t.body).color(color).truncate())))
+        out = out.child(setting(t, "API key", "From the provider's own site. A new one replaces the old.", col().w_full().gap(8.0)
+            .child(text(state).key("ai-key-state").font(t.body).color(color).w_full().wrap_anywhere())
             .child(row().w_full().gap(11.0).items_center()
             .child(in_box(t, field).grow(1.0))
             .child(button(t, "ai-key-save", "Save key", false, false).on_press(|s: &mut State| s.save_key()))
-            .child(button(t, "ai-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_key())));
-        format!("The key is kept in {}, never in a file. Text is sent only after you confirm it.", crate::paths::KEY_STORE)
-    } else if provider == Provider::ClaudeCode {
-        "Uses the claude command installed on this computer and its own sign-in. It runs without tools.".to_string()
-    } else {
-        "A local server: the text stays on this computer. Start the server in LM Studio first.".to_string()
-    };
-    out.child(text(note).key("ai-note").font(t.body).color(t.muted).w_full().wrap_anywhere())
+            .child(button(t, "ai-key-remove", "Remove", false, false).on_press(|s: &mut State| s.remove_key())))));
+    }
+    out.child(setting(t, "Model", "Empty takes the default shown in the field.", models))
 }
 
 /// The batch rename dialog: a rule, and the names it gives before anything is renamed.
@@ -2040,14 +2063,12 @@ fn media_key_row(s: &State, t: &Theme, key: crate::app::MediaKey) -> El {
     let field = boxed_input(t, &slot.edit, id, &format!("New: {}", key.title()), "paste a new key").secure()
         .on_edit(move |s: &mut State| &mut s.media_keys[key.index()].edit)
         .on_submit(move |s: &mut State, _| s.save_media_key(key));
-    col().w_full().gap(8.0)
-        .child(row().w_full().gap(11.0).items_center()
-            .child(text(key.title()).font(t.body).color(t.text))
-            .child(el().grow(1.0).min_w(0.0).child(text(state).key(format!("{id}-state")).font(t.body).color(color).truncate())))
+    setting(t, key.title(), key.about(), col().w_full().gap(8.0)
+        .child(text(state).key(format!("{id}-state")).font(t.body).color(color).w_full().wrap_anywhere())
         .child(row().w_full().gap(11.0).items_center()
             .child(in_box(t, field).grow(1.0))
             .child(button(t, &format!("{id}-save"), "Save key", false, false).on_press(move |s: &mut State| s.save_media_key(key)))
-            .child(button(t, &format!("{id}-remove"), "Remove", false, false).on_press(move |s: &mut State| s.remove_media_key(key))))
+            .child(button(t, &format!("{id}-remove"), "Remove", false, false).on_press(move |s: &mut State| s.remove_media_key(key)))))
 }
 
 /// Settings: the MCP server other programs start (`cedarhub --mcp`). The server reads these
@@ -2074,56 +2095,48 @@ fn mcp_settings(s: &State, t: &Theme) -> El {
         }
         chips
     };
-    let mut out = col().w_full().gap(16.0)
-        .child(row().w_full().gap(11.0).items_center()
-            .child(el().grow(1.0).min_w(0.0).child(text("Server").font(t.body).color(t.text)))
-            .child(switch("mcp-toggle", "MCP server", on).on_press(|s: &mut State| s.toggle_mcp())))
-        .child(note(if on { "On: a client that starts the server gets the tools switched on below." } else { "Off: a client that starts the server gets no tools, and every call is refused." }).key("mcp-state"))
-        .child(row().w_full().gap(11.0).items_center()
-            .child(el().grow(1.0).min_w(0.0).child(text("Proposals").font(t.body).color(t.text)))
-            .child(switch("mcp-proposals", "Proposals through MCP", propose).on_press(|s: &mut State| s.toggle_mcp_proposals())))
-        .child(note(if propose { "On: a client may leave proposals for the Inbox. Nothing is done before you apply one there." } else { "Off: read-only, unless the client starts the server with --allow-proposals." }))
-        .child(col().w_full().gap(8.0)
-            .child(text(format!("Tools that only read ({})", tools.iter().filter(|(_, r)| *r).count())).font(t.body).color(t.text))
-            .child(group("mcp-tools-read", true)))
-        .child(col().w_full().gap(8.0)
-            .child(text(format!("Tools that propose or ask ({})", tools.iter().filter(|(_, r)| !*r).count())).font(t.body).color(t.text))
-            .child(group("mcp-tools-write", false)))
-        .child(note("A press switches a tool off or on. A client asks for the list when it connects: reconnect it after a change."));
-    out = match (s.mcp_command(), s.mcp_config()) {
+    let both = |control: El, words: El| col().w_full().gap(8.0).child(row().child(control)).child(words);
+    let out = col().w_full()
+        .child(setting(t, "Server", "An AI client starts it itself; nothing listens on the network.", both(
+            switch("mcp-toggle", "MCP server", on).on_press(|s: &mut State| s.toggle_mcp()),
+            note(if on { "On: a client that starts the server gets the tools switched on below." } else { "Off: a client that starts the server gets no tools, and every call is refused." }).key("mcp-state"))))
+        .child(setting(t, "Proposals", "Tasks, blocks and notes an AI client suggests.", both(
+            switch("mcp-proposals", "Proposals through MCP", propose).on_press(|s: &mut State| s.toggle_mcp_proposals()),
+            note(if propose { "On: a client may leave proposals for the Inbox. Nothing is done before you apply one there." } else { "Off: read-only, unless the client starts the server with --allow-proposals." }))))
+        .child(setting(t, &format!("Tools that only read ({})", tools.iter().filter(|(_, r)| *r).count()), "A press switches a tool off or on. A client asks for the list when it connects: reconnect it after a change.", group("mcp-tools-read", true)))
+        .child(setting(t, &format!("Tools that propose ({})", tools.iter().filter(|(_, r)| !*r).count()), "They work only while proposals are allowed.", group("mcp-tools-write", false)));
+    let connect = match (s.mcp_command(), s.mcp_config()) {
         (Some(command), Some(config)) => {
-            let copy = config.clone();
             let line = command.clone();
-            out.child(col().w_full().gap(8.0)
-                .child(text("Connect a client to this project").font(t.body).color(t.text))
+            col().w_full().gap(8.0)
                 .child(text(command).key("mcp-command").font(t.small).color(t.muted).w_full().wrap_anywhere())
                 .child(row().w_full().gap(8.0).flex_wrap()
                     .child(button(t, "mcp-copy-command", if s.mcp_copied == 1 { "Copied" } else { "Copy command" }, false, false).on_press_tx(move |s: &mut State, tx| { tx.copy(line.clone()); s.mcp_copied = 1; }))
-                    .child(button(t, "mcp-copy-config", if s.mcp_copied == 2 { "Copied" } else { "Copy JSON config" }, false, false).on_press_tx(move |s: &mut State, tx| { tx.copy(copy.clone()); s.mcp_copied = 2; }))))
+                    .child(button(t, "mcp-copy-config", if s.mcp_copied == 2 { "Copied" } else { "Copy JSON config" }, false, false).on_press_tx(move |s: &mut State, tx| { tx.copy(config.clone()); s.mcp_copied = 2; })))
         }
-        _ => out.child(note("Choose a project folder to see the command a client starts the server with.")),
+        _ => note("Choose a project folder to see the command a client starts the server with."),
     };
-    out
+    out.child(setting(t, "Connect a client", "The command, or the entry of its settings file, for this project.", connect))
 }
 
 /// Settings: the keys of the media providers and the commands of the Blender and Unity servers.
 fn generation_settings(s: &State, t: &Theme) -> El {
-    let mut out = col().w_full().gap(16.0);
+    let mut out = col().w_full();
     for key in crate::app::MediaKey::ALL {
         out = out.child(media_key_row(s, t, key));
     }
     out
-        .child(col().w_full().gap(8.0).child(text("Blender MCP server command").font(t.body).color(t.text))
-            .child(in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
-        .child(col().w_full().gap(8.0).child(text("Unity MCP relay command").font(t.body).color(t.text))
-            .child(in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
-        .child(text(format!("Pictures are generated with the OpenAI key above (Images API) or the Leonardo key, sounds with the ElevenLabs key, 3D models by the Blender MCP server (its add-on holds its own sign-in). Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(setting(t, "Blender MCP server", "The command that starts it. 3D models are made by the Blender add-on, which holds its own sign-in.",
+            in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
+        .child(setting(t, "Unity MCP relay", "The command that starts it. Empty takes the relay Unity installed.",
+            in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
+        .child(text(format!("OpenAI pictures use the key of the AI provider section. Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap_anywhere().pt(16.0))
 }
 
 /// The media generation dialog: the prompt and where it goes, then the wait, then the result.
 fn generate_panel(s: &State, t: &Theme) -> El {
     use crate::app::GenStage;
-    use crate::generate::{IMAGE_SIZES, SOUND_SECONDS, Via, What};
+    use crate::generate::{IMAGE_SIZES, Via, What};
     use crate::leonardo;
     // A saved file is looked at here, next to the list, until Close.
     if let (true, Some(asset)) = (s.media_view, &s.asset) {
@@ -2133,6 +2146,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
         let about = "Pick what to generate at the left. You write the prompt (or have AI write one from a brief and reference pictures), look at the settings, and press Send; only then does anything leave this computer. The result is shown first and becomes a file in the project only when you save it.";
         let inner = col().w_full().padding(22.0).gap(11.0)
             .child(row().gap(11.0).items_center().child(icon(icons::SPARK, (9.0, 9.0), 3.0, t.accent_hi)).child(text("Nothing is being generated").key("gen-empty").font(t.heading).color(t.title)))
+            .child(el().w_full().max_w(770.0).child(text("For concepts and for checking prototypes only. Nothing made here belongs in the final game: its assets are made by people.").key("gen-purpose").font(t.body).color(t.accent_hi).w_full().wrap_anywhere()))
             .child(el().w_full().max_w(770.0).child(text(about).font(t.body).color(t.muted).w_full().wrap_anywhere()));
         return col().grow(1.0).min_w(0.0).h_full().child(t.frame(t.line, t.panel, inner));
     };
@@ -2192,7 +2206,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                         .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").style_name);
                     let mut keep = row().w_full().gap(8.0).items_center().flex_wrap()
                         .child(el().w(176.0).child(in_box(t, name).w_full()))
-                        .child(small_button(t, "gen-style-save".to_string(), "Save style", "Keeps the style words, the \"leave out\" text and the Leonardo model with its settings as a new style. A style is never replaced.")
+                        .child(small_button(t, "gen-style-save".to_string(), "Save style", "Keeps the style words and the Leonardo model with its settings as a new style. A style is never replaced.")
                             .on_press(|s: &mut State| s.save_style()));
                     if picked.is_some() {
                         keep = keep.child(small_button(t, "gen-style-delete".to_string(), if s.style_delete_armed { "Really delete?" } else { "Delete style" }, "Deletes the picked style. Pictures made with it stay.")
@@ -2233,22 +2247,37 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                             }
                             options = options.child(group("Style", styles));
                         }
-                        if model.contrast {
-                            let mut contrasts = choices("gen-contrasts", "Contrast").child(pick("gen-contrast:default".to_string(), "Default", picked.contrast.is_none()).on_press(|s: &mut State| s.gen_set(|j| j.leonardo.contrast = None)));
-                            for (i, contrast) in leonardo::CONTRASTS.iter().enumerate() {
-                                contrasts = contrasts.child(pick(format!("gen-contrast:{contrast}"), &contrast.to_lowercase(), picked.contrast == Some(i)).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.contrast = Some(i))));
-                            }
-                            options = options.child(group("Contrast", contrasts));
+                        let mut plans = choices("gen-complexities", "Complexity").child(pick("gen-complexity:default".to_string(), "Default", picked.complexity.is_none()).on_press(|s: &mut State| s.gen_set(|j| j.leonardo.complexity = None)));
+                        for (i, complexity) in leonardo::COMPLEXITY.iter().enumerate() {
+                            plans = plans.child(pick(format!("gen-complexity:{complexity}"), &complexity.to_lowercase(), picked.complexity == Some(i))
+                                .help("How much the model plans the picture before it draws. Higher takes longer.")
+                                .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.complexity = Some(i))));
                         }
+                        options = options.child(group("Complexity", plans));
                         let mut sizes = choices("gen-sizes", "Size");
-                        for (i, (w, h)) in model.sizes().iter().enumerate() {
-                            sizes = sizes.child(pick(format!("gen-size:{w}x{h}"), &format!("{w}x{h}"), i == picked.size).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.size = i)));
-                        }
-                        let limits = model.limits();
                         let own = picked.custom.is_some();
-                        if !model.fixed_sizes() {
+                        let (least, most, step) = leonardo::OWN_SIZE;
+                        if model.fixed_sizes() {
+                            // Three sizes per ratio: the ratio is picked first, then how large.
+                            let scales = leonardo::SCALES.len();
+                            let (ratio, scale) = (picked.size / scales, picked.size % scales);
+                            let mut ratios = choices("gen-ratios", "Ratio");
+                            for (i, name) in model.ratios.iter().enumerate() {
+                                ratios = ratios.child(pick(format!("gen-ratio:{name}"), name, i == ratio).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.size = i * scales + scale)));
+                            }
+                            options = options.child(group("Ratio", ratios));
+                            for (i, name) in leonardo::SCALES.iter().enumerate() {
+                                let at = ratio * scales + i;
+                                let (w, h) = model.sizes[at];
+                                sizes = sizes.child(pick(format!("gen-size:{w}x{h}"), &format!("{name} {w}x{h}"), i == scale).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.size = at)));
+                            }
+                        } else {
+                            for (i, (w, h)) in model.sizes.iter().enumerate() {
+                                sizes = sizes.child(pick(format!("gen-size:{w}x{h}"), &format!("{w}x{h}"), !own && i == picked.size)
+                                    .on_press(move |s: &mut State| s.gen_set(|j| (j.leonardo.size, j.leonardo.custom) = (i, None))));
+                            }
                             sizes = sizes.child(pick("gen-size:custom".to_string(), "Custom", own)
-                                .help(format!("A size of your own: each side from {} to {}x{}, in steps of {}.", limits.min, limits.max_w, limits.max_h, limits.step))
+                                .help(format!("A size of your own: each side from {least} to {most}, in steps of {step}."))
                                 .on_press(|s: &mut State| s.gen_custom_size()));
                         }
                         options = options.child(group("Size", sizes));
@@ -2258,103 +2287,72 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                             let sides = row().w_full().gap(8.0).items_center().flex_wrap()
                                 .child(side(&job.width, "gen-width", "Width in pixels").on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").width))
                                 .child(text("x").font(t.body).color(t.muted))
-                                .child(side(&job.height, "gen-height", "Height in pixels").on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").height))
-;
-                            let sent = text(format!("Goes as {w}x{h}. This model takes {} to {}x{}, in steps of {}.", limits.min, limits.max_w, limits.max_h, limits.step)).key("gen-size-sent").font(t.body).color(t.muted).w_full().wrap_anywhere();
+                                .child(side(&job.height, "gen-height", "Height in pixels").on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").height));
+                            let sent = text(format!("Goes as {w}x{h}. This model takes sides from {least} to {most} in steps of {step}, the longer one at most three times the shorter.")).key("gen-size-sent").font(t.body).color(t.muted).w_full().wrap_anywhere();
                             options = options.child(group("Own size", col().w_full().gap(8.0).child(sides).child(sent)));
                         }
                         let mut counts = choices("gen-counts", "How many pictures");
                         for (i, count) in leonardo::COUNTS.iter().enumerate() {
                             counts = counts.child(pick(format!("gen-count:{count}"), &count.to_string(), i == picked.count).on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.count = i)));
                         }
-                        if model.enhance {
-                            let on = picked.enhance;
-                            counts = counts.child(el().w(22.0))
-                                .child(pick("gen-enhance".to_string(), if on { "Prompt rewrite: on" } else { "Prompt rewrite: off" }, on)
-                                    .help("On lets Leonardo rewrite your prompt before it draws. Off sends it as written.")
-                                    .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.enhance = !on)));
-                        }
                         options = options.child(group("Pictures", counts));
-                        if model.negative {
-                            let field = boxed_input(t, &job.negative, "gen-negative", "What to leave out", "what the picture must not have (optional)")
-                                .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").negative);
-                            options = options.child(group("Leave out", in_box(t, field)));
+                        let (rewrite, clear) = (picked.enhance, picked.transparency);
+                        options = options.child(group("More", row().w_full().gap(8.0).items_center().flex_wrap()
+                            .child(pick("gen-enhance".to_string(), if rewrite { "Prompt rewrite: on" } else { "Prompt rewrite: off" }, rewrite)
+                                .help("On lets Leonardo rewrite your prompt before it draws. Off sends it as written.")
+                                .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.enhance = !rewrite)))
+                            .child(pick("gen-transparency".to_string(), if clear { "Transparent: on" } else { "Transparent: off" }, clear)
+                                .help("On asks for the subject on a transparent background.")
+                                .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.transparency = !clear)))));
+                        // The pictures leave the Mac with Send.
+                        let mut refs = col().key("gen-guides").role("list").label("Reference pictures for Leonardo").w_full().gap(8.0)
+                            .child(row().child(small_button(t, "gen-guide-add".to_string(), "+ Reference", &format!("A picture the model looks at: say in the prompt what to take from it. Up to {}. PNG, JPEG, WebP or GIF, up to 3 MB; it goes to Leonardo with Send.", leonardo::MAX_REFS))
+                                .on_press_tx(|s: &mut State, tx| s.gen_ask_guide(tx))));
+                        for (i, r) in picked.refs.iter().enumerate() {
+                            refs = refs.child(row().key(format!("gen-guide:{}", i + 1)).w_full().gap(8.0).items_center()
+                                .child(el().min_w(0.0).child(text(r.name.clone()).font(t.body).color(t.text).truncate()))
+                                .child(small_button(t, format!("gen-guide-drop:{}", i + 1), "x", &format!("Remove the reference {}", r.name)).on_press(move |s: &mut State| s.gen_drop_guide(i))));
                         }
-                        if limits.seed || limits.tiling || limits.transparency {
-                            let mut extra = row().w_full().gap(8.0).items_center().flex_wrap();
-                            if limits.seed {
-                                extra = extra.child(el().w(176.0).child(in_box(t, boxed_input(t, &job.seed, "gen-seed", "Seed: the same number with the same prompt and settings gives the same picture", "seed (random)")
-                                    .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").seed)).w_full()));
-                            }
-                            if limits.tiling {
-                                let on = picked.tiling;
-                                extra = extra.child(pick("gen-tiling".to_string(), if on { "Tiling: on" } else { "Tiling: off" }, on)
-                                    .help("On asks for a picture whose edges meet, so it repeats as a texture.")
-                                    .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.tiling = !on)));
-                            }
-                            if limits.transparency {
-                                let on = picked.transparency;
-                                extra = extra.child(pick("gen-transparency".to_string(), if on { "Transparent: on" } else { "Transparent: off" }, on)
-                                    .help("On asks for the subject on a transparent background.")
-                                    .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.transparency = !on)));
-                            }
-                            options = options.child(group("More", extra));
+                        if !picked.refs.is_empty() {
+                            refs = refs.child(text(format!("{} picture(s) go to Leonardo with Send.", picked.refs.len())).key("gen-guides-note").font(t.body).color(t.accent).w_full().wrap_anywhere());
                         }
-                        if !limits.refs.is_empty() {
-                            // Only the kinds this model takes. The pictures leave the Mac with Send.
-                            let mut refs = col().key("gen-guides").role("list").label("Reference pictures for Leonardo").w_full().gap(8.0);
-                            let mut add = row().w_full().gap(8.0).items_center().flex_wrap();
-                            for slot in limits.refs {
-                                let (id, label, hint) = leonardo::REF_KINDS[slot.kind];
-                                let kind = slot.kind;
-                                add = add.child(small_button(t, format!("gen-guide-add:{id}"), &format!("+ {label}"), &format!("{hint} Up to {} with this model. PNG, JPEG, WebP or GIF, up to 3 MB; it goes to Leonardo with Send.", slot.max))
-                                    .on_press_tx(move |s: &mut State, tx| s.gen_ask_guide(kind, tx)));
-                            }
-                            refs = refs.child(add);
-                            for (i, r) in picked.refs.iter().enumerate() {
-                                let (_, label, _) = leonardo::REF_KINDS[r.kind];
-                                let mut line = row().key(format!("gen-guide:{}", i + 1)).w_full().gap(8.0).items_center().flex_wrap()
-                                    .child(el().max_w(220.0).min_w(0.0).child(text(format!("{label}: {}", r.name)).font(t.body).color(t.text).truncate()));
-                                if let Some(slot) = picked.slot(r.kind) {
-                                    for (n, strength) in slot.strengths.iter().enumerate() {
-                                        line = line.child(pick(format!("gen-guide-strength:{}:{strength}", i + 1), &strength.to_lowercase(), n == r.strength)
-                                            .on_press(move |s: &mut State| s.gen_set(|j| if let Some(r) = j.leonardo.refs.get_mut(i) { r.strength = n })));
-                                    }
-                                }
-                                line = line.child(small_button(t, format!("gen-guide-drop:{}", i + 1), "x", &format!("Remove the reference {}", r.name)).on_press(move |s: &mut State| s.gen_drop_guide(i)));
-                                refs = refs.child(line);
-                            }
-                            if !picked.refs.is_empty() {
-                                refs = refs.child(text(format!("{} picture(s) go to Leonardo with Send.", picked.refs.len())).key("gen-guides-note").font(t.body).color(t.accent).w_full().wrap_anywhere());
-                            }
-                            options = options.child(group("Refs", refs));
-                        }
+                        options = options.child(group("Refs", refs));
                     }
                 }
             }
             What::Model => {
                 options = options.child(text("One object per request: describe a single thing, in English. Blender must be open with the MCP add-on started.").font(t.body).color(t.muted).w_full().wrap_anywhere());
             }
-            What::Sound => {
+            What::Sound | What::Music => {
                 let mut lengths = choices("gen-lengths", "Length");
-                for (i, seconds) in SOUND_SECONDS.iter().enumerate() {
-                    let label = if *seconds == 0 { "Auto".to_string() } else { format!("{seconds} s") };
+                for (i, seconds) in job.what.lengths().iter().enumerate() {
+                    let label = if *seconds == 0 { "Auto".to_string() } else if *seconds >= 60 { format!("{} min", seconds / 60) } else { format!("{seconds} s") };
                     lengths = lengths.child(pick(format!("gen-seconds:{seconds}"), &label, i == job.seconds).on_press(move |s: &mut State| s.gen_set(|j| j.seconds = i)));
                 }
                 options = options.child(group("Length", lengths));
+                if job.what == What::Music {
+                    let on = job.instrumental;
+                    options = options
+                        .child(group("Voice", row().child(pick("gen-instrumental".to_string(), if on { "Instrumental: on" } else { "Instrumental: off" }, on)
+                            .help("On asks for music without a voice. Off lets the model sing when the prompt asks for it.")
+                            .on_press(move |s: &mut State| s.gen_set(|j| j.instrumental = !on)))))
+                        .child(text("Say the genre, mood, tempo, instruments and where it plays in the game. Do not name artists or songs: the service refuses such prompts. ElevenLabs may ask for a paid plan for music.").font(t.body).color(t.muted).w_full().wrap_anywhere());
+                }
             }
         }
         let (label, hint) = ("What to generate", "Describe it. Only this text is sent.");
-        let field = col().key("gen-prompt-scroll").w_full().grow(1.0).min_h(66.0).padding(11.0).fill(t.paper).border(2.0, t.ink)
+        let field = col().key("gen-prompt-scroll").w_full().padding(11.0).fill(t.paper).border(2.0, t.ink)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(text_input(&job.prompt, t.body).key("gen-prompt").label(label.to_string()).color(t.ink)
                 .placeholder(hint.to_string(), t.ink_muted).w_full()
                 .caret(t.accent_hi, t.focus.alpha(0.45))
                 .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").prompt))
             .scroll_bar_styled(bars(t, true));
-        // The settings at the left scroll on their own; the prompt and Send stay in sight.
-        let left = col().key("gen-options-scroll").grow(1.0).min_w(0.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(options.pr(16.0)).scroll_bar_styled(bars(t, false));
-        let mut right = col().w(418.0).h_full().gap(11.0);
+        // Too narrow for two columns: the prompt comes first, the settings under it, and all of
+        // it scrolls while Send stays in sight.
+        let narrow = t.window.0 - (s.settings.tree_width as f32) < 900.0;
+        let field = if narrow { field.h(132.0) } else { field.grow(1.0).min_h(66.0) };
+        let mut right = if narrow { col().w_full() } else { col().w(418.0).h_full() }.gap(11.0);
         if job.what == What::Image {
             right = right.child(prompt_writer(s, t, job));
         }
@@ -2362,23 +2360,30 @@ fn generate_panel(s: &State, t: &Theme) -> El {
         if let GenStage::Failed(e) = &job.stage {
             right = right.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap_anywhere()));
         }
-        let note = "Nothing is sent before Send. Send costs money on the provider's account. Do not ask for a copy of someone else's work.";
+        let note = if narrow {
+            "Concepts only. Nothing is sent before Send; Send costs money."
+        } else {
+            "Concepts and prototypes only, not for the final game. Nothing is sent before Send. Send costs money on the provider's account. Do not ask for a copy of someone else's work."
+        };
         let foot = row().w_full().pt(16.0).gap(22.0).items_center()
             .child(el().grow(1.0).min_w(0.0).child(text(note).key("gen-before").font(t.body).color(t.muted).w_full().wrap_anywhere()))
             .child(cancel("Close"))
             .child(send(if matches!(job.stage, GenStage::Failed(_)) { "Try again" } else { "Send" }));
         let form = col().key("gen-form").role("group").label("Generate media").w_full().grow(1.0).min_h(0.0).padding(22.0)
-            .child(head)
-            .child(about)
-            .child(row().w_full().grow(1.0).min_h(0.0).pt(16.0).gap(22.0).child(left).child(right))
-            .child(foot);
+            .child(head);
+        let scroller = |inner: El| col().key("gen-options-scroll").min_w(0.0).scroll(ScrollSpec { stick_bottom: false }).child(inner.pr(16.0)).scroll_bar_styled(bars(t, false));
+        let form = if narrow {
+            form.child(scroller(col().w_full().gap(16.0).child(about).child(right).child(options)).w_full().grow(1.0).min_h(0.0))
+        } else {
+            // The settings at the left scroll on their own; the prompt and Send stay in sight.
+            form.child(about).child(row().w_full().grow(1.0).min_h(0.0).pt(16.0).gap(22.0)
+                .child(scroller(options).grow(1.0).h_full()).child(right))
+        };
+        let form = form.child(foot);
         return col().grow(1.0).min_w(0.0).h_full().child(t.frame(t.line, t.panel, form));
     } else if job.stage == GenStage::Waiting {
         if via == Some(Via::Leonardo) {
             inner = inner.child(line("Settings", request.leonardo.summary()));
-            if !request.leonardo.negative.is_empty() {
-                inner = inner.child(line("Leave out", request.leonardo.negative.clone()));
-            }
         }
         inner = inner
             .child(line("Prompt", request.prompt.clone()))
@@ -2408,7 +2413,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
             let size = result.and_then(|r| r.image.as_ref()).map_or(String::new(), |(_, size)| format!("{}x{}, {}", size[0], size[1], crate::stats::size(bytes)));
             inner = inner.child(row().w_full().gap(11.0).items_center().child(shots).child(text(size).font(t.body).color(t.muted)));
         }
-        let note = format!("AI-generated. Save writes a new file into {}/ in the project; nothing is replaced.", crate::workspace::slashed(&s.gen_dir()));
+        let note = format!("AI-generated: a concept, not an asset of the final game. Save writes a new file into {}/ in the project; nothing is replaced.", crate::workspace::slashed(&s.gen_dir()));
         let mut buttons = row().w_full().pt(11.0).gap(11.0).child(cancel("Discard"))
             .child(button(t, "gen-dir", "Folder...", false, false).on_press(|s: &mut State| s.ask_gen_dir()))
             .child(spacer());
@@ -2489,16 +2494,13 @@ fn cast_row(s: &State, t: &Theme, job: &crate::app::GenJob) -> Option<El> {
     }
     let on: Vec<&crate::cards::Card> = cast.iter().filter(|(_, on)| *on).map(|(card, _)| *card).collect();
     let pictures: usize = on.iter().map(|c| c.refs.len()).sum();
-    let kind_of = |id: &str| crate::leonardo::REF_KINDS.iter().position(|k| k.0 == id);
-    let slot = ["character", "image_reference"].into_iter().filter_map(kind_of).find_map(|kind| job.leonardo.slot(kind));
     let note = if on.is_empty() {
         "No card is on: the names go as they are written.".to_string()
     } else {
         let words = "Described in the prompt for you.";
-        match (pictures, job.via, slot) {
-            (0, _, _) => words.to_string(),
-            (_, crate::generate::Via::Leonardo, Some(slot)) => format!("{words} Up to {} of {pictures} card picture(s) go to Leonardo as {} references.", slot.max.min(crate::leonardo::MAX_REFS), crate::leonardo::REF_KINDS[slot.kind].1),
-            (_, crate::generate::Via::Leonardo, None) => format!("{words} {} takes no such reference: card pictures stay here.", job.leonardo.model().label),
+        match (pictures, job.via) {
+            (0, _) => words.to_string(),
+            (_, crate::generate::Via::Leonardo) => format!("{words} Up to {} of {pictures} card picture(s) go to Leonardo as references.", crate::leonardo::MAX_REFS),
             _ => format!("{words} Card pictures go only to Leonardo: they stay here."),
         }
     };
@@ -2520,10 +2522,11 @@ pub fn squeeze(name: &str, room: usize) -> String {
 
 fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
     use crate::generate::What;
-    let kinds: [(What, &str, &str, &str, usize); 3] = [
+    let kinds: [(What, &str, &str, &str, usize); 4] = [
         (What::Image, "image", "AI image", "OpenAI, Leonardo", 4),
         (What::Model, "model", "AI 3D", "Blender MCP", 2),
         (What::Sound, "sound", "AI sound", "ElevenLabs", 6),
+        (What::Music, "music", "AI music", "ElevenLabs", 0),
     ];
     let mut starts = col().key("gen-kinds").role("radiogroup").label("What to generate").w_full().gap(8.0);
     for (what, id, name, about, tint) in kinds {
@@ -2531,11 +2534,11 @@ fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
         let tint = t.tags[tint % t.tags.len()];
         starts = starts.child(row().key(format!("gen-start:{id}")).role("radio").label(format!("{name}. {about}")).checked(on).focusable(true)
             .help("Opens the form. Nothing is sent before Send, and the result is saved only if you keep it.")
-            .w_full().h(60.0).gap(11.0).items_center().border(2.0, if on { t.accent_hi } else { t.line })
+            .w_full().h(46.0).gap(11.0).items_center().border(2.0, if on { t.accent_hi } else { t.line })
             .fill(if on { t.selected } else { t.bar }).hover_fill(t.selected).focus_ring(2.0, 2.0, t.focus)
             .child(el().w(8.0).h_full().fill(tint))
             .child(icon(icons::SPARK, (9.0, 9.0), 3.0, if on { t.accent_hi } else { tint }))
-            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(col().grow(1.0).min_w(0.0)
                 .child(text(name).font(t.body).color(if on { t.title } else { t.text }))
                 .child(text(about).font(t.body).color(t.muted).truncate()))
             .on_press(move |s: &mut State| s.ask_generate(what)));
@@ -2585,7 +2588,7 @@ fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
             .on_press(|s: &mut State| s.generated_shown += crate::app::MEDIA_PAGE)));
     }
     let inner = col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0)
-        .child(row().w_full().pb(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(text("GENERATE").font(t.body).color(t.title)))
+        .child(row().w_full().pb(8.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(text("AI CONCEPTS").font(t.body).color(t.title)))
         .child(starts)
         .child(col().w_full().pt(11.0).pb(8.0).gap(4.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim)
             .child(row().w_full().gap(8.0).items_center()
@@ -2750,53 +2753,71 @@ fn settings_dialog(s: &State, t: &Theme) -> El {
         }
         body
     });
-    // Each section is a titled card; the two columns keep the whole dialog in sight.
-    let card = |key: &str, title: &str, about: &str, content: El| col().key(key.to_string()).role("group").label(title.to_string()).w_full().border(2.0, t.line)
-        .child(row().w_full().h(38.0).px(16.0).gap(11.0).items_center().fill(t.selected)
-            .child(text(title.to_uppercase()).font(t.body).color(t.title))
-            .child(el().grow(1.0).min_w(0.0).child(text(about.to_string()).font(t.body).color(t.muted).truncate())))
-        .child(col().w_full().padding(16.0).gap(16.0).child(content));
-    let appearance = col().w_full().gap(16.0)
-        .child(col().w_full().gap(8.0)
-            .child(text("Skin").font(t.body).color(t.text))
-            .child(skins))
-        .children(palette)
-        .child(col().w_full().gap(8.0)
-            .child(text("Font smoothing").font(t.body).color(t.text))
-            .child(modes))
-        .child(text(format!("Project tree width: {} pt ({} to {}). Drag its grip.", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max))
-            .font(t.body).color(t.muted).w_full().wrap_anywhere());
-    let editor = col().w_full().gap(16.0)
-        .child(row().w_full().gap(11.0).items_center()
-            .child(text("Text wrap in editors").font(t.body).color(t.text))
-            .child(spacer())
-            .child(wrap_toggle(s, t, false)))
-        .child(stepper(t, "h1", "Heading 1 size", s.settings.h1_steps, H1_STEPS, 1))
-        .child(stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2));
-    // Two columns, or one under the other when the window is narrow.
-    let narrow = t.window.0 < 1150.0;
-    let body = if narrow { col() } else { row().items_start() }.w_full().gap(22.0).pr(16.0)
-        .child(if narrow { col().w_full() } else { col().w(520.0) }.gap(22.0)
-            .child(card("settings-appearance", "Appearance", "How the window looks", appearance))
-            .child(card("settings-editor", "Editor", "Texts and Markdown", editor))
-            .child(card("settings-mcp", "MCP server", "What AI clients may read and ask", mcp_settings(s, t))))
-        .child(if narrow { col().w_full() } else { col().grow(1.0).min_w(0.0) }.gap(22.0)
-            .child(card("settings-ai", "AI provider", "Who answers AI requests", ai_settings(s, t)))
-            .child(card("settings-generation", "Generation and tools", "Media, Blender, Unity", generation_settings(s, t))));
-    // The cards can grow past the window, so they scroll between the title and Close.
+    // One section at a time, in one column: the sections stand on tabs above it.
+    let page = s.settings_page;
+    let mut strip = row().key("settings-pages").role("tablist").label("Sections of the settings").focus_group().w_full().flex_wrap()
+        .border_sides([0.0, 0.0, 2.0, 0.0], t.line);
+    for p in SettingsPage::ALL {
+        let on = p == page;
+        strip = strip.child(row().key(format!("settings-page:{}", p.id())).role("tab").label(p.title().0).checked(on).focusable(true)
+            .h(44.0).px(16.0).items_center().border_sides([0.0, 0.0, if on { 4.0 } else { 2.0 }, 0.0], if on { t.accent_hi } else { t.line })
+            .fill(if on { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -4.0, t.focus)
+            .child(text(p.title().0).font(t.body).color(if on { t.title } else { t.muted }))
+            .on_press(move |s: &mut State| s.settings_page = p));
+    }
+    let content = match page {
+        SettingsPage::Appearance => {
+            let mut look = col().w_full().child(setting(t, "Skin", "Only the colours change. Custom is your own, made from the skin in use.", skins));
+            if let Some(palette) = palette {
+                look = look.child(el().w_full().py(16.0).border_sides([0.0, 0.0, 2.0, 0.0], t.line_dim).child(palette));
+            }
+            look.child(setting(t, "Font smoothing", "Off keeps the pixel letters sharp.", row().child(modes)))
+                .child(setting(t, "Project tree width", "Drag the grip beside the tree to change it.",
+                    text(format!("{} pt ({} to {})", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max)).font(t.body).color(t.title)))
+        }
+        SettingsPage::Editor => col().w_full()
+            .child(setting(t, "Text wrap", "Off lets long lines run on, and the editor scrolls sideways.", row().child(wrap_toggle(s, t, false))))
+            .child(setting(t, "Heading 1 size", "Lines that start with #.", stepper(t, "h1", "Heading 1 size", s.settings.h1_steps, H1_STEPS, 1)))
+            .child(setting(t, "Heading 2 size", "Lines that start with ##.", stepper(t, "h2", "Heading 2 size", s.settings.h2_steps, H2_STEPS, 2))),
+        SettingsPage::Ai => ai_settings(s, t),
+        SettingsPage::Generation => generation_settings(s, t),
+        SettingsPage::Mcp => mcp_settings(s, t),
+        SettingsPage::Updates => update_settings(s, t),
+    };
+    // The dialog keeps one size whatever the section holds; a long one scrolls.
+    // In a narrow window the tabs take two lines and so do the words under them.
+    let head = if t.window.0 < 1100.0 { 396.0 } else { 330.0 };
+    let room = (t.window.1 - head).clamp(176.0, 660.0);
     let inner = col().w_full().padding(22.0).gap(16.0)
         .child(row().w_full().gap(16.0).items_end()
             .child(text("Settings").font(t.heading).color(t.title))
             .child(spacer())
             .child(text(format!("CedarHub {}", crate::VERSION)).key("settings-version").font(t.body).color(t.muted)))
-        .child(update_row(s, t))
-        .child(col().key("settings-scroll").w_full().max_h(704.0).scroll(ScrollSpec { stick_bottom: false }).child(body).scroll_bar_styled(bars(t, false)))
+        .child(strip)
+        .child(text(page.title().1).key("settings-about").font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(col().key("settings-scroll").w_full().h(room).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().key(format!("settings-{}", page.id())).role("group").label(page.title().0).w_full().pr(22.0).child(content))
+            .scroll_bar_styled(bars(t, false)))
         .child(row().w_full().child(spacer())
             .child(button(t, "settings-close", "Close", true, false).autofocus().on_press(|s: &mut State| s.close_settings())));
     let dialog = col().key("settings-dialog").role("dialog").label("Settings").w(1320.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.close_settings())
         .child(t.frame_fit(t.line, t.panel, inner));
     el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// Settings: the version, looking for newer ones, and the repository they come from.
+fn update_settings(s: &State, t: &Theme) -> El {
+    let repo = match &s.update_repo {
+        Ok(repo) => text(repo.display().to_string()).key("update-repo").font(t.body).color(t.text),
+        Err(e) => text(e.clone()).key("update-repo-missing").font(t.body).color(t.accent_hi),
+    };
+    col().w_full()
+        .child(setting(t, "Installed", "The version and the commit of this build.", text(format!("CedarHub {}", crate::VERSION)).font(t.body).color(t.title)))
+        .child(setting(t, "Updates", "Looking only counts new commits. Installing asks first.", update_row(s, t)))
+        .child(setting(t, "Repository", "Updates are built from this folder. When it is moved, CedarHub looks for it in the usual places; if it is somewhere else, choose it here.",
+            col().w_full().gap(8.0).child(repo.w_full().wrap_anywhere())
+                .child(row().child(button(t, "update-repo-choose", "Choose repository...", false, false).on_press_tx(|s: &mut State, tx| s.ask_update_repo(tx))))))
 }
 
 /// Settings: looking for new commits and updating the installed app.
@@ -2806,10 +2827,10 @@ fn update_row(s: &State, t: &Theme) -> El {
     let mut line = row().key("update-row").w_full().gap(11.0).items_center().flex_wrap();
     let say = |words: String, color: Color| el().grow(1.0).min_w(220.0).child(text(words).key("update-state").font(t.body).color(color).w_full().wrap_anywhere());
     let check = || button(t, "update-check", "Check for updates", false, false)
-        .help("Fetches the commits of the repository this build was made from and counts the new ones. Nothing is built or installed.")
+        .help("Fetches the commits of the repository named below and counts the new ones. Nothing is built or installed.")
         .on_press(|s: &mut State| s.check_update());
     line = match &s.update {
-        UpdateState::Idle => line.child(say("Updates come from the repository this app was built from.".to_string(), t.muted)).child(check()),
+        UpdateState::Idle => line.child(say("Not looked for yet.".to_string(), t.muted)).child(check()),
         UpdateState::Checking => line.child(el().grow(1.0).min_w(220.0).child(busy(s, t, "update-busy", Busy::Update, "Looking for new commits.", "", t.title))),
         UpdateState::UpToDate => line.child(say("This is the newest build.".to_string(), t.muted)).child(check()),
         UpdateState::Found(found) => {
@@ -2989,6 +3010,110 @@ fn presets_dialog(s: &State, t: &Theme) -> El {
         .child(button(t, "preset-add", &label, true, false).disabled(new == 0).opacity(if new == 0 { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.preset_apply())));
     let dialog = col().key("prompt").role("dialog").label("Block presets").w(990.0).max_w(t.window.0 - 44.0)
         .modal(true, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// The new project wizard: name and place, the game in a few words, the first blocks, a check.
+fn wizard_dialog(s: &State, t: &Theme) -> El {
+    use crate::app::Wizard;
+    let Some(w) = &s.wizard else { return el() };
+    let mut steps = row().key("wizard-steps").role("list").label("Steps").w_full().gap(8.0);
+    for (i, name) in Wizard::STEPS.iter().enumerate() {
+        let (on, past) = (i == w.step, i < w.step);
+        steps = steps.child(col().grow(1.0).w(0.0).min_w(0.0).gap(6.0).label(format!("Step {} of {}: {name}{}", i + 1, Wizard::STEPS.len(), if on { ", current" } else { "" }))
+            .child(el().w_full().h(6.0).fill(if on { t.accent_hi } else if past { t.title } else { t.line_dim }))
+            .child(text(format!("{}. {name}", i + 1)).font(t.body).color(if on { t.title } else { t.muted }).truncate()));
+    }
+    let words = |line: &str| text(line.to_string()).font(t.body).color(t.muted).w_full().wrap_anywhere();
+    let name = w.name.text.trim().to_string();
+    let target = w.target();
+    let page = match w.step {
+        0 => {
+            let field = boxed_input(t, &w.name, "wizard-name", "Project name", "the name of the game or its working title")
+                .on_edit(|s: &mut State| {
+                    let w = s.wizard.as_mut().expect("the wizard is open");
+                    w.error = None;
+                    &mut w.name
+                })
+                .on_submit(|s: &mut State, _| s.wizard_step(true)).autofocus();
+            col().w_full().gap(11.0)
+                .child(text("Name").font(t.body).color(t.text))
+                .child(in_box(t, field).w_full())
+                .child(text("Place").font(t.body).color(t.text).pt(11.0))
+                .child(row().w_full().gap(11.0).items_center()
+                    .child(el().grow(1.0).min_w(0.0).px(8.0).py(8.0).border(2.0, t.line_dim).child(text(w.parent.display().to_string()).key("wizard-place").font(t.body).color(t.text).w_full().wrap_anywhere()))
+                    .child(button(t, "wizard-browse", "Browse...", false, false).on_press_tx(|s: &mut State, tx| s.wizard_ask_place(tx))))
+                .child(words("CedarHub makes a new folder with this name there. An existing folder is never used or changed."))
+        }
+        1 => {
+            let mut page = col().w_full().gap(11.0).child(words("Everything here is optional and can be changed later in Overview."));
+            for (at, field) in Wizard::FIELDS.iter().enumerate() {
+                let (id, label, hint) = crate::game::FIELDS[*field];
+                let edit = boxed_input(t, &w.fields[at], &format!("wizard-field:{id}"), label, hint)
+                    .on_edit(move |s: &mut State| &mut s.wizard.as_mut().expect("the wizard is open").fields[at]);
+                page = page.child(row().w_full().gap(11.0).items_center()
+                    .child(el().w(110.0).child(text(label).font(t.body).color(t.text)))
+                    .child(in_box(t, edit).grow(1.0)));
+            }
+            page
+        }
+        2 => {
+            let mut list = row().key("wizard-presets").role("radiogroup").label("Block preset").w_full().gap(8.0).flex_wrap();
+            let chip = |key: String, name: String, about: String, on: bool| {
+                let b = el().key(key).role("radio").label(name.clone()).checked(on).focusable(true).help(about)
+                    .h(33.0).px(11.0).center().border(2.0, if on { t.accent } else { t.line_dim }).focus_ring(2.0, 2.0, t.focus)
+                    .child(text(name).font(t.body).color(if on { t.paper } else { t.text }));
+                if on { b.fill(t.accent) } else { b.fill(t.bar).hover_fill(t.selected) }
+            };
+            list = list.child(chip("wizard-preset:none".to_string(), "None".to_string(), "Start without blocks".to_string(), w.preset.is_none())
+                .on_press(|s: &mut State| if let Some(w) = s.wizard.as_mut() { w.preset = None }));
+            for (i, p) in s.presets.iter().enumerate() {
+                list = list.child(chip(format!("wizard-preset:{}", p.name), format!("{} ({})", p.name, p.blocks.len()), p.about.clone(), w.preset == Some(i))
+                    .on_press(move |s: &mut State| if let Some(w) = s.wizard.as_mut() { w.preset = Some(i) }));
+            }
+            let picked = w.preset.and_then(|i| s.presets.get(i));
+            let note = picked.map_or("The project starts with no design blocks. A preset can be added later in Blocks.".to_string(), |p| {
+                let titles: Vec<&str> = p.blocks.iter().map(|b| b.title.as_str()).collect();
+                format!("{} {}", p.about, titles.join(", "))
+            });
+            col().w_full().gap(16.0)
+                .child(words("A preset is a set of empty design blocks with headings to fill in."))
+                .child(list)
+                .child(text(note).key("wizard-preset-note").font(t.body).color(t.text).w_full().wrap_anywhere())
+        }
+        _ => {
+            let line = |label: &str, value: String| row().w_full().gap(11.0).items_start()
+                .child(el().w(110.0).child(text(label.to_string()).font(t.body).color(t.muted)))
+                .child(col().grow(1.0).min_w(0.0).child(text(value).font(t.body).color(t.text).w_full().wrap_anywhere()));
+            let mut page = col().w_full().gap(11.0)
+                .child(line("New folder", target.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|_| name.clone())))
+                .child(line("Inside it", crate::workspace::REQUIRED_DIRS.join(", ")));
+            for (at, field) in Wizard::FIELDS.iter().enumerate() {
+                let value = w.fields[at].text.trim();
+                if !value.is_empty() {
+                    page = page.child(line(crate::game::FIELDS[*field].1, value.to_string()));
+                }
+            }
+            page.child(line("Blocks", w.preset.and_then(|i| s.presets.get(i)).map_or("none".to_string(), |p| format!("{} ({} blocks)", p.name, p.blocks.len()))))
+                .child(words("Create writes this and opens the project. The project open now stays as it is on disk."))
+        }
+    };
+    let last = w.step + 1 == Wizard::STEPS.len();
+    let mut inner = col().w_full().padding(22.0).gap(16.0)
+        .child(text("New project").font(t.heading).color(t.title))
+        .child(steps)
+        .child(col().key("wizard-page").w_full().h(286.0).scroll(ScrollSpec { stick_bottom: false }).child(page.pr(14.0)).scroll_bar_styled(bars(t, false)));
+    if let Some(e) = &w.error {
+        inner = inner.child(text(e.clone()).key("wizard-error").role("alert").font(t.body).color(t.accent_hi).w_full().wrap_anywhere());
+    }
+    let inner = inner.child(row().w_full().gap(16.0)
+        .child(button(t, "prompt-cancel", "Cancel", false, false).on_press(|s: &mut State| s.prompt_cancel()))
+        .child(spacer())
+        .children((w.step > 0).then(|| button(t, "wizard-back", "Back", false, false).on_press(|s: &mut State| s.wizard_step(false))))
+        .child(button(t, "wizard-next", if last { "Create project" } else { "Next" }, true, false).on_press(|s: &mut State| s.wizard_step(true))));
+    let dialog = col().key("prompt").role("dialog").label("New project").w(880.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
 }
@@ -4839,19 +4964,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (side, main) = match s.tab.kind() {
         None if s.tab == Tab::Documents => (document_list(s, &t), document_panel(s, &t)),
         None if s.tab == Tab::Inbox => (inbox_list(s, &t), inbox_panel(s, &t)),
+        None if s.tab == Tab::Overview => (el(), overview_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Stats => (el(), stats_panel(s, &t)),
         None if s.tab == Tab::Log => (el(), log_panel(s, &t)),
         None if s.tab == Tab::Boards => (board_list(s, &t), board_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Media => (media_list(s, &t), media_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Generate => (generate_list(s, &t, cx.env().scale), generate_panel(s, &t)),
-        None => (tree_panel(s, &t), editor_panel(s, &t, cx.env().scale)),
+        None => (tree_panel(s, &t), editor_panel(s, &t)),
         Some(Kind::Task) if s.task_draft.is_none() && s.task_view == crate::app::TaskView::Timeline => (record_list(s, &t, Kind::Task), timeline_panel(s, &t)),
         Some(Kind::Task) if s.task_draft.is_none() => (record_list(s, &t, Kind::Task), board(s, &t)),
         Some(kind) => (record_list(s, &t, kind), record_panel(s, &t, kind)),
     };
     let body = row().w_full().grow(1.0).min_h(0.0).pt(4.0).px(26.0).pb(22.0);
-    // Statistics has no list beside it.
-    let body = if matches!(s.tab, Tab::Stats | Tab::Log) { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
+    // These have no list beside them.
+    let body = if matches!(s.tab, Tab::Overview | Tab::Stats | Tab::Log) { body.child(main) } else { body.child(side).child(tree_handle(&t)).child(main) };
     let body = if s.settings.chat_open { body.child(chat_panel(s, &t)) } else { body };
     // The window itself takes a drag wherever no folder or column does: that is how the ghost
     // learns where the pointer is. A drop here does nothing.
@@ -4926,7 +5052,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

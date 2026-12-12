@@ -78,6 +78,8 @@ impl Doc {
 /// The sections of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    /// What the game is, its screenshots and the dashboard of the project.
+    Overview,
     Files,
     Tasks,
     Blocks,
@@ -88,7 +90,8 @@ pub enum Tab {
     Stats,
     /// The gallery: pictures, sounds, videos and models by folder.
     Media,
-    /// Everything that generates media with AI: pictures, 3D models, sounds.
+    /// Everything that generates media with AI: pictures, 3D models, sounds, music. For
+    /// concepts and prototypes only, which is what its label says.
     Generate,
     /// The dev log: what happened on each day (tasks, commits, generated files). Read-only.
     Log,
@@ -178,6 +181,37 @@ pub struct Timeline {
 pub const TIMELINE_DAYS: i64 = 126;
 
 impl Tab {
+    /// The sections in the order of the strip (user request 2026-12-12), the first one shown
+    /// when the app starts.
+    pub const ALL: [Tab; 11] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Documents, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
+
+    /// The name on the strip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Overview => "Overview",
+            Tab::Files => "Project Files",
+            Tab::Tasks => "Tasks",
+            Tab::Inbox => "Inbox",
+            Tab::Blocks => "Blocks",
+            Tab::Boards => "Boards",
+            Tab::Documents => "GDD",
+            Tab::Media => "Media",
+            Tab::Log => "Log",
+            Tab::Stats => "Stats",
+            // What is made here is for concepts and prototypes, never the final game's assets.
+            Tab::Generate => "Concepts Only",
+        }
+    }
+
+    /// The name its element goes by, which stays when the label changes.
+    pub fn id(self) -> &'static str {
+        match self {
+            Tab::Files => "Files",
+            Tab::Generate => "Generate",
+            other => other.label(),
+        }
+    }
+
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
         matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards)
@@ -186,7 +220,7 @@ impl Tab {
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
+            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -341,6 +375,8 @@ pub enum Intent {
     /// Close the open task and show the board again.
     Board,
     ChooseRoot,
+    /// Open the new project wizard; its Create changes the project.
+    NewProject,
     Close,
     Quit,
 }
@@ -408,6 +444,33 @@ pub enum Prompt {
     Duck,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
+    /// The new project wizard in [`State::wizard`]. Nothing is written before Create.
+    NewProject,
+}
+
+/// The new project wizard: what was picked so far.
+pub struct Wizard {
+    /// An index into [`Wizard::STEPS`].
+    pub step: usize,
+    pub name: TextEdit,
+    /// The folder the project's own folder is made in.
+    pub parent: PathBuf,
+    /// One editor per entry of [`Wizard::FIELDS`].
+    pub fields: Vec<TextEdit>,
+    /// The block preset to start with, an index into [`State::presets`].
+    pub preset: Option<usize>,
+    pub error: Option<String>,
+}
+
+impl Wizard {
+    pub const STEPS: [&str; 4] = ["Name and place", "About the game", "First blocks", "Check and create"];
+    /// The fields of the game's description asked for, as indexes into [`crate::game::FIELDS`].
+    pub const FIELDS: [usize; 4] = [0, 1, 2, 7];
+
+    /// The folder Create would make, or why it cannot.
+    pub fn target(&self) -> Result<PathBuf, String> {
+        crate::project::target(&self.parent, &self.name.text)
+    }
 }
 
 /// The game's page, shown for the game's folder: its description, the pictures its panels
@@ -446,6 +509,45 @@ impl GamePage {
     /// Whether the pictures take turns: only when there are more of them than panels.
     pub fn turns(&self) -> bool {
         self.shots.len() > GamePage::PANELS
+    }
+}
+
+/// The sections of the settings dialog, one shown at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsPage {
+    #[default]
+    Appearance,
+    Editor,
+    Ai,
+    Generation,
+    Mcp,
+    Updates,
+}
+
+impl SettingsPage {
+    pub const ALL: [SettingsPage; 6] = [SettingsPage::Appearance, SettingsPage::Editor, SettingsPage::Ai, SettingsPage::Generation, SettingsPage::Mcp, SettingsPage::Updates];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SettingsPage::Appearance => "appearance",
+            SettingsPage::Editor => "editor",
+            SettingsPage::Ai => "ai",
+            SettingsPage::Generation => "generation",
+            SettingsPage::Mcp => "mcp",
+            SettingsPage::Updates => "updates",
+        }
+    }
+
+    /// The name on its tab, and what it is about.
+    pub fn title(self) -> (&'static str, &'static str) {
+        match self {
+            SettingsPage::Appearance => ("Appearance", "How the window looks."),
+            SettingsPage::Editor => ("Editor", "How texts and Markdown are shown. The texts themselves do not change."),
+            SettingsPage::Ai => ("AI provider", "Who answers the AI buttons and the chat. A button shows its request and asks before it is sent."),
+            SettingsPage::Generation => ("Generation", "The keys and programs that make concept pictures, sounds, music and models."),
+            SettingsPage::Mcp => ("MCP server", "What AI clients outside CedarHub may read and propose."),
+            SettingsPage::Updates => ("Updates", "The version installed, and newer ones."),
+        }
     }
 }
 
@@ -525,6 +627,8 @@ pub enum Act {
     GenImage,
     GenModel,
     GenSound,
+    GenMusic,
+    NewProject,
     Save,
     InsertPicture,
     InsertLink,
@@ -532,7 +636,7 @@ pub enum Act {
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 16] = [
+pub const ACTS: [(Act, &str, &str); 18] = [
     (Act::Save, "Save", "write store cmd+s"),
     (Act::NewFile, "New file", "create add document note"),
     (Act::NewFolder, "New folder", "create add directory"),
@@ -543,6 +647,8 @@ pub const ACTS: [(Act, &str, &str); 16] = [
     (Act::GenImage, "Generate: AI image", "picture concept art leonardo openai"),
     (Act::GenModel, "Generate: AI 3D", "model blender"),
     (Act::GenSound, "Generate: AI sound", "audio effect elevenlabs"),
+    (Act::NewProject, "New empty project", "create wizard folder start"),
+    (Act::GenMusic, "Generate: AI music", "song track score elevenlabs"),
     (Act::Duck, "Rubber duck: say an idea, get tasks", "voice dictation speak brain dump"),
     (Act::TagEditor, "Edit tags", "rename delete colour"),
     (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
@@ -632,16 +738,16 @@ pub struct GenJob {
     pub prompt: TextEdit,
     /// Images from OpenAI: an index into [`crate::generate::IMAGE_SIZES`].
     pub size: usize,
-    /// Sounds: an index into [`crate::generate::SOUND_SECONDS`].
+    /// Sounds and music: an index into the kind's [`crate::generate::What::lengths`].
     pub seconds: usize,
+    /// Music: no voice, whatever the prompt says.
+    pub instrumental: bool,
     /// Images: where the picture comes from.
     pub via: crate::generate::Via,
-    /// Images from Leonardo: the model and its settings (the negative prompt is in `negative`).
+    /// Images from Leonardo: the model and its settings.
     pub leonardo: crate::leonardo::Options,
-    pub negative: TextEdit,
-    /// Leonardo: the seed (empty for a new one each time) and the sides of a size of the
-    /// user's own, as typed. They are read and brought inside the model's limits on Send.
-    pub seed: TextEdit,
+    /// Leonardo: the sides of a size of the user's own, as typed. They are read and brought
+    /// inside the model's limits on Send.
     pub width: TextEdit,
     pub height: TextEdit,
     /// Pictures: the words of the game's style, which go after the prompt on Send, and the
@@ -672,10 +778,8 @@ pub struct GenJob {
 impl GenJob {
     pub fn request(&self, command: &str) -> crate::generate::Request {
         let mut leonardo = self.leonardo.clone();
-        leonardo.negative = self.negative.text.trim().chars().take(1000).collect();
-        leonardo.seed = self.seed.text.trim().parse().ok();
         if leonardo.custom.is_some() {
-            let sizes = leonardo.model().sizes();
+            let sizes = leonardo.model().sizes;
             let (w, h) = sizes[leonardo.size.min(sizes.len() - 1)];
             let side = |edit: &TextEdit, or: u32| edit.text.trim().parse().unwrap_or(or);
             leonardo.custom = Some((side(&self.width, w), side(&self.height, h)));
@@ -686,7 +790,8 @@ impl GenJob {
             prompt: self.sent_prompt(),
             model: String::new(),
             size: crate::generate::IMAGE_SIZES[self.size].to_string(),
-            seconds: crate::generate::SOUND_SECONDS[self.seconds],
+            seconds: self.what.lengths().get(self.seconds).copied().unwrap_or(0),
+            instrumental: self.instrumental,
             command: command.to_string(),
             via: self.via,
             leonardo,
@@ -706,25 +811,21 @@ impl GenJob {
     }
 }
 
-/// The reference pictures of `cast` as Leonardo references, as far as the model of `options`
-/// takes them next to the references already there: as "Character" where the model has that
-/// kind, else as plain references. Also says how many pictures do not go.
+/// The reference pictures of `cast` as Leonardo references, as far as one request takes them
+/// next to the references already there. Also says how many pictures do not go.
 pub fn card_refs(root: Option<&Root>, cast: &[crate::cards::Card], options: &crate::leonardo::Options) -> (Vec<crate::leonardo::Reference>, usize) {
-    use crate::leonardo::{MAX_REFS, REF_KINDS, Reference};
-    let kind_of = |id: &str| REF_KINDS.iter().position(|k| k.0 == id);
-    let slot = ["character", "image_reference"].into_iter().filter_map(kind_of).find_map(|kind| options.slot(kind));
+    use crate::leonardo::{MAX_REFS, Reference};
     let wanted: usize = cast.iter().map(|c| c.refs.len()).sum();
-    let (Some(slot), Some(root)) = (slot, root) else { return (Vec::new(), wanted) };
+    let Some(root) = root else { return (Vec::new(), wanted) };
     let mut out: Vec<Reference> = Vec::new();
     for card in cast {
         for rel in &card.refs {
-            let taken = options.refs.iter().filter(|r| r.kind == slot.kind).count() + out.len();
-            if taken >= slot.max || options.refs.len() + out.len() >= MAX_REFS {
+            if options.refs.len() + out.len() >= MAX_REFS {
                 break;
             }
             let Some(picture) = root.read_bytes(rel, ai::MAX_PICTURE_BYTES).ok().and_then(|bytes| ai::Picture::new(&bytes)) else { continue };
             let name = format!("{} ({})", rel.file_name().unwrap_or_default().to_string_lossy(), card.name);
-            out.push(Reference { kind: slot.kind, strength: slot.strengths.len().saturating_sub(1).min(1), name, data: picture.data });
+            out.push(Reference { name, data: picture.data });
         }
     }
     let left = wanted - out.len();
@@ -795,8 +896,16 @@ impl MediaKey {
 
     pub fn title(self) -> &'static str {
         match self {
-            MediaKey::Sound => "Sound generation key (ElevenLabs)",
-            MediaKey::Leonardo => "Concept art key (Leonardo API)",
+            MediaKey::Sound => "ElevenLabs key",
+            MediaKey::Leonardo => "Leonardo key",
+        }
+    }
+
+    /// What the key is for, under its name in Settings.
+    pub fn about(self) -> &'static str {
+        match self {
+            MediaKey::Sound => "Sound effects and music. A request costs credits of this key.",
+            MediaKey::Leonardo => "Concept pictures by Nano Banana and GPT Image. A request costs credits of this key.",
         }
     }
 }
@@ -814,7 +923,8 @@ impl MediaKeySlot {
     }
 }
 
-/// The folder generated media is saved into, in the project root.
+/// The folder generated media was saved into before every project had `Concept`. A project
+/// that has it goes on with it.
 pub const GENERATED_DIR: &str = "generated";
 
 /// Where the Unity editor dialog stands.
@@ -1028,6 +1138,8 @@ pub struct State {
     pub chat_error: Option<String>,
     chat_reply: Latest<Result<String, String>>,
     pub settings_open: bool,
+    /// The section shown; it stays from one opening to the next.
+    pub settings_page: SettingsPage,
     /// The focus is in a Markdown text (or on its formatting toolbar): the toolbar shows.
     pub editing: bool,
     /// The AI request the [`Prompt::Ai`] dialog shows.
@@ -1052,9 +1164,6 @@ pub struct State {
     /// The game's page, once the game's folder was pressed; its pictures, decoded small; the
     /// timer of their turns; and whether the last poll moved them (so the change is animated).
     pub game_page: Option<GamePage>,
-    /// Files: the project's overview stands in place of the editor (the Overview row of the
-    /// tree was pressed last, not a file or a folder).
-    pub overview: bool,
     shots: RefCell<HashMap<PathBuf, Option<Image>>>,
     game_tick: Latest<()>,
     pub game_moved: bool,
@@ -1067,6 +1176,8 @@ pub struct State {
     /// this is not an installed app), and what looks for commits and installs them.
     pub update: UpdateState,
     pub update_dest: Option<PathBuf>,
+    /// The repository updates come from, or why there is none.
+    pub update_repo: Result<PathBuf, String>,
     pub update_checker: crate::update::Checker,
     pub update_installer: crate::update::Installer,
     /// Looks for new commits once the window is up. Set by the real app only.
@@ -1130,6 +1241,8 @@ pub struct State {
     pub marquee: Option<([f32; 4], std::collections::BTreeSet<PathBuf>)>,
     /// Batch rename: the rule and the first number.
     pub batch_rule: TextEdit,
+    /// The new project wizard, while [`Prompt::NewProject`] is open.
+    pub wizard: Option<Wizard>,
     /// The block presets dialog: the built-in and the user's presets, and the one shown.
     pub presets: Vec<crate::presets::Preset>,
     pub preset_at: usize,
@@ -1291,6 +1404,8 @@ impl State {
             chat_error: None,
             chat_reply: Latest::default(),
             settings_open: false,
+            settings_page: SettingsPage::default(),
+            update_repo: crate::update::locate(""),
             editing: false,
             ai_job: None,
             ai_runner: ai::run,
@@ -1298,6 +1413,7 @@ impl State {
             model_lists: Default::default(),
             models_state: ModelsState::Idle,
             models_reply: Latest::default(),
+            wizard: None,
             presets: Vec::new(),
             preset_at: 0,
             preset_name: TextEdit::new(""),
@@ -1311,7 +1427,6 @@ impl State {
             generated: Vec::new(),
             generated_shown: MEDIA_PAGE,
             game_page: None,
-            overview: false,
             shots: RefCell::new(HashMap::new()),
             game_tick: Latest::default(),
             game_moved: false,
@@ -1413,7 +1528,7 @@ impl State {
     /// The Markdown text field of the current section: the document, or the open record's body.
     fn active_edit(&mut self) -> Option<&mut TextEdit> {
         match self.tab.kind() {
-            None if self.tab.immediate() => None,
+            None if self.tab.immediate() || self.tab == Tab::Overview => None,
             None => self.doc.as_mut().map(|d| &mut d.edit),
             Some(kind) => self.draft_slot(kind).as_mut().map(|d| &mut d.body),
         }
@@ -1453,6 +1568,12 @@ impl State {
                 self.shots.borrow_mut().clear();
                 self.inline.borrow_mut().clear();
                 self.notice = None;
+                // Every project has these folders; the missing ones are made, and that is said.
+                match self.root.as_ref().map(Root::ensure_required) {
+                    Some(Ok(made)) if !made.is_empty() => self.notice = Some(Notice::Info(format!("Added the folders every project has: {}", made.join(", ")))),
+                    Some(Err(e)) => self.error(format!("A folder every project has could not be made: {e}")),
+                    _ => {}
+                }
                 self.rebuild_rows();
                 self.persist_settings();
                 self.task_draft = None;
@@ -1467,6 +1588,8 @@ impl State {
                 }
                 self.reload_records();
                 self.refresh_links();
+                // The screens that read the project when they open read the new one now.
+                self.set_tab(self.tab);
             }
             Err(e) => self.error(e),
         }
@@ -1613,8 +1736,90 @@ impl State {
                     Err(e) => s.error(format!("Cannot show the folder dialog: {e}")),
                 });
             }
+            Intent::NewProject => self.open_wizard(),
             Intent::Close => tx.close_window(),
             Intent::Quit => tx.quit(),
+        }
+    }
+
+    /// Opens the new project wizard. Nothing is written before its Create.
+    pub fn open_wizard(&mut self) {
+        self.load_presets();
+        let beside = self.root.as_ref().and_then(|r| r.path().parent().map(Path::to_path_buf));
+        self.wizard = Some(Wizard {
+            step: 0,
+            name: TextEdit::new(""),
+            parent: beside.or_else(crate::paths::home).unwrap_or_default(),
+            fields: Wizard::FIELDS.iter().map(|_| TextEdit::new("")).collect(),
+            preset: None,
+            error: None,
+        });
+        self.prompt = Some(Prompt::NewProject);
+    }
+
+    /// Wizard: shows the folder dialog for the place of the new project.
+    pub fn wizard_ask_place(&mut self, tx: &mut Tx) {
+        let Some(wizard) = &self.wizard else { return };
+        let options = FileDialogOptions { title: "Where to make the project folder".into(), directory: Some(wizard.parent.clone()), ..Default::default() };
+        tx.open_folder(options, |s: &mut State, result, _| match (result, s.wizard.as_mut()) {
+            (Ok(Some(path)), Some(wizard)) => (wizard.parent, wizard.error) = (path, None),
+            (Err(e), _) => s.error(format!("Cannot show the folder dialog: {e}")),
+            _ => {}
+        });
+    }
+
+    /// Wizard: the next step, the previous one, or (on the last step) Create.
+    pub fn wizard_step(&mut self, forward: bool) {
+        let Some(wizard) = self.wizard.as_mut() else { return };
+        wizard.error = None;
+        if !forward {
+            wizard.step = wizard.step.saturating_sub(1);
+            return;
+        }
+        // The name and the place are checked before going on, and again by Create.
+        if let Err(e) = wizard.target() {
+            wizard.error = Some(e);
+            wizard.step = 0;
+            return;
+        }
+        if wizard.step + 1 < Wizard::STEPS.len() {
+            wizard.step += 1;
+            return;
+        }
+        self.wizard_create();
+    }
+
+    /// Makes the project folder with its required folders, the description and the blocks
+    /// picked, and opens it. An existing folder is never used.
+    fn wizard_create(&mut self) {
+        let Some(wizard) = self.wizard.as_mut() else { return };
+        let root = match crate::project::create(&wizard.parent, &wizard.name.text) {
+            Ok(root) => root,
+            Err(e) => {
+                wizard.error = Some(e);
+                return;
+            }
+        };
+        let mut game = crate::game::Game::default();
+        for (field, edit) in Wizard::FIELDS.iter().zip(&wizard.fields) {
+            game.values[*field] = edit.text.trim().to_string();
+        }
+        let preset = wizard.preset.and_then(|at| self.presets.get(at)).cloned();
+        self.wizard = None;
+        self.prompt = None;
+        let described = if game.is_empty() { Ok(()) } else { crate::game::save(&root, &game) };
+        self.set_root(root.path());
+        let mut blocks = 0;
+        if let Some(preset) = &preset {
+            match self.add_blocks_of(preset) {
+                Some((added, _)) => blocks = added,
+                None => return self.set_tab(Tab::Overview),
+            }
+        }
+        self.set_tab(Tab::Overview);
+        match described {
+            Ok(()) => self.notice = Some(Notice::Info(format!("{} is ready: {} folders, {blocks} design blocks", root.name(), workspace::REQUIRED_DIRS.len()))),
+            Err(e) => self.error(e),
         }
     }
 
@@ -1861,7 +2066,6 @@ impl State {
     }
 
     fn load(&mut self, rel: &Path) {
-        self.overview = false;
         if self.links_stale {
             self.refresh_links();
         }
@@ -1905,7 +2109,7 @@ impl State {
         match self.tab.kind() {
             // A design document has nothing unsaved: every change to it is written at once.
             None if self.tab.immediate() => true,
-            None if self.game_shown() => self.save_game(),
+            None if self.tab == Tab::Overview => self.save_game(),
             None => self.save_doc(),
             Some(kind) => self.save_record(kind),
         }
@@ -1989,6 +2193,9 @@ impl State {
             self.unity_tools_reply.cancel();
             self.unity_call_reply.cancel();
             self.unity_editor = None;
+        }
+        if self.prompt == Some(Prompt::NewProject) {
+            self.wizard = None;
         }
         self.prompt = None;
     }
@@ -2264,6 +2471,9 @@ impl State {
 
     pub fn ask_rename(&mut self) {
         if let Some(rel) = self.selected.clone() {
+            if self.refuse_required(&rel) {
+                return;
+            }
             let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.ask_name(NameOp::Rename(rel), &name);
         }
@@ -2272,6 +2482,7 @@ impl State {
     pub fn ask_delete(&mut self) {
         if let (Some(rel), None) = (self.selected.clone(), &self.prompt)
             && !self.refuse_locked(&rel)
+            && !self.refuse_required(&rel)
         {
             self.prompt = Some(Prompt::Delete(rel));
         }
@@ -2380,6 +2591,9 @@ impl State {
     /// Delete prompt: delete the entry, closing the document or image when it was inside.
     pub fn delete_confirm(&mut self) {
         let (Some(Prompt::Delete(rel)), Some(root)) = (self.prompt.take(), self.root.clone()) else { return };
+        if self.refuse_required(&rel) {
+            return;
+        }
         match root.delete(&rel, self.delete) {
             Ok(()) => {
                 if self.doc.as_ref().is_some_and(|d| d.rel.starts_with(&rel)) {
@@ -2570,6 +2784,9 @@ impl State {
         }
         self.tab = tab;
         self.media_return = None;
+        if tab == Tab::Overview {
+            self.open_game_page();
+        }
         self.new_title = TextEdit::new("");
         if matches!(tab, Tab::Inbox | Tab::Stats | Tab::Documents) {
             self.reload_records();
@@ -3055,13 +3272,23 @@ impl State {
     }
 
     /// The project folder generated files are saved into: the one picked in Generate while it
-    /// exists and is not the game's, else `generated`.
+    /// exists and is not the game's, else the usual one.
     pub fn gen_dir(&self) -> PathBuf {
         let picked = workspace::normalize(Path::new(&self.settings.gen_dir)).filter(|rel| !rel.as_os_str().is_empty());
         match (picked, &self.root) {
             (Some(rel), Some(root)) if root.path().join(&rel).is_dir() && !self.locked(&rel) && !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) => rel,
-            _ => PathBuf::from(GENERATED_DIR),
+            _ => self.usual_gen_dir(),
         }
+    }
+
+    /// Where results go when no folder is picked: `generated` of an older project, else
+    /// `Concept`.
+    pub fn usual_gen_dir(&self) -> PathBuf {
+        let Some(root) = &self.root else { return PathBuf::from("Concept") };
+        if root.path().join(GENERATED_DIR).is_dir() {
+            return PathBuf::from(GENERATED_DIR);
+        }
+        root.required_dir("Concept").unwrap_or_else(|| PathBuf::from("Concept"))
     }
 
     /// Generate: opens the list of the project's folders to pick where results are saved.
@@ -3081,7 +3308,7 @@ impl State {
         if dir.as_os_str().is_empty() || self.refuse_locked(dir) {
             return;
         }
-        self.settings.gen_dir = if dir == Path::new(GENERATED_DIR) { String::new() } else { workspace::slashed(dir) };
+        self.settings.gen_dir = if dir == self.usual_gen_dir() { String::new() } else { workspace::slashed(dir) };
         self.persist_settings();
         self.refresh_generated();
         self.notice = Some(Notice::Info(format!("Generated files are saved into {}", workspace::slashed(dir))));
@@ -3263,7 +3490,7 @@ impl State {
     /// The project folder itself is never offered.
     pub fn ask_delete_media_folder(&mut self) {
         let rel = self.media_dir.clone();
-        if rel.as_os_str().is_empty() || self.prompt.is_some() || self.refuse_locked(&rel) {
+        if rel.as_os_str().is_empty() || self.prompt.is_some() || self.refuse_locked(&rel) || self.refuse_required(&rel) {
             return;
         }
         self.prompt = Some(Prompt::Delete(rel));
@@ -3567,6 +3794,20 @@ impl State {
     }
 
     /// Shows why a change inside the Unity project is refused; true when `rel` is locked.
+    /// Whether `rel` is one of the folders every project has: it cannot be renamed or deleted.
+    pub fn required(&self, rel: &Path) -> bool {
+        workspace::is_required(rel) && self.root.as_ref().is_some_and(|root| root.path().join(rel).is_dir())
+    }
+
+    /// Says why a folder every project has stays as it is; true when `rel` is one.
+    fn refuse_required(&mut self, rel: &Path) -> bool {
+        let required = self.required(rel);
+        if required {
+            self.error(format!("{} is a folder every project has: it cannot be renamed or deleted. What is inside can.", rel.display()));
+        }
+        required
+    }
+
     fn refuse_locked(&mut self, rel: &Path) -> bool {
         let Some(dir) = self.game_dirs.iter().find(|dir| rel.starts_with(dir)).cloned() else { return false };
         self.error(format!("{} is the Unity project of the game: CedarHub only reads it. Change it in Unity.", dir.display()));
@@ -3882,17 +4123,15 @@ impl State {
         self.game_dirs.iter().any(|dir| dir == rel)
     }
 
-    /// Whether the project's overview is what the Files screen shows: its row in the tree was
-    /// pressed last.
+    /// Whether the project's overview is on screen.
     pub fn game_shown(&self) -> bool {
-        self.tab == Tab::Files && self.game_page.is_some() && self.overview
+        self.tab == Tab::Overview && self.game_page.is_some()
     }
 
     /// Opens the game's page: reads the description and the numbers of its dashboard again.
     /// Fields with unsaved edits are kept as they are.
     pub fn open_game_page(&mut self) {
         let Some(root) = self.root.clone() else { return };
-        self.overview = true;
         self.reload_records();
         self.unity = crate::unity::read(&root);
         self.spending = self.config_dir().map(|dir| crate::spend::load(&dir.join(crate::spend::FILE))).unwrap_or_default();
@@ -3995,22 +4234,21 @@ impl State {
                 job.via = crate::generate::Via::Leonardo;
                 style.apply(&mut job.leonardo);
                 job.style_text = TextEdit::new(style.text.clone());
-                job.negative = TextEdit::new(style.negative.clone());
-                (job.width, job.height) = (TextEdit::new(style.size.0.to_string()), TextEdit::new(style.size.1.to_string()));
+                let (w, h) = job.leonardo.dimensions();
+                (job.width, job.height) = (TextEdit::new(w.to_string()), TextEdit::new(h.to_string()));
             }
             None => job.style_text = TextEdit::new(""),
         });
     }
 
-    /// Generate form: keeps the style text, the "leave out" text and the Leonardo model with
-    /// its settings as a new style under the name typed. A style is never replaced.
+    /// Generate form: keeps the style text and the Leonardo model with its settings as a new style under the name typed. A style is never replaced.
     pub fn save_style(&mut self) {
         let Some(dir) = self.config_dir().map(|dir| dir.join(crate::styles::DIR)) else {
             return self.error("There is no settings folder to keep styles in.");
         };
         let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image) else { return };
         let options = job.request("").leonardo;
-        let style = crate::styles::Style::from_options(&job.style_name.text, &job.style_text.text, &job.negative.text, &options);
+        let style = crate::styles::Style::from_options(&job.style_name.text, &job.style_text.text, &options);
         match crate::styles::save(&dir, &style) {
             Ok(()) => {
                 self.notice = None;
@@ -4048,13 +4286,47 @@ impl State {
         if matches!(self.update, UpdateState::Checking | UpdateState::Installing) {
             return;
         }
+        self.update_repo = crate::update::locate(&self.settings.update_repo);
+        let repo = match &self.update_repo {
+            Ok(repo) => repo.clone(),
+            Err(e) => {
+                self.update = UpdateState::Failed(e.clone());
+                return;
+            }
+        };
         self.update = UpdateState::Checking;
         let checker = self.update_checker;
-        self.update_check.request((), move |()| checker());
+        self.update_check.request(repo, move |repo| checker(&repo));
         self.busy_sync();
     }
 
     /// Settings: whether the installed app looks for commits when it starts.
+    /// Settings: shows the folder dialog for the CedarHub repository.
+    pub fn ask_update_repo(&mut self, tx: &mut Tx) {
+        let start = self.update_repo.as_ref().ok().cloned().or_else(crate::paths::home);
+        let options = FileDialogOptions { title: "Choose the CedarHub repository".into(), directory: start, ..Default::default() };
+        tx.open_folder(options, |s: &mut State, result, _| match result {
+            Ok(Some(path)) => s.set_update_repo(&path),
+            Ok(None) => {}
+            Err(e) => s.error(format!("Cannot show the folder dialog: {e}")),
+        });
+    }
+
+    /// Settings: updates come from the checkout at `path` from now on.
+    pub fn set_update_repo(&mut self, path: &Path) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Installing) {
+            return;
+        }
+        if !crate::update::is_checkout(path) {
+            self.update = UpdateState::Failed(format!("{} is not the CedarHub repository (its scripts and git data are not there).", path.display()));
+            return;
+        }
+        self.settings.update_repo = path.to_string_lossy().into_owned();
+        self.persist_settings();
+        self.update_repo = Ok(path.to_path_buf());
+        self.update = UpdateState::Idle;
+    }
+
     pub fn toggle_update_check(&mut self) {
         self.settings.update_check = !self.settings.update_check;
         self.persist_settings();
@@ -4074,9 +4346,11 @@ impl State {
         if !matches!(self.update, UpdateState::Found(_)) {
             return;
         }
+        // The folder the confirmation named is the one that is used.
+        let Ok(repo) = self.update_repo.clone() else { return };
         self.update = UpdateState::Installing;
         let installer = self.update_installer;
-        self.update_install.request(dest, move |dest| installer(&dest));
+        self.update_install.request((repo, dest), move |(repo, dest)| installer(&repo, &dest));
         self.busy_sync();
     }
 
@@ -4118,13 +4392,9 @@ impl State {
         self.blocks.iter().any(|b| b.title.trim().eq_ignore_ascii_case(title.trim()))
     }
 
-    /// Presets dialog: adds the blocks of the shown preset that the project does not have yet.
-    /// An existing block is never changed.
-    pub fn preset_apply(&mut self) {
-        let Some(preset) = self.presets.get(self.preset_at).cloned() else { return };
-        if preset.blocks.iter().all(|b| self.has_block_titled(&b.title)) {
-            return;
-        }
+    /// Adds the blocks of `preset` the project does not have yet: how many were added and how
+    /// many were here. `None` when the database refused one; the notice says why.
+    fn add_blocks_of(&mut self, preset: &crate::presets::Preset) -> Option<(usize, usize)> {
         let (mut added, mut kept) = (0, 0);
         for b in &preset.blocks {
             if self.has_block_titled(&b.title) {
@@ -4132,14 +4402,27 @@ impl State {
                 continue;
             }
             if self.db(|store| store.add_block_with(&b.title, &b.category, &b.body)).is_none() {
-                self.preset_error = match &self.notice { Some(Notice::Error(e)) => Some(e.clone()), _ => None };
                 self.reload_records();
-                return;
+                return None;
             }
             added += 1;
         }
-        self.prompt = None;
         self.reload_records();
+        Some((added, kept))
+    }
+
+    /// Presets dialog: adds the blocks of the shown preset that the project does not have yet.
+    /// An existing block is never changed.
+    pub fn preset_apply(&mut self) {
+        let Some(preset) = self.presets.get(self.preset_at).cloned() else { return };
+        if preset.blocks.iter().all(|b| self.has_block_titled(&b.title)) {
+            return;
+        }
+        let Some((added, kept)) = self.add_blocks_of(&preset) else {
+            self.preset_error = match &self.notice { Some(Notice::Error(e)) => Some(e.clone()), _ => None };
+            return;
+        };
+        self.prompt = None;
         let already = if kept > 0 { format!(", {kept} were here already") } else { String::new() };
         self.notice = Some(Notice::Info(format!("{}: added {added} blocks{already}", preset.name)));
     }
@@ -4747,7 +5030,7 @@ impl State {
     pub fn here(&self) -> Option<crate::find::Ref> {
         use crate::find::Ref;
         match self.tab.kind() {
-            None if self.tab == Tab::Files && self.asset.is_none() && !self.game_shown() => self.doc.as_ref().map(|d| Ref::File(d.rel.clone())),
+            None if self.tab == Tab::Files && self.asset.is_none() => self.doc.as_ref().map(|d| Ref::File(d.rel.clone())),
             None => None,
             Some(kind) => self.draft(kind).map(|d| Ref::Record(kind, d.id.clone())),
         }
@@ -4826,7 +5109,6 @@ impl State {
     /// the line that matched. In insert mode only things a link can name.
     pub fn palette_results(&self) -> Vec<Found> {
         use crate::find::{self, Ref};
-        const TABS: [(Tab, &str); 10] = [(Tab::Files, "Files"), (Tab::Media, "Media"), (Tab::Generate, "Generate"), (Tab::Tasks, "Tasks"), (Tab::Blocks, "Blocks"), (Tab::Documents, "GDD"), (Tab::Inbox, "Inbox"), (Tab::Log, "Log"), (Tab::Boards, "Boards"), (Tab::Stats, "Stats")];
         let words = find::words(&self.palette_query.text);
         let mut out: Vec<Found> = Vec::new();
         if !self.palette_insert {
@@ -4835,8 +5117,9 @@ impl State {
                     out.push(Found { go: Go::Act(act), kind: "do", title: title.to_string(), line: String::new() });
                 }
             }
-            for (tab, title) in TABS {
-                if words.is_empty() || find::in_title(&words, &format!("go to {title} screen tab")) {
+            for tab in Tab::ALL {
+                let title = tab.label();
+                if words.is_empty() || find::in_title(&words, &format!("go to {title} {} screen tab", tab.id())) {
                     out.push(Found { go: Go::Tab(tab), kind: "go", title: format!("Go to {title}"), line: String::new() });
                 }
             }
@@ -4847,7 +5130,7 @@ impl State {
                 out.extend(self.blocks.iter().map(|b| Found { go: Go::Ref(Ref::Record(Kind::Block, b.id.clone())), kind: "block", title: b.title.clone(), line: String::new() }));
                 out.extend(self.tasks.iter().map(|t| Found { go: Go::Ref(Ref::Record(Kind::Task, t.id.clone())), kind: "task", title: t.title.clone(), line: String::new() }));
             }
-            out.truncate(if self.palette_insert { PALETTE_LINES } else { ACTS.len() + TABS.len() });
+            out.truncate(if self.palette_insert { PALETTE_LINES } else { ACTS.len() + Tab::ALL.len() });
             return out;
         }
         // By name first: these are what the words most likely mean.
@@ -4935,17 +5218,19 @@ impl State {
                 Act::Chat => self.toggle_chat(),
                 Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
                 Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
-                Act::Overview => { self.set_tab(Tab::Files); self.open_game_page() }
+                Act::Overview => { self.set_tab(Tab::Overview) }
                 Act::Graph => self.ask_graph(),
                 Act::Duck => self.ask_duck(),
                 Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
+                Act::NewProject => self.request(Intent::NewProject, tx),
                 Act::CollapseTree => { self.set_tab(Tab::Files); self.collapse_tree() }
                 Act::TagEditor => self.open_tag_editor(),
-                Act::GenImage | Act::GenModel | Act::GenSound => {
+                Act::GenImage | Act::GenModel | Act::GenSound | Act::GenMusic => {
                     self.set_tab(Tab::Generate);
                     self.ask_generate(match act {
                         Act::GenImage => crate::generate::What::Image,
                         Act::GenModel => crate::generate::What::Model,
+                        Act::GenMusic => crate::generate::What::Music,
                         _ => crate::generate::What::Sound,
                     });
                 }
@@ -5406,7 +5691,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
+            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
@@ -5449,6 +5734,9 @@ impl State {
 
     pub fn open_settings(&mut self) {
         self.settings_open = true;
+        if !matches!(self.update, UpdateState::Checking | UpdateState::Installing | UpdateState::Found(_)) {
+            self.update_repo = crate::update::locate(&self.settings.update_repo);
+        }
         self.palette_fill();
         self.load_ai_fields();
         for key in MediaKey::EVERY {
@@ -5591,13 +5879,9 @@ impl State {
     }
 
     /// The text on screen the AI buttons act on, and what it is called in the confirmation:
-    /// a field of the game's page, the open file, the notes of a task or the text of a block.
+    /// the open file, the notes of a task or the text of a block.
     /// `None` where there is no text to change (a read-only file, a picture, a list).
     pub fn ai_place(&self) -> Option<(TextPlace, String)> {
-        // The project's overview has no AI buttons (user request 2026-12-10).
-        if self.tab == Tab::Files && self.game_shown() {
-            return None;
-        }
         match self.tab.kind() {
             None if self.tab == Tab::Files && self.asset.is_none() => {
                 let doc = self.doc.as_ref().filter(|d| !self.locked(&d.rel))?;
@@ -5820,11 +6104,11 @@ impl State {
             style.apply(&mut leonardo);
         }
         let via = if style.is_some() { crate::generate::Via::Leonardo } else { via };
-        let (style_text, negative) = style.map(|s| (s.text, s.negative)).unwrap_or_default();
+        let style_text = style.map(|s| s.text).unwrap_or_default();
         let prompt = self.gen_job.take().map_or_else(|| TextEdit::new(""), |job| job.prompt);
         self.gen_job = Some(GenJob {
-            what, prompt, size: 0, seconds: 0, via, leonardo, negative: TextEdit::new(negative),
-            seed: TextEdit::new(""), width: TextEdit::new(""), height: TextEdit::new(""),
+            what, prompt, size: 0, seconds: 0, instrumental: true, via, leonardo,
+            width: TextEdit::new(""), height: TextEdit::new(""),
             style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
             brief: TextEdit::new(""), refs: Vec::new(),
             cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(), parent: None,
@@ -5907,9 +6191,8 @@ impl State {
         });
     }
 
-    /// Leonardo: shows the file dialog for a reference picture of `kind`
-    /// (an index into [`crate::leonardo::REF_KINDS`]).
-    pub fn gen_ask_guide(&mut self, kind: usize, tx: &mut Tx) {
+    /// Leonardo: shows the file dialog for a reference picture.
+    pub fn gen_ask_guide(&mut self, tx: &mut Tx) {
         if self.prompt.is_some() || self.gen_job.is_none() {
             return;
         }
@@ -5918,25 +6201,18 @@ impl State {
             directory: self.root.as_ref().map(|r| r.path().to_path_buf()),
             ..Default::default()
         };
-        tx.open_file(options, move |s: &mut State, result, _| match result {
-            Ok(Some(path)) => s.gen_guide_path(kind, &path),
+        tx.open_file(options, |s: &mut State, result, _| match result {
+            Ok(Some(path)) => s.gen_guide_path(&path),
             Ok(None) => {}
             Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
         });
     }
 
-    /// Leonardo: takes the picture at `path` as a reference of `kind`. The file is only read,
+    /// Leonardo: takes the picture at `path` as a reference. The file is only read,
     /// into memory; it goes to Leonardo with the request when the user presses Send.
-    pub fn gen_guide_path(&mut self, kind: usize, path: &Path) {
-        use crate::leonardo::{MAX_REFS, REF_KINDS, Reference};
+    pub fn gen_guide_path(&mut self, path: &Path) {
+        use crate::leonardo::{MAX_REFS, Reference};
         let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && j.via == crate::generate::Via::Leonardo && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
-        let Some(slot) = job.leonardo.slot(kind) else {
-            return self.error(format!("{} takes no such reference.", job.leonardo.model().label));
-        };
-        let label = REF_KINDS[kind].1;
-        if job.leonardo.refs.iter().filter(|r| r.kind == kind).count() >= slot.max {
-            return self.error(format!("{} takes at most {} reference(s) of the kind \"{label}\".", job.leonardo.model().label, slot.max));
-        }
         if job.leonardo.refs.len() >= MAX_REFS {
             return self.error(format!("At most {MAX_REFS} reference pictures go with one request."));
         }
@@ -5951,8 +6227,7 @@ impl State {
             std::fs::read(path).map_err(|e| format!("Cannot read {name}: {e}"))
         });
         match read.and_then(|bytes| ai::Picture::new(&bytes).ok_or_else(|| format!("{name} is not a PNG, JPEG, WebP or GIF picture."))) {
-            // A new reference starts at the middle strength.
-            Ok(picture) => self.gen_set(|job| job.leonardo.refs.push(Reference { kind, strength: slot.strengths.len().saturating_sub(1).min(1), name, data: picture.data })),
+            Ok(picture) => self.gen_set(|job| job.leonardo.refs.push(Reference { name, data: picture.data })),
             Err(e) => self.error(e),
         }
     }
@@ -6037,9 +6312,8 @@ impl State {
         let cast: Vec<&crate::cards::Card> = self.gen_cast().into_iter().filter(|(_, on)| *on).map(|(card, _)| card).collect();
         let asked: Vec<String> = cast.iter().filter(|c| !c.text.is_empty()).map(|c| c.id.clone()).collect();
         let text = format!(
-            "Target model: {}\nHow it reads prompts: {}\nNegative prompt: {}\nSettings picked: {}\nReference pictures: {pictures}\n{}{}\nBrief:\n{}\n",
+            "Target model: {}\nHow it reads prompts: {}\nWhat to avoid goes inside the prompt: there is no separate negative prompt\nSettings picked: {}\nReference pictures: {pictures}\n{}{}\nBrief:\n{}\n",
             target.name, target.how,
-            if target.negative { "taken; give it as a last line that starts with `Negative:`" } else { "not taken; say what to avoid inside the prompt" },
             target.settings,
             style_line(&job.style_text.text),
             crate::cards::writer_lines(&cast),
@@ -6325,7 +6599,7 @@ impl State {
         if job.ask.mode == Mode::Prompt {
             // The reply only fills the prompt field of the form, as an edit Undo takes back.
             // Nothing is generated before Send there.
-            let (prompt, negative) = ai::parse_prompt(reply);
+            let prompt = ai::parse_prompt(reply);
             match self.gen_job.as_mut().filter(|j| j.what == crate::generate::What::Image && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) {
                 Some(form) => {
                     let replace = |edit: &mut TextEdit, text: &str| edit.undo_group(|e| {
@@ -6336,9 +6610,6 @@ impl State {
                     // The written prompt describes the cards it was told about already.
                     let asked = std::mem::take(&mut form.cards_asked);
                     form.cards_written.extend(asked);
-                    if !negative.is_empty() && form.via == crate::generate::Via::Leonardo && form.leonardo.model().negative {
-                        replace(&mut form.negative, &negative);
-                    }
                     form.stage = GenStage::Edit;
                     self.notice = Some(Notice::Info("The prompt is in the form. Nothing is generated before Send.".to_string()));
                 }

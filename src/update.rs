@@ -1,11 +1,12 @@
 //! Updating the installed app from its own repository: looks for commits the build does not
 //! have, and runs `scripts/install-app.sh --pull`. The app is built on this machine from the
-//! checkout it was built from; nothing is downloaded but the commits git fetches. No UI.
+//! checkout it was built from, wherever that folder is now; nothing is downloaded but the commits git fetches. No UI.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The checkout this build was made from.
+/// Where the checkout stood when this build was made. It may have been moved since: see
+/// [`locate`].
 pub const REPO: &str = env!("CARGO_MANIFEST_DIR");
 /// The commit of this build, as `build.rs` recorded it (`<commit>[+] [date]`).
 pub const BUILD: &str = env!("CEDARHUB_BUILD");
@@ -22,8 +23,9 @@ pub struct Found {
 
 pub const MAX_SUBJECTS: usize = 8;
 
-pub type Checker = fn() -> Result<Found, String>;
-pub type Installer = fn(&Path) -> Result<String, String>;
+/// Both take the checkout first; the installer then takes the folder the app sits in.
+pub type Checker = fn(&Path) -> Result<Found, String>;
+pub type Installer = fn(&Path, &Path) -> Result<String, String>;
 
 /// The commit in a build line: its first word without the `+` of uncommitted changes.
 pub fn commit_of(build: &str) -> Option<&str> {
@@ -49,13 +51,29 @@ pub fn destination() -> Option<PathBuf> {
     destination_of(&std::env::current_exe().ok()?.canonicalize().ok()?)
 }
 
-fn repo() -> Result<PathBuf, String> {
-    let repo = PathBuf::from(REPO);
-    if repo.join(SCRIPT).is_file() && repo.join(".git").exists() {
-        Ok(repo)
-    } else {
-        Err(format!("The repository this build was made from is not at {REPO} any more."))
-    }
+/// Whether `path` is a checkout of CedarHub: its script, its git data and its own name.
+pub fn is_checkout(path: &Path) -> bool {
+    path.join(SCRIPT).is_file() && path.join(".git").exists()
+        && std::fs::read_to_string(path.join("Cargo.toml")).is_ok_and(|text| text.lines().any(|line| line.trim() == "name = \"cedarhub\""))
+}
+
+/// The folders below the home folder a checkout is looked for in. Desktop, Documents and
+/// Downloads are left out: macOS asks the user before an app may look there.
+const PLACES: [&str; 9] = ["", "Developer", "Projects", "Code", "dev", "src", "repos", "git", "workspace"];
+
+/// The checkout to update from: the one the user picked, else the one the build was made in,
+/// else a folder called CedarHub in one of the usual places (the checkout was moved). Only
+/// looks; the folder found is shown before anything runs in it.
+pub fn locate(picked: &str) -> Result<PathBuf, String> {
+    locate_in(picked, Path::new(REPO), crate::paths::home().as_deref())
+}
+
+fn locate_in(picked: &str, built: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+    let picked = Some(PathBuf::from(picked)).filter(|p| p.is_absolute());
+    let name = built.file_name().unwrap_or(std::ffi::OsStr::new("CedarHub"));
+    let near = home.into_iter().flat_map(|home| PLACES.iter().flat_map(move |place| [home.join(place).join(name), home.join(place).join("CedarHub")]));
+    picked.into_iter().chain([built.to_path_buf()]).chain(near).find(|path| is_checkout(path))
+        .ok_or_else(|| format!("The CedarHub repository is not at {} any more. Choose where it is now.", built.display()))
 }
 
 /// `PATH` for the tools the update needs: an app started from the Finder does not have
@@ -86,22 +104,21 @@ pub fn tail(text: &str, lines: usize) -> String {
 
 /// Fetches the remote branch and counts the commits this build does not have. Reads the
 /// network; changes only the remote-tracking refs of the repository.
-pub fn check() -> Result<Found, String> {
-    let repo = repo()?;
+pub fn check(repo: &Path) -> Result<Found, String> {
     let commit = commit_of(BUILD).ok_or("This build does not know its commit, so it cannot be compared.")?;
-    git(&repo, &["fetch", "--quiet"])?;
+    git(repo, &["fetch", "--quiet"])?;
+    git(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).map_err(|_| format!("{} does not have the commit {commit} this build was made from, so it is another repository or a fresh history.", repo.display()))?;
     let range = format!("{commit}..@{{upstream}}");
-    let behind = git(&repo, &["rev-list", "--count", &range])?.parse().map_err(|_| "git gave no count.".to_string())?;
-    let subjects = git(&repo, &["log", "--format=%s", "-n", &MAX_SUBJECTS.to_string(), &range])?.lines().map(str::to_string).collect();
+    let behind = git(repo, &["rev-list", "--count", &range])?.parse().map_err(|_| "git gave no count.".to_string())?;
+    let subjects = git(repo, &["log", "--format=%s", "-n", &MAX_SUBJECTS.to_string(), &range])?.lines().map(str::to_string).collect();
     Ok(Found { behind, subjects })
 }
 
 /// Takes the newest commits, builds a release and replaces `<dest>/CedarHub.app`. Blocks for
 /// minutes; call it off the UI thread. Returns the script's last lines.
-pub fn install(dest: &Path) -> Result<String, String> {
-    let repo = repo()?;
+pub fn install(repo: &Path, dest: &Path) -> Result<String, String> {
     let output = Command::new("sh").arg(SCRIPT).arg("--pull").arg(dest)
-        .current_dir(&repo)
+        .current_dir(repo)
         .env("PATH", path_env())
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -127,10 +144,35 @@ mod tests {
         assert!(commit_of(BUILD).is_some() || BUILD.starts_with("unknown"));
     }
 
+    #[test]
+    fn a_moved_checkout_is_found_again_and_a_folder_of_the_same_name_is_not_taken_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let make = |rel: &str, name: &str| {
+            let dir = home.join(rel);
+            std::fs::create_dir_all(dir.join("scripts")).unwrap();
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(SCRIPT), "").unwrap();
+            std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\n")).unwrap();
+            dir
+        };
+        let built = home.join("CedarHub");
+        assert!(locate_in("", &built, Some(home)).unwrap_err().contains("Choose where it is now"));
+        make("Projects/CedarHub", "something-else");
+        assert!(locate_in("", &built, Some(home)).is_err(), "another program's folder");
+        let moved = make("Developer/CedarHub", "cedarhub");
+        assert_eq!(locate_in("", &built, Some(home)).unwrap(), moved);
+        // The folder the user picked comes first, while it is a checkout.
+        let picked = make("elsewhere/hub", "cedarhub");
+        assert_eq!(locate_in(&picked.to_string_lossy(), &built, Some(home)).unwrap(), picked);
+        assert_eq!(locate_in("/nowhere/at/all", &built, Some(home)).unwrap(), moved);
+        assert!(is_checkout(Path::new(REPO)));
+    }
+
     /// Fetches from the real remote of this checkout: `cargo test real_update_check -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn real_update_check() {
-        println!("{:?}", check());
+        println!("{:?}", check(Path::new(REPO)));
     }
 }

@@ -1,27 +1,45 @@
 #!/usr/bin/env python3
-"""Draws the CedarHub app icon (the pixel cedar of the top bar) and packs assets/icon/CedarHub.icns.
+"""Draws the CedarHub app icon (the Cedar Clerk of the top bar) and packs assets/icon/CedarHub.icns.
 
-Run it only when the icon changes; the .icns file is checked in. Needs macOS (sips, iconutil).
+The sprite is assets/icon/logo.txt, a letter per pixel; the app draws the same file. Run this
+only when it changes; the .icns file is checked in. Needs macOS (sips, iconutil).
 """
 import struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
-# The TREE path of src/ui/icons.rs on its 11 x 8 grid: (x, y, width) rows of one pixel height.
-TREE = [(5, 0, 1), (4, 1, 3), (3, 2, 5), (4, 3, 3), (2, 4, 7), (1, 5, 9), (4, 6, 3), (4, 7, 3)]
-BG, FRAME, LEAF, TRUNK = (0x16, 0x29, 0x2A), (0x8F, 0xC3, 0xA6), (0x8F, 0xC3, 0xA6), (0xB8, 0x45, 0x1E)
-SIZE, CELL = 1024, 64  # a 16 x 16 pixel grid
+ICONS = Path(__file__).resolve().parent.parent / "assets" / "icon"
+# The colours of the letters, the same as in src/ui/icons.rs (LOGO_COLORS).
+COLORS = {"K": 0x0A2118, "D": 0x143324, "M": 0x24553A, "L": 0x4A8A5A, "R": 0xD95B48, "r": 0xA33B32, "o": 0xF49A7C}
+PAPER, SHADE, EDGE, LIGHT = 0xFFF6E8, 0xEBD9BD, 0x143324, 0xFFFFFF
+SIZE, CELL, GRID = 1024, 25, 40  # a 40 x 40 pixel grid with 12 px to spare on every side
 
 def draw():
     px = [[(0, 0, 0, 0)] * SIZE for _ in range(SIZE)]
     def rect(x, y, w, h, c):
-        for yy in range(y, y + h):
-            px[yy][x:x + w] = [c + (255,)] * w
-    m = CELL  # one cell of clear margin, as macOS icons have
-    rect(m, m, SIZE - 2 * m, SIZE - 2 * m, FRAME)
-    rect(m + CELL // 2, m + CELL // 2, SIZE - 3 * m, SIZE - 3 * m, BG)
-    ox, oy = (SIZE - 11 * CELL) // 2, (SIZE - 8 * CELL) // 2
-    for x, y, w in TREE:
-        rect(ox + x * CELL, oy + y * CELL, w * CELL, CELL, TRUNK if y >= 6 else LEAF)
+        c = (c >> 16, c >> 8 & 255, c & 255, 255)
+        x, y = 12 + x * CELL, 12 + y * CELL
+        for yy in range(y, y + h * CELL):
+            px[yy][x:x + w * CELL] = [c] * (w * CELL)
+    # A tile with stepped corners: edge, paper, a lit top and a shaded bottom.
+    a, n = 3, GRID - 6
+    def tile(a, n, c):
+        for inset, rows in ((3, 1), (2, 1), (1, 1)):
+            y = 3 - inset
+            rect(a + inset, a + y, n - 2 * inset, rows, c)
+            rect(a + inset, a + n - 1 - y, n - 2 * inset, rows, c)
+        rect(a, a + 3, n, n - 6, c)
+    tile(a, n, EDGE)
+    tile(a + 1, n - 2, SHADE)
+    for inset, y in ((3, 0), (2, 1), (1, 2)):
+        rect(a + 1 + inset, a + 1 + y, n - 2 - 2 * inset, 1, PAPER)
+    rect(a + 1, a + 4, n - 2, n - 10, PAPER)
+    rect(a + 4, a + 1, n - 8, 1, LIGHT)
+    rows = (ICONS / "logo.txt").read_text().split()
+    ox, oy = (GRID - len(rows[0])) // 2, (GRID - len(rows)) // 2
+    for y, row in enumerate(rows):
+        for x, letter in enumerate(row):
+            if letter != ".":
+                rect(ox + x, oy + y, 1, 1, COLORS[letter])
     return px
 
 def png(px):
@@ -30,7 +48,7 @@ def png(px):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 def main():
-    out = Path(__file__).resolve().parent.parent / "assets" / "icon" / "CedarHub.icns"
+    out = ICONS / "CedarHub.icns"
     with tempfile.TemporaryDirectory() as tmp:
         base, iconset = Path(tmp) / "icon.png", Path(tmp) / "CedarHub.iconset"
         base.write_bytes(png(draw()))

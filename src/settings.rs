@@ -108,7 +108,8 @@ pub struct Settings {
     pub block_order: String,
     /// The categories folded in the list of blocks, in lower case, joined by `|`.
     pub block_folded: String,
-    /// The project folder generated files are saved into, with `/`; empty for `generated`.
+    /// The project folder generated files are saved into, with `/`; empty for the usual
+    /// one (`State::usual_gen_dir`).
     pub gen_dir: String,
     /// The size of the gallery's tiles: `s`, `l`, or empty for the middle one.
     pub media_tile: String,
@@ -126,6 +127,8 @@ pub struct Settings {
     pub skin_custom: String,
     /// The installed app looks for new commits when it starts.
     pub update_check: bool,
+    /// The repository updates come from, when the user picked it; empty to look for it.
+    pub update_repo: String,
 }
 
 /// The settings key of a provider's model.
@@ -163,6 +166,7 @@ impl Default for Settings {
             mcp_proposals: false,
             mcp_off: String::new(),
             update_check: true,
+            update_repo: String::new(),
         }
     }
 }
@@ -245,6 +249,7 @@ impl Settings {
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
                 "skin" => s.skin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect(),
                 "update_check" => s.update_check = value != "off",
+                "update_repo" => s.update_repo = value.chars().filter(|c| !c.is_control()).take(1024).collect(),
                 "mcp" => s.mcp = value != "off",
                 "mcp_proposals" => s.mcp_proposals = value == "on",
                 "mcp_off" => s.mcp_off = value.chars().filter(|c| c.is_ascii_lowercase() || matches!(c, '_' | ',')).take(1024).collect(),
@@ -275,7 +280,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -322,6 +327,9 @@ impl Settings {
         }
         if !self.media_tile.is_empty() {
             lines.push(format!("media_tile = {}", quote(&self.media_tile)));
+        }
+        if !self.update_repo.is_empty() {
+            lines.push(format!("update_repo = {}", quote(&self.update_repo)));
         }
         if !self.gen_dir.is_empty() {
             lines.push(format!("gen_dir = {}", quote(&self.gen_dir)));

@@ -15,7 +15,7 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// At most this many pictures take turns in the panels.
 pub const MAX_SHOTS: usize = 48;
 /// The folders pictures are taken from, in this order; the first that has any wins.
-pub const SHOT_DIRS: [&str; 3] = ["screenshots", "Screenshots", crate::app::GENERATED_DIR];
+pub const SHOT_DIRS: [&str; 4] = ["screenshots", "Screenshots", crate::app::GENERATED_DIR, "Concept"];
 
 /// The fields of the description: id (the key in the file), label, and what to write.
 pub const FIELDS: [(&str, &str, &str); 8] = [

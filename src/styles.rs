@@ -1,13 +1,12 @@
 //! Style presets: one look for the game, kept so that every concept is asked for the same way.
-//! A style is a text that goes after the prompt, a "leave out" text and the Leonardo model with
-//! its settings. Styles are files next to `settings.toml` (`styles/<name>.json`). No UI.
+//! A style is a text that goes after the prompt and the Leonardo model with its settings. Styles are files next to `settings.toml` (`styles/<name>.json`). No UI.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::leonardo::{CONTRASTS, MODELS, Options, STYLES};
+use crate::leonardo::{COMPLEXITY, MODELS, Options, STYLES};
 
 /// The folder next to `settings.toml` that holds the styles.
 pub const DIR: &str = "styles";
@@ -21,46 +20,47 @@ pub struct Style {
     pub name: String,
     /// Goes after the prompt of every request made with this style.
     pub text: String,
-    /// What the picture must not have; for models that take a negative prompt.
-    pub negative: String,
     /// The Leonardo model, by its id.
     pub model: String,
-    /// The model's quality / mode, preset style and contrast, by name; `None` leaves the default.
+    /// The model's quality, preset style and complexity, by name; `None` leaves the default.
     pub level: Option<String>,
     pub look: Option<String>,
-    pub contrast: Option<String>,
+    pub complexity: Option<String>,
     pub size: (u32, u32),
 }
 
 impl Style {
     /// A style from what is picked in the form.
-    pub fn from_options(name: &str, text: &str, negative: &str, options: &Options) -> Style {
+    pub fn from_options(name: &str, text: &str, options: &Options) -> Style {
         let model = options.model();
         Style {
             name: name.trim().to_string(),
             text: text.trim().chars().take(MAX_TEXT_CHARS).collect(),
-            negative: negative.trim().chars().take(MAX_TEXT_CHARS).collect(),
             model: model.id.to_string(),
             level: options.level.and_then(|i| model.levels.get(i)).map(|l| l.to_string()),
             look: options.style.and_then(|i| STYLES.get(i)).map(|(name, _)| name.to_string()),
-            contrast: options.contrast.and_then(|i| CONTRASTS.get(i)).map(|c| c.to_string()),
+            complexity: options.complexity.and_then(|i| COMPLEXITY.get(i)).map(|c| c.to_string()),
             size: options.dimensions(),
         }
     }
 
     /// Sets the model and its settings in `options`; what the request holds besides (count,
-    /// seed, references) stays. A model this CedarHub does not know leaves the model picked.
+    /// references) stays. A style made for a model CedarHub no longer offers keeps its words
+    /// and preset style, and leaves the model and the size picked.
     pub fn apply(&self, options: &mut Options) {
-        if let Some(model) = crate::leonardo::model_index(&self.model) {
+        let known = crate::leonardo::model_index(&self.model);
+        if let Some(model) = known {
             options.model = model;
         }
         let model = &MODELS[options.model.min(MODELS.len() - 1)];
         options.level = self.level.as_ref().and_then(|l| model.levels.iter().position(|x| x == l));
         options.style = self.look.as_ref().and_then(|l| STYLES.iter().position(|(name, _)| name == l));
-        options.contrast = self.contrast.as_ref().and_then(|c| CONTRASTS.iter().position(|x| x == c));
-        match model.sizes().iter().position(|size| *size == self.size) {
-            Some(size) => (options.size, options.custom) = (size, None),
-            None => options.custom = Some(self.size),
+        options.complexity = self.complexity.as_ref().and_then(|c| COMPLEXITY.iter().position(|x| x == c));
+        if known.is_some() {
+            match model.sizes.iter().position(|size| *size == self.size) {
+                Some(size) => (options.size, options.custom) = (size, None),
+                None => options.custom = Some(self.size),
+            }
         }
         options.fit();
     }
@@ -71,7 +71,7 @@ impl Style {
     }
 
     fn to_json(&self) -> Value {
-        json!({ "text": self.text, "negative": self.negative, "model": self.model, "level": self.level, "look": self.look, "contrast": self.contrast, "width": self.size.0, "height": self.size.1 })
+        json!({ "text": self.text, "model": self.model, "level": self.level, "look": self.look, "complexity": self.complexity, "width": self.size.0, "height": self.size.1 })
     }
 
     fn parse(name: &str, text: &str) -> Option<Style> {
@@ -81,11 +81,10 @@ impl Style {
         Some(Style {
             name: name.to_string(),
             text: word("text").unwrap_or_default(),
-            negative: word("negative").unwrap_or_default(),
             model: word("model")?,
             level: word("level"),
             look: word("look"),
-            contrast: word("contrast"),
+            complexity: word("complexity"),
             size: (side("width")?, side("height")?),
         })
     }
@@ -163,16 +162,15 @@ pub fn delete(dir: &Path, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leonardo::SIZES;
 
     #[test]
     fn a_style_is_saved_once_read_back_and_applied() {
         let dir = tempfile::tempdir().unwrap();
-        let mut options = Options { model: crate::leonardo::model_index("concept-art").unwrap(), size: 1, ..Default::default() };
+        let mut options = Options { model: 1, size: 1, ..Default::default() };
         options.level = Some(1);
-        options.contrast = Some(2);
-        let style = Style::from_options(" Cedar ", "muted teal and rust, pixel grain", "text, logo", &options);
-        assert_eq!((style.name.as_str(), style.model.as_str(), style.size), ("Cedar", "concept-art", SIZES[1]));
+        options.complexity = Some(2);
+        let style = Style::from_options(" Cedar ", "muted teal and rust, pixel grain", &options);
+        assert_eq!((style.name.as_str(), style.model.as_str(), style.size), ("Cedar", "openai/gpt-image-2.6-flare", (1376, 768)));
         save(dir.path(), &style).unwrap();
         assert!(save(dir.path(), &style).unwrap_err().contains("already"), "a style is never replaced");
         assert!(save(dir.path(), &Style { name: "../out".to_string(), ..style.clone() }).is_err());
@@ -183,11 +181,16 @@ mod tests {
         // Applied to another form: the model and its settings change, the count stays.
         let mut other = Options { count: 2, ..Default::default() };
         style.apply(&mut other);
-        assert_eq!((other.model, other.level, other.contrast, other.size, other.count), (options.model, Some(1), Some(2), 1, 2));
+        assert_eq!((other.model, other.level, other.complexity, other.size, other.count), (options.model, Some(1), Some(2), 1, 2));
         // A size that is not in the list comes back as a size of one's own.
         let own = Style { size: (1200, 800), ..style.clone() };
         own.apply(&mut other);
         assert_eq!(other.dimensions(), (1200, 800));
+        // A style made for a model that is gone keeps its words and leaves the model and size.
+        let gone = Style { model: "concept-art".to_string(), size: (1536, 1024), ..style.clone() };
+        let mut form = Options::default();
+        gone.apply(&mut form);
+        assert_eq!((form.model, form.dimensions(), form.level), (0, (1024, 1024), None));
 
         assert_eq!(style.prompt("A gate at night."), "A gate at night, muted teal and rust, pixel grain");
         assert_eq!((join("", "x"), join("a", " ")), ("x".to_string(), "a".to_string()));

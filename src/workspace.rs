@@ -22,6 +22,20 @@ pub enum Delete {
     Permanent,
 }
 
+/// The folders every project has (user decision 2026-12-12). They are made when missing and
+/// cannot be renamed or deleted here; what is in them is free. Case does not matter, so a
+/// project's own `docs` counts as `Docs`.
+pub const REQUIRED_DIRS: [&str; 5] = ["Art", "Concept", "Docs", "References", "Screenshots"];
+
+/// Whether `rel` is one of [`REQUIRED_DIRS`] in the project's top folder.
+pub fn is_required(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(name)), None) => REQUIRED_DIRS.iter().any(|dir| name.to_string_lossy().eq_ignore_ascii_case(dir)),
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
 pub enum FsError {
     /// The path resolves outside the project root.
@@ -151,6 +165,27 @@ impl Root {
         let (rel, full) = self.vacant(dir, name)?;
         fs::create_dir(&full).map_err(io_err("create", &rel))?;
         Ok(rel)
+    }
+
+    /// The project's folder for one of [`REQUIRED_DIRS`], spelled as it is on disk.
+    pub fn required_dir(&self, name: &str) -> Option<PathBuf> {
+        let entries = self.list(Path::new("")).ok()?;
+        entries.iter().find(|e| e.is_dir && e.name == name)
+            .or_else(|| entries.iter().find(|e| e.is_dir && e.name.eq_ignore_ascii_case(name)))
+            .map(|e| PathBuf::from(&e.name))
+    }
+
+    /// Makes the folders of [`REQUIRED_DIRS`] the project does not have, and names them.
+    /// Nothing existing is changed; a file that holds such a name is an error.
+    pub fn ensure_required(&self) -> Result<Vec<&'static str>, FsError> {
+        let mut made = Vec::new();
+        for name in REQUIRED_DIRS {
+            if self.required_dir(name).is_none() {
+                self.create_dir(Path::new(""), name)?;
+                made.push(name);
+            }
+        }
+        Ok(made)
     }
 
     /// The path inside the root of the existing file or folder `path`, or `None` when it is
@@ -403,6 +438,24 @@ mod tests {
         fs::write(tmp.path().join("secret.txt"), "secret").unwrap();
         let root = Root::open(&root).unwrap();
         (tmp, root)
+    }
+
+    #[test]
+    fn the_required_folders_are_made_once_and_an_own_spelling_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("docs")).unwrap();
+        let root = Root::open(tmp.path()).unwrap();
+        assert_eq!(root.ensure_required().unwrap(), ["Art", "Concept", "References", "Screenshots"]);
+        assert!(root.ensure_required().unwrap().is_empty());
+        assert_eq!(root.required_dir("Docs"), Some(PathBuf::from("docs")));
+        assert!(is_required(Path::new("docs")) && is_required(Path::new("Art")));
+        assert!(!is_required(Path::new("Art/Logo")) && !is_required(Path::new("notes/Art")) && !is_required(Path::new("")));
+
+        // A file in the way is left alone and named.
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("Art"), "a file").unwrap();
+        assert!(Root::open(other.path()).unwrap().ensure_required().unwrap_err().to_string().contains("Art"));
+        assert_eq!(fs::read_to_string(other.path().join("Art")).unwrap(), "a file");
     }
 
     #[test]

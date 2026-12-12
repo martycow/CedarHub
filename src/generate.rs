@@ -1,4 +1,5 @@
-//! Generated media: a picture from the OpenAI Images API or the Leonardo API, a sound from the ElevenLabs sound effects API. A request is built whole before anything is sent, so the user can be shown
+//! Generated media: a picture from the OpenAI Images API or the Leonardo API, a sound or a piece of music
+//! from ElevenLabs. A request is built whole before anything is sent, so the user can be shown
 //! all of it; the reply is bytes that the user looks at before they become a project file.
 
 use base64::Engine;
@@ -19,6 +20,9 @@ pub const IMAGE_SIZES: [&str; 3] = ["1024x1024", "1536x1024", "1024x1536"];
 pub const SOUND_MODEL: &str = "eleven_text_to_sound_v2";
 /// Sound lengths offered, in seconds; 0 lets the provider pick from the prompt.
 pub const SOUND_SECONDS: [u32; 5] = [0, 2, 5, 10, 22];
+pub const MUSIC_MODEL: &str = "music_v2_5";
+/// Music lengths offered, in seconds (the API takes 3 to 600); 0 lets the model pick.
+pub const MUSIC_SECONDS: [u32; 6] = [0, 15, 30, 60, 120, 180];
 
 /// The Keychain service of the ElevenLabs key. The OpenAI key is the one text requests use.
 pub const ELEVENLABS_SERVICE: &str = "app.cedarhub.elevenlabs.api-key";
@@ -57,17 +61,19 @@ impl Via {
 pub enum What {
     Image,
     Sound,
+    Music,
     /// A 3D model, made by the generator of the user's Blender MCP server.
     Model,
 }
 
 impl What {
-    pub const ALL: [What; 3] = [What::Image, What::Sound, What::Model];
+    pub const ALL: [What; 4] = [What::Image, What::Sound, What::Music, What::Model];
 
     pub fn label(self) -> &'static str {
         match self {
             What::Image => "Image",
             What::Sound => "Sound",
+            What::Music => "Music",
             What::Model => "3D model",
         }
     }
@@ -75,7 +81,7 @@ impl What {
     pub fn provider(self) -> &'static str {
         match self {
             What::Image => "OpenAI",
-            What::Sound => "ElevenLabs",
+            What::Sound | What::Music => "ElevenLabs",
             What::Model => "Blender MCP",
         }
     }
@@ -85,6 +91,7 @@ impl What {
         match self {
             What::Image => "api.openai.com (Images API), billed to your OpenAI key",
             What::Sound => "api.elevenlabs.io (sound effects), billed to your ElevenLabs key",
+            What::Music => "api.elevenlabs.io (Eleven Music), billed to your ElevenLabs key",
             What::Model => "the Blender MCP server on this computer, which sends the prompt to the 3D generator set up in its Blender add-on; that can use one of your generations there. The model also appears in the open Blender scene",
         }
     }
@@ -92,7 +99,7 @@ impl What {
     pub fn service(self) -> &'static str {
         match self {
             What::Image => crate::ai::Provider::OpenAi.service().unwrap_or_default(),
-            What::Sound => ELEVENLABS_SERVICE,
+            What::Sound | What::Music => ELEVENLABS_SERVICE,
             // The add-on holds its own sign-in; CedarHub stores no key for it.
             What::Model => "",
         }
@@ -102,8 +109,17 @@ impl What {
     pub fn extension(self) -> &'static str {
         match self {
             What::Image => "png",
-            What::Sound => "mp3",
+            What::Sound | What::Music => "mp3",
             What::Model => "glb",
+        }
+    }
+
+    /// The lengths offered, in seconds; none for what has no length.
+    pub fn lengths(self) -> &'static [u32] {
+        match self {
+            What::Sound => &SOUND_SECONDS,
+            What::Music => &MUSIC_SECONDS,
+            What::Image | What::Model => &[],
         }
     }
 }
@@ -113,12 +129,14 @@ impl What {
 pub struct Request {
     pub what: What,
     pub prompt: String,
-    /// The model id; empty means the default of the provider ([`IMAGE_MODEL`], [`SOUND_MODEL`]).
+    /// The model id; empty means the default of the provider ([`IMAGE_MODEL`], [`SOUND_MODEL`], [`MUSIC_MODEL`]).
     pub model: String,
     /// Images: one of [`IMAGE_SIZES`].
     pub size: String,
-    /// Sounds: the length in seconds, 0 for the provider's pick.
+    /// Sounds and music: the length in seconds, 0 for the provider's pick.
     pub seconds: u32,
+    /// Music: no voice, whatever the prompt says.
+    pub instrumental: bool,
     /// 3D models: the command of the Blender MCP server.
     pub command: String,
     /// Images: where the picture comes from.
@@ -151,11 +169,13 @@ impl Request {
     pub fn summary(&self) -> String {
         match (self.what, self.via) {
             (What::Image, Via::Leonardo) => {
-                let leave_out = if self.leonardo.negative.is_empty() { String::new() } else { format!(", leave out: {}", self.leonardo.negative) };
-                format!("Leonardo {}, {}{leave_out}", self.leonardo.model().label, self.leonardo.summary())
+                format!("Leonardo {}, {}", self.leonardo.model().label, self.leonardo.summary())
             }
             (What::Image, _) => format!("OpenAI {}, {}", self.model(), self.size),
-            (What::Sound, _) => format!("ElevenLabs {}, {}", self.model(), if self.seconds == 0 { "length auto".to_string() } else { format!("{} s", self.seconds) }),
+            (What::Sound | What::Music, _) => {
+                let length = if self.seconds == 0 { "length auto".to_string() } else { format!("{} s", self.seconds) };
+                format!("ElevenLabs {}, {length}{}", self.model(), if self.what == What::Music && self.instrumental { ", instrumental" } else { "" })
+            }
             (What::Model, _) => format!("Blender MCP generate_3d ({})", self.command),
         }
     }
@@ -167,6 +187,7 @@ impl Request {
         match (self.model.trim(), self.what) {
             ("", What::Image) => IMAGE_MODEL,
             ("", What::Sound) => SOUND_MODEL,
+            ("", What::Music) => MUSIC_MODEL,
             ("", What::Model) => "the generator picked in the add-on",
             (model, _) => model,
         }
@@ -194,10 +215,21 @@ pub fn http(request: &Request, key: &str) -> Http {
                 body: body.to_string(),
             }
         }
+        What::Music => {
+            let mut body = json!({ "prompt": request.prompt, "model_id": request.model(), "force_instrumental": request.instrumental });
+            if request.seconds > 0 {
+                body["music_length_ms"] = json!(request.seconds * 1000);
+            }
+            Http {
+                // "auto" is MP3 at the rate that suits the model.
+                url: "https://api.elevenlabs.io/v1/music?output_format=auto".to_string(),
+                headers: vec![("xi-api-key", key.to_string()), ("Content-Type", "application/json".to_string())],
+                body: body.to_string(),
+            }
+        }
     }
 }
 
-/// The provider's own words for a failure, from an error body of either API.
 /// The provider's own words in a reply that is not a result, whatever shape it has: the usual
 /// places of an error message first, and when there is none, the start of the reply itself,
 /// so the user always sees why. A reply holds no key of the user's.
@@ -234,7 +266,7 @@ pub fn reply(what: What, status: u16, body: &[u8]) -> Result<Vec<u8>, String> {
         return Err(failure(what, status, body));
     }
     let bytes = match what {
-        What::Sound | What::Model => body.to_vec(),
+        What::Sound | What::Music | What::Model => body.to_vec(),
         What::Image => {
             let value: Value = serde_json::from_slice(body).map_err(|_| "OpenAI sent a reply that is not JSON.".to_string())?;
             let encoded = value["data"][0]["b64_json"].as_str().ok_or("OpenAI sent no picture.")?;
@@ -339,7 +371,7 @@ pub fn run(request: &Request, keys: &Credentials) -> Result<Vec<Vec<u8>>, String
     let bytes = reply(what, status, &body)?;
     // Only what the provider itself reports is written down as a cost.
     crate::spend::record(match what {
-        What::Sound => crate::spend::Entry::now("ElevenLabs", "sound", 1, cost.and_then(|c| c.trim().parse().ok()), "credits"),
+        What::Sound | What::Music => crate::spend::Entry::now("ElevenLabs", if what == What::Music { "music" } else { "sound" }, 1, cost.and_then(|c| c.trim().parse().ok()), "credits"),
         _ => crate::spend::Entry::now("OpenAI Images", "image", 1, image_tokens(&body), "tokens"),
     });
     Ok(vec![bytes])
@@ -361,33 +393,20 @@ pub struct PromptTarget {
     pub name: String,
     /// The form of prompt this model follows best.
     pub how: &'static str,
-    /// Whether the form has a separate "leave out" field for this model.
-    pub negative: bool,
     pub settings: String,
 }
 
-const HOW_SENTENCES: &str = "plain descriptive sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; 40 to 120 words; no keyword lists, weights or parameter flags";
 const HOW_GPT: &str = "plain, exact sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; words that must be drawn as lettering go in quotes; no keyword lists, weights or parameter flags";
-const HOW_FLUX: &str = "natural, detailed sentences in the order subject, action, setting, lighting, style; describe what is wanted, never what is unwanted; no keyword lists, weights or parameter flags";
-const HOW_IDEOGRAM: &str = "descriptive sentences; it is strong at lettering and graphic layout, so words to draw go in quotes and the layout is described; then style, palette and lighting";
-const HOW_SEEDREAM: &str = "short concrete sentences for one clear scene: subject and action, setting, style, lighting, palette";
-const HOW_TAGS: &str = "comma-separated phrases, the most important first: subject, its details, setting, lighting, palette, then medium and style words; under 60 words, because later words weigh less";
+const HOW_BANANA: &str = "plain descriptive sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; words that must be drawn as lettering go in quotes; say what to take from each reference picture; 40 to 120 words; no keyword lists, weights or parameter flags";
 
 /// What the prompt writer is told about the model `request` goes to.
 pub fn prompt_target(request: &Request) -> PromptTarget {
     match request.via {
-        Via::OpenAi => PromptTarget { name: format!("OpenAI {}", request.model()), how: HOW_GPT, negative: false, settings: request.size.clone() },
+        Via::OpenAi => PromptTarget { name: format!("OpenAI {}", request.model()), how: HOW_GPT, settings: request.size.clone() },
         Via::Leonardo => {
             let model = request.leonardo.model();
-            let how = match model.id {
-                id if id.contains("gpt-image") => HOW_GPT,
-                id if id.starts_with("flux") || id.starts_with("krea") => HOW_FLUX,
-                id if id.contains("ideogram") => HOW_IDEOGRAM,
-                id if id.contains("seedream") => HOW_SEEDREAM,
-                id if id.starts_with("phoenix") || id.starts_with("lucid") => HOW_SENTENCES,
-                _ => HOW_TAGS,
-            };
-            PromptTarget { name: format!("Leonardo {} ({})", model.label, model.id), how, negative: model.negative, settings: request.leonardo.summary() }
+            let how = if model.id.contains("gpt-image") { HOW_GPT } else { HOW_BANANA };
+            PromptTarget { name: format!("Leonardo {} ({})", model.label, model.id), how, settings: request.leonardo.summary() }
         }
     }
 }
@@ -410,7 +429,7 @@ mod tests {
     use super::*;
 
     fn request(what: What) -> Request {
-        Request { what, prompt: "A lamp \"in\" fog".to_string(), model: String::new(), size: "1536x1024".to_string(), seconds: 5, command: String::new(), via: Via::OpenAi, leonardo: Default::default() }
+        Request { what, prompt: "A lamp \"in\" fog".to_string(), model: String::new(), size: "1536x1024".to_string(), seconds: 5, instrumental: true, command: String::new(), via: Via::OpenAi, leonardo: Default::default() }
     }
 
     #[test]
@@ -428,6 +447,15 @@ mod tests {
         assert_eq!(body, json!({ "text": "A lamp \"in\" fog", "model_id": "eleven_text_to_sound_v2", "duration_seconds": 5 }));
         let auto = http(&Request { seconds: 0, model: "other".to_string(), ..request(What::Sound) }, "k");
         assert_eq!(serde_json::from_str::<Value>(&auto.body).unwrap(), json!({ "text": "A lamp \"in\" fog", "model_id": "other" }));
+
+        let music = http(&Request { seconds: 30, ..request(What::Music) }, "xi-test");
+        assert_eq!(music.url, "https://api.elevenlabs.io/v1/music?output_format=auto");
+        assert_eq!(music.headers[0], ("xi-api-key", "xi-test".to_string()));
+        assert_eq!(serde_json::from_str::<Value>(&music.body).unwrap(), json!({ "prompt": "A lamp \"in\" fog", "model_id": "music_v2_5", "force_instrumental": true, "music_length_ms": 30000 }));
+        let sung = Request { seconds: 0, instrumental: false, ..request(What::Music) };
+        assert_eq!(serde_json::from_str::<Value>(&http(&sung, "k").body).unwrap(), json!({ "prompt": "A lamp \"in\" fog", "model_id": "music_v2_5", "force_instrumental": false }));
+        assert_eq!((sung.summary().as_str(), request(What::Music).summary().as_str()), ("ElevenLabs music_v2_5, length auto", "ElevenLabs music_v2_5, 5 s, instrumental"));
+        assert!(MUSIC_SECONDS.iter().all(|s| *s == 0 || (3..=600).contains(s)));
     }
 
     #[test]
@@ -447,7 +475,7 @@ mod tests {
     #[test]
     fn a_picture_request_names_its_own_provider_and_destination() {
         let leonardo = Request { via: Via::Leonardo, ..request(What::Image) };
-        assert_eq!((leonardo.provider(), leonardo.model()), ("Leonardo", "Phoenix 1.0"));
+        assert_eq!((leonardo.provider(), leonardo.model()), ("Leonardo", "Nano Banana 3"));
         assert!(leonardo.destination().starts_with("cloud.leonardo.ai"));
         // Only pictures have a choice: a sound stays with its provider.
         assert_eq!(Request { via: Via::Leonardo, ..request(What::Sound) }.provider(), "ElevenLabs");
