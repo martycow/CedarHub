@@ -116,6 +116,8 @@ pub struct Settings {
     /// Boards: the names of pictures and the grid are shown.
     pub board_names: bool,
     pub board_grid: bool,
+    /// Pictures of 3D models are made by Blender on their own. `model_previews = "off"`.
+    pub model_previews: bool,
     /// The MCP server (`cedarhub --mcp`) serves its tools. `mcp = "off"` switches it off.
     pub mcp: bool,
     /// Proposals are allowed even when the server was started without
@@ -167,6 +169,7 @@ impl Default for Settings {
             media_tile: String::new(),
             board_names: true,
             board_grid: true,
+            model_previews: true,
             mcp: true,
             mcp_proposals: false,
             mcp_off: String::new(),
@@ -252,6 +255,7 @@ impl Settings {
                 "gen_dir" => s.gen_dir = value.chars().filter(|c| !c.is_control()).take(512).collect(),
                 "board_names" => s.board_names = value != "off",
                 "board_grid" => s.board_grid = value != "off",
+                "model_previews" => s.model_previews = value != "off",
                 "media_tile" => s.media_tile = if matches!(value.as_str(), "s" | "l") { value.to_string() } else { String::new() },
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
                 "skin" => s.skin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect(),
@@ -287,7 +291,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -332,7 +336,7 @@ impl Settings {
         if !self.block_folded.is_empty() {
             lines.push(format!("block_folded = {}", quote(&self.block_folded)));
         }
-        for (key, on) in [("board_names", self.board_names), ("board_grid", self.board_grid)] {
+        for (key, on) in [("board_names", self.board_names), ("board_grid", self.board_grid), ("model_previews", self.model_previews)] {
             if !on {
                 lines.push(format!("{key} = \"off\""));
             }

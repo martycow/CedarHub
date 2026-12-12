@@ -97,6 +97,8 @@ fn fixture() -> Fixture {
         .headless_runtime(cedarhub::WINDOW_SIZE, Env::new(true, 2.0));
     // No test reaches a real provider: a model list comes from a stand-in or not at all.
     rt.state.models_runner = |_, _, _| Err("no network in tests".to_string());
+    // Nor the Blender of this computer.
+    rt.state.blender = None;
     // Nor the real Unity relay.
     rt.state.unity_lister = |_, _| Err("no Unity in tests".to_string());
     rt.state.unity_caller = |_, _, _, _| Err("no Unity in tests".to_string());
@@ -2261,49 +2263,113 @@ fn triangle_glb() -> Vec<u8> {
     out
 }
 
+/// A stand-in for Blender: for every model of its job list it writes a picture and, when asked,
+/// a ready GLB, and notes the start in `runs`.
+#[cfg(unix)]
+fn fake_blender(f: &Fixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = f.tmp.path();
+    fs::write(dir.join("tri.glb"), triangle_glb()).unwrap();
+    image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 80, 40, 255])).save(dir.join("shot.png")).unwrap();
+    let fake = dir.join("blender");
+    fs::write(&fake, format!(r#"#!/bin/sh
+for a; do list=$a; done
+echo run >> '{0}/runs'
+paths() {{ grep -o "\"$1\":\"[^\"]*" "$list" | cut -c8-; }}
+paths glb | while read p; do cp '{0}/tri.glb' "$p"; done
+n=0
+paths png | while read p; do cp '{0}/shot.png' "$p"; echo "CEDARHUB done $n"; n=$((n+1)); done
+"#, dir.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
 #[cfg(unix)]
 #[test]
-fn a_blender_file_is_shown_only_after_the_button_and_is_never_changed() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_blender_file_opens_through_a_kept_copy_and_is_never_changed() {
     let mut f = fixture();
-    // A stand-in for Blender: it writes a ready GLB to the last path it is given.
-    let (glb, fake) = (f.tmp.path().join("tri.glb"), f.tmp.path().join("blender"));
-    fs::write(&glb, triangle_glb()).unwrap();
-    fs::write(&fake, format!("#!/bin/sh\nfor a; do out=$a; done\ncp '{}' \"$out\"\n", glb.display())).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = fake_blender(&f);
+    let runs = |f: &Fixture| fs::read_to_string(f.tmp.path().join("runs")).unwrap_or_default().lines().count();
     fs::write(f.root().join("notes/hero.blend"), "BLENDER").unwrap();
     fs::write(f.root().join("notes/old.dae"), "<COLLADA/>").unwrap();
-    f.rt.update(|s, _| s.blender = Some(fake.clone()));
+    f.rt.update(|s, _| { s.blender = Some(fake.clone()); s.settings.model_previews = false; });
     f.click_path("notes");
 
     // Collada is not offered: Blender 5 does not read it.
     f.click_path("notes/old.dae");
     assert!(f.rt.find("asset-foreign").is_some() && f.rt.find("asset-blender").is_none());
 
+    // With previews switched off, only the button starts Blender.
     f.click_path("notes/hero.blend");
+    f.rt.update(|s, _| { s.poll(); });
     assert!(f.rt.find("asset-blender").is_some());
-    assert!(f.rt.state.blender_busy.is_none(), "opening the file starts nothing");
+    assert!(f.rt.state.blender_busy.is_none() && runs(&f) == 0, "opening the file starts nothing");
     f.click("asset-blender");
     assert_eq!(f.rt.state.blender_busy.as_deref(), Some(Path::new("notes/hero.blend")));
-    for _ in 0..200 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        f.rt.update(|s, _| { s.poll(); });
-        f.rt.frame(0.0);
-        if f.rt.state.blender_busy.is_none() {
-            break;
-        }
-    }
+    f.settle("the copy", |s| s.blender_busy.is_none());
     assert_eq!(f.error(), None);
     assert!(f.rt.find("model-view").is_some(), "the converted model is in the viewer");
     assert_eq!(f.disk("notes/hero.blend"), "BLENDER", "the source is only read");
     let names: Vec<_> = fs::read_dir(f.root().join("notes")).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(names.len(), 3, "nothing is written beside it: {names:?}");
 
-    // With no Blender, the button is not there.
+    // The next time the copy is there: no button, no Blender.
+    f.click_path("notes/old.dae");
+    f.click_path("notes/hero.blend");
+    f.settle("the kept copy", |s| s.blender_busy.is_none());
+    assert!(f.rt.find("model-view").is_some() && runs(&f) == 1);
+
+    // With no Blender and no copy, the button is not there.
     f.rt.update(|s, _| s.blender = None);
+    fs::write(f.root().join("notes/hero.blend"), "BLENDER 2").unwrap();
     f.click_path("notes/old.dae");
     f.click_path("notes/hero.blend");
     assert!(f.rt.find("asset-blender").is_none() && f.rt.find("asset-open-outside").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn models_get_pictures_from_blender_once() {
+    let mut f = fixture();
+    let fake = fake_blender(&f);
+    let runs = |f: &Fixture| fs::read_to_string(f.tmp.path().join("runs")).unwrap_or_default().lines().count();
+    fs::create_dir_all(f.root().join("models")).unwrap();
+    for name in ["a.fbx", "b.obj", "c.blend"] {
+        fs::write(f.root().join("models").join(name), name).unwrap();
+    }
+    fs::write(f.root().join("models/d.dae"), "<COLLADA/>").unwrap();
+    f.rt.update(|s, _| s.blender = Some(fake));
+    f.click("tab:Media");
+    f.rt.update(|s, _| s.open_media_dir(Path::new("models")));
+    f.rt.frame(0.0);
+    let tile = |f: &Fixture, name: &str| f.rt.find(&path_key("media-model", Path::new(name))).is_some();
+    assert!(!tile(&f, "models/a.fbx") && f.rt.state.preview_waits(Path::new("models/a.fbx")));
+    f.settle("the pictures", |s| !s.preview_waits(Path::new("models/a.fbx")) && s.busy(cedarhub::app::Busy::Previews).is_none());
+    f.rt.frame(0.0);
+    assert!(tile(&f, "models/a.fbx") && tile(&f, "models/b.obj") && tile(&f, "models/c.blend") && !tile(&f, "models/d.dae"));
+    assert_eq!(runs(&f), 1, "one start of Blender for all of them");
+    assert_eq!(fs::read_dir(f.root().join("models")).unwrap().count(), 4, "nothing is written into the project");
+
+    // Another look, and a file that was moved, start nothing; a changed file is drawn again.
+    fs::create_dir_all(f.root().join("moved")).unwrap();
+    fs::rename(f.root().join("models/a.fbx"), f.root().join("moved/z.fbx")).unwrap();
+    f.rt.update(|s, _| { s.refresh_media(); s.open_media_dir(Path::new("moved")); });
+    f.rt.frame(0.0);
+    f.rt.update(|s, _| { s.poll(); });
+    assert!(tile(&f, "moved/z.fbx") && runs(&f) == 1);
+    fs::write(f.root().join("moved/z.fbx"), "changed").unwrap();
+    f.rt.update(|s, _| s.open_media_dir(Path::new("moved")));
+    f.rt.frame(0.0);
+    f.settle("the new picture", |s| !s.preview_waits(Path::new("moved/z.fbx")));
+    assert_eq!(runs(&f), 2);
+
+    // Settings: switched off, a new model keeps its word.
+    f.rt.update(|s, _| s.toggle_model_previews());
+    assert!(!Settings::load(&f.settings()).model_previews);
+    fs::write(f.root().join("moved/y.fbx"), "new").unwrap();
+    f.rt.update(|s, _| { s.refresh_media(); s.poll(); });
+    f.rt.frame(0.0);
+    assert!(!f.rt.state.preview_waits(Path::new("moved/y.fbx")) && runs(&f) == 2);
 }
 
 #[test]

@@ -29,6 +29,7 @@ pub mod media;
 pub mod model;
 pub mod paths;
 pub mod presets;
+pub mod previews;
 pub mod project;
 pub mod stats;
 pub mod unity;
@@ -116,6 +117,23 @@ fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
     }
     if prompt {
         s.prompt = Some(app::Prompt::Unsaved(Intent::Close));
+    }
+}
+
+/// Waits for Blender, which a snapshot of one frame does not.
+fn previews_scene(s: &mut State) {
+    let models: Vec<_> = s.shown_media().map(|i| i.rel.clone()).collect();
+    for rel in &models {
+        let _ = s.thumb(rel, 2.0);
+    }
+    let started = std::time::Instant::now();
+    s.poll();
+    while started.elapsed().as_secs() < 120 && (s.blender_busy.is_some() || models.iter().any(|rel| s.preview_waits(rel))) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        s.poll();
+    }
+    for image in models.iter().filter_map(|rel| s.thumb(rel, 2.0)) {
+        let _ = image.wait();
     }
 }
 
@@ -273,6 +291,18 @@ pub fn build() -> App<State> {
                 }
             }),
             ("media", |s| s.set_tab(app::Tab::Media)),
+            // The gallery once Blender has drawn its models, and the first model Blender converts.
+            ("models", |s| {
+                s.set_tab(app::Tab::Media);
+                previews_scene(s);
+            }),
+            ("foreign", |s| {
+                scene(s, false, false, false);
+                if let Some(file) = s.rows.iter().find(|r| !r.is_dir && blender::converts(&r.name)).map(|r| r.rel.clone()) {
+                    s.open(&file);
+                    previews_scene(s);
+                }
+            }),
             // A confirmation with a long text and a long path, to check that it stays in its frame.
             ("confirm", |s| s.prompt = Some(app::Prompt::ToBlender(std::path::PathBuf::from("art/characters/russell/exports/a_very_long_folder_name_without_any_spaces/Russell_v0004_final_final_for_review_really.glb")))),
             ("generate", |s| {

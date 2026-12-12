@@ -545,14 +545,11 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
             col().w_full().grow(1.0).min_h(0.0).padding(22.0).gap(11.0)
                 .child(el().key("model-view").role("img").label(format!("{}, drag to turn", a.name)).help("Drag to turn the model").focusable(true)
                     .w_full().grow(1.0).min_h(0.0).cursor(Cursor::Grab).focus_ring(2.0, 2.0, t.accent_hi)
-                    .pixels_fit(&m.pixels, SurfaceFit::Fit).image_filter(ImageFilter::Nearest)
+                    .pixels_fit(&m.pixels, SurfaceFit::Fit).image_filter(ImageFilter::Linear)
+                    .on_layout_tx(|s: &mut State, r, tx| s.model_size(r[2] * tx.scale(), r[3] * tx.scale()))
                     .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
                         Phase::Down => s.model_grab = s.asset.as_ref().and_then(|a| match &a.kind { AssetKind::Model(m) => Some(m.view), _ => None }).unwrap_or_default(),
-                        _ => {
-                            let from = s.model_grab;
-                            let (dx, dy) = (d.dx, d.dy);
-                            s.model_view(|_| from.turned(dx * 0.012, dy * 0.012));
-                        }
+                        phase => s.model_turn(d.dx * 0.012, d.dy * 0.012, phase == Phase::Up),
                     })
                     .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
                         let turn = match ev.key {
@@ -573,8 +570,11 @@ fn asset_panel(s: &State, a: &Asset, t: &Theme) -> El {
                     .child(outside()))
         }
         AssetKind::Foreign => {
-            let mut note = col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center()
-                .child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere());
+            let mut note = col().key("asset-foreign").w_full().grow(1.0).min_h(0.0).padding(44.0).gap(16.0).center();
+            if let Some(image) = s.thumb(&a.rel, t.scale) {
+                note = note.child(el().key("asset-foreign-picture").role("img").label(a.name.clone()).w_full().grow(1.0).min_h(0.0).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear));
+            }
+            note = note.child(text("CedarHub does not read this model format itself. It shows OBJ, STL, glTF and GLB.").font(t.body).color(t.ink_muted).w_full().wrap_anywhere());
             if s.blender_busy.is_some() {
                 note = note.child(el().w_full().max_w(560.0).child(busy(s, t, "asset-blender-busy", crate::app::Busy::Blender, "Blender is converting a copy for the viewer", "", t.ink)));
             } else if s.can_preview_with_blender() {
@@ -1274,7 +1274,7 @@ fn status_bar(s: &State, t: &Theme) -> El {
     // Work in the background shows here from every screen, also when its own panel is hidden.
     {
         use crate::app::Busy;
-        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update")];
+        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update"), (Busy::Previews, "Blender is drawing model previews")];
         if let Some((name, secs)) = names.iter().find_map(|(kind, name)| s.busy(*kind).map(|secs| (*name, secs))) {
             bar = bar.child(row().key("status-busy").gap(8.0).items_center()
                 .child(busy_cells(t, s.busy_frame, 6.0))
@@ -2371,6 +2371,12 @@ fn generation_settings(s: &State, t: &Theme) -> El {
     out
         .child(setting(t, "Blender MCP server", "The command that starts it. 3D models are made by the Blender add-on, which holds its own sign-in.",
             in_box(t, boxed_input(t, &s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
+        .child(setting(t, "Previews of 3D models", if s.blender.is_some() { "Blender draws a picture of every model once, in the background and without a window. The pictures are kept outside the project." } else { "Needs Blender, which was not found on this computer." },
+            row().child(el().key("model-previews").role("switch").label("Previews of 3D models by Blender").checked(s.settings.model_previews).focusable(true)
+                .h(33.0).px(11.0).center().border(2.0, if s.settings.model_previews { t.muted } else { t.line_dim }).fill(if s.settings.model_previews { t.selected } else { t.bar })
+                .focus_ring(2.0, 2.0, t.focus)
+                .child(text(if s.settings.model_previews { "On" } else { "Off" }).font(t.body).color(if s.settings.model_previews { t.text } else { t.muted }))
+                .on_press(|s: &mut State| s.toggle_model_previews()))))
         .child(setting(t, "Unity MCP relay", "The command that starts it. Empty takes the relay Unity installed.",
             in_box(t, boxed_input(t, &s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
         .child(text(format!("OpenAI pictures use the key of the AI provider section. Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.body).color(t.muted).w_full().wrap_anywhere().pt(16.0))
@@ -2810,7 +2816,7 @@ fn generate_list(s: &State, t: &Theme, scale: f32) -> El {
             series = words;
         }
         let on = open.as_deref() == Some(item.rel.as_path());
-        let picture = match (item.kind == crate::media::Kind::Image).then(|| s.thumb(&item.rel, scale)).flatten() {
+        let picture = match matches!(item.kind, crate::media::Kind::Image | crate::media::Kind::Model).then(|| s.thumb(&item.rel, scale)).flatten() {
             Some(image) => el().size(44.0, 44.0).fill(t.paper).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
             None => el().size(44.0, 44.0).center().border(2.0, t.line_dim).child(text(item.kind.label().chars().take(3).collect::<String>().to_uppercase()).font(t.small).color(t.muted)),
         };
@@ -4663,8 +4669,11 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
     let tile = s.tile();
     let mut grid = row().key("media-grid").w_full().flex_wrap().gap(11.0);
     for item in shown.iter().take(s.media_shown) {
+        let thumb = matches!(item.kind, crate::media::Kind::Image | crate::media::Kind::Model).then(|| s.thumb(&item.rel, scale)).flatten();
         let picture = match item.kind {
-            crate::media::Kind::Image => match s.thumb(&item.rel, scale) {
+            crate::media::Kind::Model if thumb.is_some() => el().key(path_key("media-model", &item.rel)).size(tile, tile * 0.75).fill(t.paper)
+                .children(thumb.map(|image| el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear))),
+            crate::media::Kind::Image => match thumb {
                 Some(image) => el().size(tile, tile * 0.75).pixels_fit(image.pixels(), SurfaceFit::Fit),
                 None => el().size(tile, tile * 0.75).center().child(text("?").font(t.heading).color(t.ink_muted)),
             },
@@ -4672,6 +4681,7 @@ fn media_panel(s: &State, t: &Theme, scale: f32) -> El {
                 let (word, color) = match kind {
                     crate::media::Kind::Sound => ("SOUND", t.tags[1]),
                     crate::media::Kind::Video => ("VIDEO", t.tags[3]),
+                    _ if s.preview_waits(&item.rel) => ("DRAWING", t.tags[2]),
                     _ => ("MODEL", t.tags[2]),
                 };
                 el().size(tile, tile * 0.75).center().fill(t.paper).border(2.0, color).child(text(word).font(t.body).color(color))

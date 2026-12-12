@@ -19,7 +19,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Projects.** An overview of the game as the first tab, a wizard for a new empty project, and five folders every project has: Art, Concept, Docs, References, Screenshots.
 - **Files.** Browse the project folder, create, rename, move and delete files. Text is edited in place; Markdown gets a live preview (headings, tables, pictures, Mermaid diagrams) while the source stays as typed; a pasted screenshot is saved into the project and shown in the text. Nothing is written before Save.
 - **Search and links.** `Cmd+K` finds any file, task, block, tag or command, and searches the texts. `[[name]]` links one text to another; each text shows what links to it, and a graph draws all links.
-- **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. Models that Blender can read are previewed through Blender. The main colours of a picture can be kept as a block or made into your own skin.
+- **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. 3D models are shown as pictures that Blender renders once, and open in a viewer with their textures. The main colours of a picture can be kept as a block or made into your own skin.
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks, and a timeline of due dates with milestones. A commit of the game that names `#12` shows in task 12.
 - **Dev log.** What happened on each day: tasks done and made, commits, generated files, and a note of your own.
 - **Blocks and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, and each category has a page of its own. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
@@ -55,7 +55,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (219 pass, 3 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (223 pass, 3 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |

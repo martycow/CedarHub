@@ -1,7 +1,7 @@
 //! Application state and actions. Views only read this state and call these actions.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -313,16 +313,25 @@ pub struct ModelView {
     pub mesh: Mesh,
     pub view: model::View,
     pub pixels: Pixels,
+    /// The size of the picture, in pixels of the screen once the viewer is laid out.
+    size: (usize, usize),
 }
 
-/// The size of the picture a model is drawn into; it is scaled up without blur.
-pub const MODEL_PICTURE: (usize, usize) = (480, 360);
-
 impl ModelView {
-    fn draw(&self) {
-        let (w, h) = MODEL_PICTURE;
-        // A clear background, so the model sits on the paper like a picture.
-        self.pixels.set(w as u32, h as u32, model::render(&self.mesh, self.view, w, h, [0, 0, 0, 0], [0x6f, 0xa5, 0x8a]));
+    /// The longest side of the picture; a larger viewer scales it up.
+    const SIDE: f32 = 1800.0;
+
+    fn new(mesh: Mesh) -> ModelView {
+        let view = ModelView { mesh, view: model::View::default(), pixels: Pixels::new(), size: (960, 720) };
+        view.draw(true);
+        view
+    }
+
+    /// Draws the model; not `fine` while it is being turned. A clear ground, so the model
+    /// sits on the paper like a picture.
+    fn draw(&self, fine: bool) {
+        let (w, h) = self.size;
+        self.pixels.set(w as u32, h as u32, model::render(&self.mesh, self.view, w, h, if fine { model::FINE } else { 1 }, [0x6f, 0xa5, 0x8a]));
     }
 }
 
@@ -855,10 +864,12 @@ pub enum Busy {
     Unity,
     /// Looking for new commits, or building and installing them.
     Update,
+    /// Blender drawing the pictures of 3D models for the tiles.
+    Previews,
 }
 
 impl Busy {
-    pub const ALL: [Busy; 7] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Update];
+    pub const ALL: [Busy; 8] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Update, Busy::Previews];
     /// How often the indicator steps, in milliseconds.
     pub const STEP_MS: u64 = 250;
 }
@@ -1278,7 +1289,13 @@ pub struct State {
     pub blender: Option<PathBuf>,
     /// The model Blender is converting for the viewer now.
     pub blender_busy: Option<PathBuf>,
-    blender_reply: Latest<(PathBuf, Result<Vec<u8>, String>)>,
+    blender_reply: Latest<(PathBuf, Result<Mesh, String>)>,
+    /// Models on screen without a picture, the ones Blender is drawing now, and the ones it
+    /// has finished with since the last look.
+    preview_want: RefCell<BTreeMap<PathBuf, crate::previews::Job>>,
+    preview_now: Vec<PathBuf>,
+    preview_landed: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    preview_done: Latest<()>,
     key_reply: Latest<KeyState>,
     /// Settings fields: the model of the chosen provider, the LM Studio address, a new API key.
     pub model_edit: TextEdit,
@@ -1488,6 +1505,10 @@ impl State {
             blender: crate::blender::find(),
             blender_busy: None,
             blender_reply: Latest::default(),
+            preview_want: RefCell::default(),
+            preview_now: Vec::new(),
+            preview_landed: Arc::default(),
+            preview_done: Latest::default(),
             key_reply: Latest::default(),
             model_edit: TextEdit::new(""),
             lm_url_edit: TextEdit::new(""),
@@ -1555,6 +1576,8 @@ impl State {
         match Root::open(path) {
             Ok(root) => {
                 self.settings.last_root = Some(root.path().to_path_buf());
+                self.thumbs.borrow_mut().clear();
+                self.preview_want.borrow_mut().clear();
                 self.game_dirs = crate::unity::project_dirs(&root);
                 self.root = Some(root);
                 self.media_view = false;
@@ -1910,8 +1933,7 @@ impl State {
     }
 
     fn show_asset(&mut self, asset: Asset) {
-        self.blender_busy = None;
-        self.blender_reply.cancel();
+        self.drop_preview();
         // What was typed about the file shown before is kept.
         self.save_description();
         self.asset_tags = self.store.as_ref().and_then(|store| store.file_tags(&asset.rel).ok()).unwrap_or_default();
@@ -1944,9 +1966,7 @@ impl State {
             let mesh = root.read_bytes(rel, MAX_MODEL_BYTES).map_err(|e| e.to_string()).and_then(|data| model::parse(&name, &data, &sibling));
             match mesh {
                 Ok(mesh) => {
-                    let view = ModelView { mesh, view: model::View::default(), pixels: Pixels::new() };
-                    view.draw();
-                    AssetKind::Model(Box::new(view))
+                    AssetKind::Model(Box::new(ModelView::new(mesh)))
                 }
                 Err(e) => return self.error(format!("Cannot show {}: {e}", rel.display())),
             }
@@ -1970,6 +1990,10 @@ impl State {
             if video { AssetKind::Video(player, ticker) } else { AssetKind::Sound(player, ticker) }
         };
         self.show_asset(Asset { rel: rel.to_path_buf(), name, kind, size: [0, 0], bytes: bytes as usize });
+        // A model Blender has converted before, or may convert without being asked, opens at once.
+        if self.can_preview_with_blender() && (self.settings.model_previews || self.kept_model().is_some()) {
+            self.preview_with_blender();
+        }
     }
 
     /// Player: play or pause; from the end it starts again.
@@ -2000,7 +2024,29 @@ impl State {
             let next = change(m.view);
             if next != m.view {
                 m.view = next;
-                m.draw();
+                m.draw(true);
+            }
+        }
+    }
+
+    /// Model viewer: the hand turns the model; `done` when it lets go. On the way the picture
+    /// is drawn faster and its outlines are rougher.
+    pub fn model_turn(&mut self, dx: f32, dy: f32, done: bool) {
+        let from = self.model_grab;
+        if let Some(AssetKind::Model(m)) = self.asset.as_mut().map(|a| &mut a.kind) {
+            m.view = from.turned(dx, dy);
+            m.draw(done);
+        }
+    }
+
+    /// Model viewer: it takes `w` x `h` pixels of the screen now.
+    pub fn model_size(&mut self, w: f32, h: f32) {
+        if let Some(AssetKind::Model(m)) = self.asset.as_mut().map(|a| &mut a.kind) {
+            let k = (ModelView::SIDE / w.max(h).max(1.0)).min(1.0);
+            let size = ((w * k) as usize, (h * k) as usize);
+            if size != m.size && size.0 > 0 && size.1 > 0 {
+                m.size = size;
+                m.draw(true);
             }
         }
     }
@@ -2011,23 +2057,147 @@ impl State {
         self.blender.is_some() && self.asset.as_ref().is_some_and(|a| matches!(a.kind, AssetKind::Foreign) && crate::blender::converts(&a.name))
     }
 
-    /// Asks Blender (no window, no scripts from the file) for a GLB of the open model and shows
-    /// it when it arrives. Only ever started by its button.
+    /// The viewer moves on from a model Blender is still converting.
+    fn drop_preview(&mut self) {
+        if let Some(rel) = self.blender_busy.take() {
+            self.thumbs.borrow_mut().remove(&rel);
+        }
+        self.blender_reply.cancel();
+    }
+
+    /// The kept GLB copy of the open model, when Blender made one before.
+    fn kept_model(&self) -> Option<PathBuf> {
+        let rel = &self.asset.as_ref()?.rel;
+        let key = crate::previews::key(&self.root.as_ref()?.file_path(rel).ok()?)?;
+        Some(crate::previews::model(&self.previews_dir()?, &key)).filter(|path| path.is_file())
+    }
+
+    /// Shows the open model through the GLB copy Blender makes of it (no window, no scripts
+    /// from the file). The copy is kept, so Blender runs once for a file.
     pub fn preview_with_blender(&mut self) {
         if !self.can_preview_with_blender() || self.blender_busy.is_some() {
             return;
         }
         let (Some(root), Some(blender), Some(rel)) = (self.root.clone(), self.blender.clone(), self.asset.as_ref().map(|a| a.rel.clone())) else { return };
+        let Some(dir) = self.previews_dir() else { return };
         let src = match root.file_path(&rel) {
             Ok(path) => path,
             Err(e) => return self.error(e),
         };
         self.notice = None;
         self.blender_busy = Some(rel.clone());
-        self.blender_reply.request((blender, src, rel), |(blender, src, rel)| {
-            let reply = crate::blender::convert(&blender, &src, MAX_MODEL_BYTES);
+        self.blender_reply.request((blender, dir, src, rel), |(blender, dir, src, rel)| {
+            let read = || {
+                let key = crate::previews::key(&src).ok_or("The file cannot be read.")?;
+                let copy = crate::previews::model(&dir, &key);
+                if !copy.is_file() {
+                    let mut result = Ok(());
+                    let job = crate::previews::Job { key, src: src.clone() };
+                    crate::previews::run(&blender, &dir, &[job], crate::previews::TIMEOUT, &mut |_, r| result = r);
+                    // A model without a picture (nothing in it is shown) may still have a copy.
+                    if !copy.is_file() {
+                        return Err(result.err().unwrap_or_else(|| "Blender could not convert this file.".to_string()));
+                    }
+                }
+                let size = std::fs::metadata(&copy).map_or(0, |m| m.len());
+                if size > MAX_MODEL_BYTES {
+                    return Err(format!("The converted model is too large to show ({} MB).", size / (1024 * 1024)));
+                }
+                let glb = std::fs::read(&copy).map_err(|e| format!("Cannot read the converted model: {e}"))?;
+                model::parse("preview.glb", &glb, &|_| None)
+            };
+            let reply = read();
             (rel, reply)
         });
+    }
+
+    // ── Pictures of 3D models ──────────────────────────────────────────────────────────────
+
+    fn previews_dir(&self) -> Option<PathBuf> {
+        self.config_dir().map(|dir| dir.join(crate::previews::DIR))
+    }
+
+    /// The kept picture of the model `rel`. One that is missing is noted, and Blender makes it
+    /// in the background ([`State::previews_sync`]).
+    fn model_thumb(&self, rel: &Path, scale: f32) -> Option<Image> {
+        let path = self.root.as_ref()?.file_path(rel).ok()?;
+        let dir = self.previews_dir()?;
+        let key = crate::previews::key(&path).filter(|_| crate::previews::draws(&path.to_string_lossy()))?;
+        if let Ok(bytes) = std::fs::read(crate::previews::picture(&dir, &key)) {
+            return Some(self.images.load_scaled(bytes, self.tile().max(THUMB), scale));
+        }
+        if self.settings.model_previews && self.blender.is_some() && crate::previews::failed(&dir, &key).is_none() {
+            self.preview_want.borrow_mut().insert(rel.to_path_buf(), crate::previews::Job { key, src: path });
+            if let Some(waker) = &self.waker {
+                waker();
+            }
+        }
+        None
+    }
+
+    /// Whether the picture of the model `rel` is being made, or waits for its turn.
+    pub fn preview_waits(&self, rel: &Path) -> bool {
+        self.preview_want.borrow().contains_key(rel) || self.preview_now.iter().any(|r| r == rel)
+    }
+
+    /// Takes in the pictures that are ready and starts Blender for the next ones. True when
+    /// something changed.
+    fn previews_sync(&mut self) -> bool {
+        let landed = std::mem::take(&mut *self.preview_landed.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut changed = !landed.is_empty();
+        for rel in landed {
+            self.thumbs.borrow_mut().remove(&rel);
+            self.preview_now.retain(|r| *r != rel);
+        }
+        if self.preview_done.take().is_some() {
+            self.preview_now.clear();
+            changed = true;
+        }
+        // The model being opened gets its picture from its own run.
+        if let Some(rel) = &self.blender_busy {
+            self.preview_want.borrow_mut().remove(rel);
+        }
+        if self.preview_done.is_pending() || self.preview_want.borrow().is_empty() {
+            return changed;
+        }
+        let (Some(blender), Some(dir), true) = (self.blender.clone(), self.previews_dir(), self.settings.model_previews) else {
+            self.preview_want.borrow_mut().clear();
+            return changed;
+        };
+        let (mut rels, mut jobs) = (Vec::new(), Vec::new());
+        while jobs.len() < crate::previews::BATCH && let Some((rel, job)) = self.preview_want.borrow_mut().pop_first() {
+            // Asked for again while Blender was drawing it: it is there by now.
+            if crate::previews::picture(&dir, &job.key).is_file() || crate::previews::failed(&dir, &job.key).is_some() {
+                self.thumbs.borrow_mut().remove(&rel);
+                changed = true;
+                continue;
+            }
+            rels.push(rel);
+            jobs.push(job);
+        }
+        if jobs.is_empty() {
+            return changed;
+        }
+        self.preview_now = rels.clone();
+        let (landed, waker) = (self.preview_landed.clone(), self.waker.clone());
+        self.preview_done.request((), move |()| {
+            crate::previews::run(&blender, &dir, &jobs, crate::previews::TIMEOUT, &mut |n, _| {
+                landed.lock().unwrap_or_else(|e| e.into_inner()).push(rels[n].clone());
+                if let Some(waker) = &waker {
+                    waker();
+                }
+            });
+        });
+        true
+    }
+
+    /// Settings: Blender makes pictures of models on its own, or only when a model is opened
+    /// and its button is pressed.
+    pub fn toggle_model_previews(&mut self) {
+        self.settings.model_previews = !self.settings.model_previews;
+        self.preview_want.borrow_mut().clear();
+        self.thumbs.borrow_mut().clear();
+        self.persist_settings();
     }
 
     pub fn open_outside(&mut self, tx: &mut Tx) {
@@ -3753,14 +3923,18 @@ impl State {
             .filter(|i| self.media_stars.is_none_or(|n| if n == 0 { self.stars(&i.rel) == 0 } else { self.stars(&i.rel) >= n }))
     }
 
-    /// The small picture of the image `rel`; decoding runs off the UI thread.
+    /// The small picture of the image or the 3D model `rel`; decoding runs off the UI thread.
     pub fn thumb(&self, rel: &Path, scale: f32) -> Option<Image> {
         if let Some(known) = self.thumbs.borrow().get(rel) {
             return known.clone();
         }
-        let image = self.root.as_ref()
-            .and_then(|root| root.read_bytes(rel, MAX_IMAGE_BYTES).ok())
-            .map(|bytes| self.images.load_scaled(bytes, self.tile().max(THUMB), scale));
+        let image = if media::kind(&rel.to_string_lossy()) == Some(media::Kind::Model) {
+            self.model_thumb(rel, scale)
+        } else {
+            self.root.as_ref()
+                .and_then(|root| root.read_bytes(rel, MAX_IMAGE_BYTES).ok())
+                .map(|bytes| self.images.load_scaled(bytes, self.tile().max(THUMB), scale))
+        };
         self.thumbs.borrow_mut().insert(rel.to_path_buf(), image.clone());
         image
     }
@@ -3837,8 +4011,7 @@ impl State {
         if let Some(tab) = self.media_return.take() {
             self.set_tab(tab);
         }
-        self.blender_busy = None;
-        self.blender_reply.cancel();
+        self.drop_preview();
     }
 
     /// Whether `rel` is the Unity project or inside it: CedarHub only reads there.
@@ -5544,6 +5717,7 @@ impl State {
             slot.reply.set_waker(waker.clone());
         }
         self.blender_reply.set_waker(waker.clone());
+        self.preview_done.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
         self.unity_tools_reply.set_waker(waker.clone());
@@ -5560,8 +5734,9 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
+        let drawn = self.previews_sync();
         // A clip that plays moves its time display.
-        let mut changed = self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
+        let mut changed = drawn | self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
         if self.busy_tick.take().is_some() {
             self.busy_frame = self.busy_frame.wrapping_add(1);
             changed = true;
@@ -5694,12 +5869,12 @@ impl State {
         if let Some((rel, reply)) = self.blender_reply.take() {
             // The reply is for the model that is still open; anything else is dropped.
             if self.blender_busy.take().as_ref() == Some(&rel) && self.asset.as_ref().is_some_and(|a| a.rel == rel) {
-                match reply.and_then(|glb| model::parse("preview.glb", &glb, &|_| None)) {
+                // The same run made the picture for the tiles.
+                self.thumbs.borrow_mut().remove(&rel);
+                match reply {
                     Ok(mesh) => {
-                        let view = ModelView { mesh, view: model::View::default(), pixels: Pixels::new() };
-                        view.draw();
                         if let Some(asset) = self.asset.as_mut() {
-                            asset.kind = AssetKind::Model(Box::new(view));
+                            asset.kind = AssetKind::Model(Box::new(ModelView::new(mesh)));
                         }
                         self.notice = Some(Notice::Info("Shown through Blender. The file itself was only read.".to_string()));
                     }
@@ -6490,6 +6665,7 @@ impl State {
             Busy::Models => self.models_state == ModelsState::Loading,
             Busy::Blender => self.blender_busy.is_some() || self.to_blender_busy.is_some(),
             Busy::Unity => self.unity_editor.as_ref().is_some_and(|u| matches!(u.stage, UnityStage::Listing | UnityStage::Running)),
+            Busy::Previews => !self.preview_now.is_empty(),
             Busy::Update => matches!(self.update, UpdateState::Checking | UpdateState::Installing),
         }
     }
