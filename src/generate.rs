@@ -399,6 +399,17 @@ pub struct PromptTarget {
 const HOW_GPT: &str = "plain, exact sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; words that must be drawn as lettering go in quotes; no keyword lists, weights or parameter flags";
 const HOW_BANANA: &str = "plain descriptive sentences, like a brief to an illustrator: the subject first, then setting, composition and camera, lighting, palette and rendering style; words that must be drawn as lettering go in quotes; say what to take from each reference picture; 40 to 120 words; no keyword lists, weights or parameter flags";
 
+/// The kinds of picture the prompt writer can be asked for: id, name on the form, and what the
+/// writer is told.
+pub const SHOTS: [(&str, &str, &str); 6] = [
+    ("any", "Any", "whatever serves the brief best"),
+    ("key-art", "Key art", "key art: one striking moment that sums up the mood of the game, cinematic composition, room for a title"),
+    ("character", "Character", "a character concept: the whole figure from head to feet, a clear silhouette, a plain background, clothes and gear easy to read"),
+    ("place", "Place", "an environment concept: the place itself, a wide view with a sense of scale, how one moves through it, light and weather; people only small, if at all"),
+    ("object", "Object", "an object concept: one thing alone on a plain background, three-quarter view, materials and construction easy to read"),
+    ("mood", "Mood", "a mood study: light, colour and atmosphere before detail, few shapes"),
+];
+
 /// What the prompt writer is told about the model `request` goes to.
 pub fn prompt_target(request: &Request) -> PromptTarget {
     match request.via {

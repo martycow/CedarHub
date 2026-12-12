@@ -136,6 +136,37 @@ pub fn add_days(date: &str, days: i64) -> Option<String> {
     Some(format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2)))
 }
 
+/// The week of `date`: its ISO name (`2026-W50`, weeks start on Monday) and its first and last
+/// day; `None` when it is not a date.
+pub fn week(date: &str) -> Option<(String, String, String)> {
+    let date = add_days(date, 0)?;
+    // Days since 1970-01-01.
+    let index = |date: &str| -> Option<i64> {
+        let (y, rest) = date.split_once('-')?;
+        let y: i64 = y.parse().ok()?;
+        let (m, d) = rest.split_once('-')?;
+        let (m, d): (i64, i64) = (m.parse().ok()?, d.parse().ok()?);
+        let (yy, mm) = (if m <= 2 { y - 1 } else { y }, (m + 9) % 12);
+        // 719_468 days lie between 0000-03-01 and 1970-01-01, a Thursday.
+        Some(yy * 365 + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400) + (153 * mm + 2) / 5 + d - 1 - 719_468)
+    };
+    let monday = add_days(&date, -(index(&date)? + 3).rem_euclid(7))?;
+    // The week belongs to the year its Thursday is in.
+    let thursday = add_days(&monday, 3)?;
+    let year = &thursday[..4];
+    let number = (index(&thursday)? - index(&format!("{year}-01-01"))?) / 7 + 1;
+    Some((format!("{year}-W{number:02}"), monday.clone(), add_days(&monday, 6)?))
+}
+
+/// The month of `date`: its name (`2026-12`) and its first and last day.
+pub fn month(date: &str) -> Option<(String, String, String)> {
+    let date = add_days(date, 0)?;
+    let name = date[..7].to_string();
+    let first = format!("{name}-01");
+    let next = format!("{}-01", &add_days(&first, 31)?[..7]);
+    Some((name, first, add_days(&next, -1)?))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tracker {
     pub total: usize,
@@ -222,6 +253,18 @@ mod tests {
 
     fn task(title: &str, status: &str, due: Option<&str>, created: &str, done: Option<&str>, tags: &[&str]) -> Task {
         Task { id: title.to_string(), title: title.to_string(), status: status.to_string(), notes_md: String::new(), priority: if title == "a" { 3 } else { 0 }, due_date: due.map(str::to_string), created_at: format!("{created}T10:00:00Z"), done_at: done.map(|d| format!("{d}T10:00:00Z")), tags: tags.iter().map(|t| t.to_string()).collect() , parent: None, number: 0, milestone: false }
+    }
+
+    #[test]
+    fn weeks_start_on_monday_and_months_end_on_their_last_day() {
+        let of = |r: Option<(String, String, String)>| r.map(|(a, b, c)| format!("{a} {b} {c}")).unwrap_or_default();
+        assert_eq!(of(week("2026-12-12")), "2026-W50 2026-12-07 2026-12-13");
+        assert_eq!(of(week("2026-12-07")), "2026-W50 2026-12-07 2026-12-13");
+        assert_eq!(of(week("2027-01-01")), "2026-W53 2026-12-28 2027-01-03");
+        assert_eq!(of(week("2024-12-30")), "2025-W01 2024-12-30 2025-01-05");
+        assert_eq!(of(month("2028-02-10")), "2028-02 2028-02-01 2028-02-29");
+        assert_eq!(of(month("2026-12-31")), "2026-12 2026-12-01 2026-12-31");
+        assert!(week("soon").is_none() && month("").is_none());
     }
 
     #[test]

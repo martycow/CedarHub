@@ -166,6 +166,34 @@ fn records_scene(s: &mut State, tab: app::Tab) {
 
 /// Commits for the pictures of the dev log. Compiled in every build, like the scenes that
 /// use it: a debug-only gate here broke the release build.
+fn sources_scene(s: &mut State) {
+    if s.blocks.is_empty() {
+        for (title, category, text) in [("Russell", "Character", "Aliases: the keeper\n\n## Appearance\nA tall man of sixty with a grey beard.\n"), ("Relay tower", "Place", "## Appearance\nA rusty radio tower above the pines.\n"), ("Night watch", "Mechanic", "The player walks from lamp to lamp before the oil runs out.\n")] {
+            s.set_tab(app::Tab::Blocks);
+            s.new_title = rune::TextEdit::new(title);
+            s.add_record(&mut Default::default());
+            if let Some(draft) = s.block_draft.as_mut() {
+                draft.body = rune::TextEdit::new(text);
+                draft.extra = rune::TextEdit::new(category);
+            }
+            s.save_record(store::Kind::Block);
+        }
+    }
+    s.set_tab(app::Tab::Generate);
+    s.ask_generate(generate::What::Image);
+    s.gen_via(generate::Via::Leonardo);
+    s.gen_sources = s.source_choices().into_iter().take(3).collect();
+    s.gen_pick_refs();
+    let pictures: Vec<_> = s.pictures.iter().take(3).map(|i| i.rel.clone()).collect();
+    for rel in &pictures {
+        s.insert_picture(rel);
+    }
+    s.prompt_cancel();
+    for r in s.gen_job.iter().flat_map(|j| &j.refs) {
+        let _ = r.thumb.wait();
+    }
+}
+
 fn sample_commits() -> Vec<gitlog::Commit> {
     gitlog::parse("a41c9e2\u{1f}2026-12-09 18:40\u{1f}Dana\u{1f}Gate collider follows the hinge #1\u{1f}\u{1e}7be0d15\u{1f}2026-12-09 15:12\u{1f}Dana\u{1f}Relay tower: first blockout #2\u{1f}\u{1e}c03f7aa\u{1f}2026-12-09 11:05\u{1f}Dana\u{1f}Lamp oil drains while the keeper walks\u{1f}\u{1e}")
 }
@@ -339,6 +367,10 @@ pub fn build() -> App<State> {
                 s.gen_via(generate::Via::Leonardo);
                 s.gen_set(|job| job.brief = rune::TextEdit::new("нарисуй Расселла на пляже"));
             }),
+            // The picture form with parts of the project and reference pictures, and the two pickers.
+            ("sources", |s| sources_scene(s)),
+            ("sources-pick", |s| { sources_scene(s); s.ask_sources(); }),
+            ("refs-pick", |s| { sources_scene(s); s.gen_pick_refs(); }),
             // A generation in work, with the indicator and what the provider last reported.
             ("waiting", |s| {
                 s.set_tab(app::Tab::Generate);
@@ -386,6 +418,27 @@ pub fn build() -> App<State> {
                 s.palette_query = rune::TextEdit::new("lamp");
             }),
             // The dev log and the timeline, with stand-in commits and due dates.
+            ("months", |s| {
+                s.set_tab(app::Tab::Log);
+                s.set_log_view(app::LogView::Months);
+            }),
+            ("commits", |s| {
+                s.set_tab(app::Tab::Log);
+                s.set_log_view(app::LogView::Commits);
+                s.set_commit_days(None);
+                let hashes: Vec<String> = s.period_commits().iter().take(3).map(|c| c.hash.clone()).collect();
+                for hash in &hashes {
+                    s.pick_commit(hash, false);
+                }
+                if let Some(hash) = hashes.get(1) {
+                    s.open_commit(hash);
+                }
+                let started = std::time::Instant::now();
+                while s.repo.is_some() && s.commit_desk.status.is_none() && started.elapsed().as_secs() < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    s.poll();
+                }
+            }),
             ("log", |s| {
                 records_scene(s, app::Tab::Tasks);
                 s.set_tab(app::Tab::Log);

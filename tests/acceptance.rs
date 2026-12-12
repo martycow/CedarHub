@@ -32,6 +32,13 @@ impl Fixture {
         self.rt.frame(0.5);
         self.rt.frame(0.5);
     }
+    /// A press on something of the generation form that may have to be scrolled to first.
+    fn form_click(&mut self, key: &str) {
+        let ((cx, cy), (_, y)) = (self.rt.find("gen-options-scroll").unwrap(), self.rt.find(key).unwrap_or_else(|| panic!("{key} is on the form")));
+        self.rt.wheel_xy(cx, cy, 0.0, cy - y);
+        self.rt.frame(0.5);
+        self.click(key);
+    }
     fn click_path(&mut self, rel: &str) {
         self.click(&path_key("tree", Path::new(rel)));
     }
@@ -2603,17 +2610,17 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     f.click("tab:Generate");
     f.click("gen-start:image");
     f.click("gen-via:leonardo");
-    f.click("gen-model:openai/gpt-image-2.6-flare");
+    f.form_click("gen-model:openai/gpt-image-2.6-flare");
     assert!(f.rt.find("gen-game-style:none").is_some() && f.rt.find("gen-style-delete").is_none());
 
     // A style needs its words and a name; it is a file next to the settings, never in the project.
-    f.click("gen-style-save");
+    f.form_click("gen-style-save");
     assert!(f.error().is_some_and(|e| e.contains("name")), "{:?}", f.error());
-    f.click("gen-style-text");
+    f.form_click("gen-style-text");
     f.enter("muted teal and rust, pixel grain");
-    f.click("gen-style-name");
+    f.form_click("gen-style-name");
     f.enter("Cedar");
-    f.click("gen-style-save");
+    f.form_click("gen-style-save");
     assert_eq!(f.error(), None);
     let file = f.root().join("../config/styles/Cedar.json");
     let saved = fs::read_to_string(&file).unwrap();
@@ -2621,9 +2628,9 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     assert!(f.disk("../config/settings.toml").contains("gen_style = \"Cedar\""));
     assert!(f.rt.find("gen-game-style:Cedar").is_some());
     // The same name again is refused: a style is never replaced.
-    f.click("gen-style-name");
+    f.form_click("gen-style-name");
     f.enter("Cedar");
-    f.click("gen-style-save");
+    f.form_click("gen-style-save");
     assert!(f.error().is_some_and(|e| e.contains("already")), "{:?}", f.error());
     assert_eq!(fs::read_to_string(&file).unwrap(), saved);
 
@@ -2648,13 +2655,13 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     assert_eq!((job.via, job.leonardo.model().id, job.style_text.text.as_str()), (Via::Leonardo, "openai/gpt-image-2.6-flare", "muted teal and rust, pixel grain"));
 
     // None takes the words away; Delete takes two presses and removes only the style's file.
-    f.click("gen-game-style:none");
+    f.form_click("gen-game-style:none");
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().style_text.text, "");
     assert!(!f.disk("../config/settings.toml").contains("gen_style"));
-    f.click("gen-game-style:Cedar");
-    f.click("gen-style-delete");
+    f.form_click("gen-game-style:Cedar");
+    f.form_click("gen-style-delete");
     assert!(file.is_file(), "the first press only asks");
-    f.click("gen-style-delete");
+    f.form_click("gen-style-delete");
     assert!(!file.exists() && f.rt.find("gen-game-style:Cedar").is_none());
     assert!(f.root().join("Concept").read_dir().map_or(true, |mut d| d.next().is_none()), "nothing was saved into the project");
 }
@@ -2748,27 +2755,27 @@ fn leonardo_takes_references_a_seed_and_a_size_of_ones_own_only_where_the_model_
         f.click(key);
     };
     // Nano Banana 3 takes only its listed sizes: a ratio, then one of three sizes of it.
-    assert!(f.rt.find("gen-guide-add").is_some() && f.rt.find("gen-size:custom").is_none() && f.rt.find("gen-levels").is_none());
+    assert!(f.rt.find("gen-ref-add").is_some() && f.rt.find("gen-size:custom").is_none() && f.rt.find("gen-levels").is_none());
     pick(&mut f, "gen-ratio:16:9");
     pick(&mut f, "gen-size:2720x1530");
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.dimensions(), (2720, 1530));
     pick(&mut f, "gen-ratio:1:1");
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.dimensions(), (2048, 2048), "the scale stays with another ratio");
-    f.rt.update(|s, _| s.gen_guide_path(&bad));
+    f.rt.update(|s, _| s.gen_ref_path(&bad));
     assert!(f.error().is_some_and(|e| e.contains("not a PNG")), "{:?}", f.error());
-    assert!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.is_empty());
+    assert!(f.rt.state.gen_job.as_ref().unwrap().refs.is_empty());
 
     // GPT Image 2.6 Flare takes a size of one's own; references stay with a change of model.
-    f.rt.update(|s, _| s.gen_guide_path(&gate));
+    f.rt.update(|s, _| s.gen_ref_path(&gate));
     pick(&mut f, "gen-model:openai/gpt-image-2.6-flare");
     for _ in 0..leonardo::MAX_REFS {
-        f.rt.update(|s, _| s.gen_guide_path(&gate));
+        f.rt.update(|s, _| s.gen_ref_path(&gate));
     }
     assert!(f.error().is_some_and(|e| e.contains("At most 6")), "{:?}", f.error());
     f.rt.frame(0.5);
-    pick(&mut f, "gen-guide-drop:6");
-    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.len(), 5);
-    assert!(f.rt.find("gen-guides-note").is_some());
+    f.form_click("gen-ref-drop:6");
+    assert_eq!(f.rt.state.gen_job.as_ref().unwrap().refs.len(), 5);
+    assert!(f.rt.find("gen-refs-note").is_some());
     pick(&mut f, "gen-transparency");
     pick(&mut f, "gen-count:3");
     // It starts from the listed size and is brought inside the model's limits.
@@ -2796,7 +2803,7 @@ fn leonardo_takes_references_a_seed_and_a_size_of_ones_own_only_where_the_model_
     f.click("gen-cancel");
     pick(&mut f, "gen-model:google/gemini-nano-banana-3");
     let job = f.rt.state.gen_job.as_ref().unwrap();
-    assert_eq!((job.leonardo.custom, job.leonardo.dimensions(), job.leonardo.refs.len()), (None, (1024, 1024), 5));
+    assert_eq!((job.leonardo.custom, job.leonardo.dimensions(), job.refs.len()), (None, (1024, 1024), 5));
 }
 
 #[test]
@@ -2953,6 +2960,96 @@ fn the_prompt_writer_asks_ai_for_a_prompt_for_the_picked_model_and_only_fills_th
     f.click("prompt-cancel");
     f.click("gen-ref-drop:1");
     assert!(f.rt.state.gen_job.as_ref().unwrap().refs.is_empty());
+}
+
+#[test]
+fn a_picture_is_made_from_blocks_the_game_and_pictures_of_the_project() {
+    use cedarhub::app::{GenStage, PictureUse, Source};
+    use cedarhub::generate::Request;
+    use std::sync::Mutex;
+    static ASKS: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
+    static SENT: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+    fn writer(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        ASKS.lock().unwrap().push(ask.clone());
+        Ok("A radio tower in fog.".to_string())
+    }
+    fn fake(request: &Request, _: &Credentials) -> Result<Vec<Vec<u8>>, String> {
+        SENT.lock().unwrap().push(request.clone());
+        Ok(vec![TINY_PNG.to_vec()])
+    }
+    let mut f = gallery();
+    f.rt.state.ai_runner = writer;
+    f.rt.state.gen_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    fs::create_dir_all(f.root().join(".cedarhub")).unwrap();
+    fs::write(f.root().join(".cedarhub/game.json"), r#"{"setting": "A station by a cold sea."}"#).unwrap();
+    f.click("tab:Blocks");
+    let block = |f: &mut Fixture, title: &str, category: &str, body: &str| {
+        let id = f.add(title);
+        f.rt.update(|s, _| {
+            let draft = s.block_draft.as_mut().unwrap();
+            (draft.extra, draft.body) = (rune::TextEdit::new(category), rune::TextEdit::new(body));
+            assert!(s.save_record(Kind::Block));
+        });
+        f.rt.frame(0.1);
+        id
+    };
+    block(&mut f, "Russell", "Character", "## Outfit\nA navy coat.\n");
+    block(&mut f, "Empty", "Place", "");
+    let tower = block(&mut f, "Relay tower", "Place of work", "# Look\nA rusty radio tower.\n");
+
+    // From the block itself: the form opens on it, and nothing is sent.
+    f.rt.update(|s, tx| s.request(cedarhub::app::Intent::Record(Kind::Block, tower.clone()), tx));
+    f.rt.frame(0.1);
+    f.click("block-picture");
+    assert_eq!((f.error(), f.rt.state.tab), (None, Tab::Generate));
+    assert_eq!(f.rt.state.gen_sources, [Source::Item(cedarhub::find::Ref::Record(Kind::Block, tower))]);
+    f.click("gen-via:leonardo");
+
+    // More is ticked in the picker: the game's description, and a card, which goes as a card.
+    f.click("gen-source-add");
+    assert!(f.rt.find("source:Relay tower").is_some() && f.rt.find("source:Empty").is_none());
+    f.click("source:About the game");
+    f.click("source-search");
+    f.enter("character");
+    assert!(f.rt.find("source:Relay tower").is_none());
+    f.click("source:Russell");
+    f.click("prompt-cancel");
+    assert!(f.rt.find("gen-source:3").is_some() && f.rt.find("gen-card:Russell").is_some());
+
+    // A picture of the project is taken by a press, and dropped by another.
+    f.click("gen-ref-add");
+    assert_eq!((f.rt.state.prompt.clone(), f.rt.state.picture_use), (Some(Prompt::Picture), PictureUse::Reference));
+    let gate = path_key("picture", Path::new("art/b gate.png"));
+    for left in [1, 0, 1] {
+        f.click(&gate);
+        assert_eq!((f.error(), f.rt.state.gen_job.as_ref().unwrap().refs.len()), (None, left));
+    }
+    f.click("prompt-cancel");
+    assert!(f.rt.find("gen-ref:1").is_some() && !f.root().join("attachments").exists());
+
+    // With no word typed the writer gets all of it, in the text the confirmation shows.
+    f.click("gen-shot:place");
+    f.click("gen-write");
+    let ask = f.rt.state.ai_job.as_ref().expect("the confirmation opens").ask.clone();
+    for part in ["### Relay tower (design block)\n# Look\nA rusty radio tower.", "### About the game (overview)\nSetting: A station by a cold sea.", "- Russell: Outfit: A navy coat.", "Kind of picture: an environment concept", "Brief:\n(none; choose one strong picture"] {
+        assert!(ask.text.contains(part), "{part} in {}", ask.text);
+    }
+    assert!(!ask.text.contains("### Russell") && ask.images.len() == 1 && ASKS.lock().unwrap().is_empty());
+    f.click("ai-send");
+    f.settle("the prompt", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == AiStage::Done));
+    f.click("ai-keep");
+    f.click("gen-send");
+    f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
+    let sent = SENT.lock().unwrap().clone();
+    assert_eq!((sent[0].prompt.as_str(), sent[0].leonardo.refs.len()), ("A radio tower in fog.", 1));
+    f.click("gen-cancel");
+
+    // Without AI: the texts go into the prompt as they are.
+    f.click("gen-sources-put");
+    let prompt = f.rt.state.gen_job.as_ref().unwrap().prompt.text.clone();
+    assert_eq!(prompt, "A radio tower in fog.\nRelay tower: Look: A rusty radio tower.\nAbout the game: Setting: A station by a cold sea.");
+    assert_eq!((ASKS.lock().unwrap().len(), SENT.lock().unwrap().len()), (1, 1));
 }
 
 #[test]
@@ -3313,7 +3410,7 @@ fn a_card_gives_a_named_character_its_description_and_pictures_and_can_be_switch
     assert_eq!(sent[0].prompt, "A tall grey-bearded man of sixty in a navy coat on a beach at dusk.");
     assert_eq!(sent[0].leonardo.refs.len(), 1);
     assert_eq!(sent[0].leonardo.refs[0].name, "russell.png (Russell)");
-    assert!(f.rt.state.gen_job.as_ref().unwrap().leonardo.refs.is_empty(), "the form's own references are not changed");
+    assert!(f.rt.state.gen_job.as_ref().unwrap().refs.is_empty(), "the form's own references are not changed");
     f.click("gen-cancel");
 
     // A prompt typed by hand that names the card gets the description after it.
@@ -4076,10 +4173,94 @@ fn commits_name_tasks_the_log_tells_the_day_and_the_timeline_shows_due_dates() {
     assert_eq!((f.rt.state.tab, f.rt.state.doc.as_ref().map(|d| d.rel.clone())), (Tab::Files, Some(note.clone())));
     let text = fs::read_to_string(f.root().join(&note)).unwrap();
     assert!(text.starts_with(&format!("# Dev log {today}\n\n## New tasks\n\n- #1 Fix the gate\n- #2 Lamp oil\n\n## Commits\n\n- `abc1234` Fix the gate collider #1 (14:05)\n")) && text.ends_with("## Notes\n\n"), "{text}");
+    // The same by week and by month, each with a note of its own and an AI entry to confirm.
+    for (view, (name, from, to)) in [("weeks", cedarhub::stats::week(&today).unwrap()), ("months", cedarhub::stats::month(&today).unwrap())] {
+        f.click("tab:Log");
+        f.click(&format!("log-view:{view}"));
+        let card = f.rt.state.log.first().cloned().unwrap();
+        assert_eq!((card.date.as_str(), card.commits.len(), card.added.len()), (name.as_str(), 2, 2));
+        f.click(&format!("log-ai:{name}"));
+        let job = f.rt.state.ai_job.as_ref().expect("asks first");
+        assert!(job.ask.text.contains("- Lamp oil\n") && job.subject == "2 commits", "{}", job.ask.text);
+        f.click("prompt-cancel");
+        f.click(&format!("log-note:{name}"));
+        assert_eq!(f.error(), None);
+        let text = fs::read_to_string(f.root().join(format!("devlog/{name}.md"))).unwrap();
+        assert!(text.starts_with(&format!("# Dev log {name} ({from} to {to})\n")) && text.contains(&format!("({} 14:05)", &today[5..])), "{text}");
+    }
+    f.click("tab:Log");
+    f.click("log-view:days");
     fs::write(f.root().join(&note), "mine").unwrap();
     f.click("tab:Log");
     f.click(&format!("log-note:{today}"));
     assert_eq!(fs::read_to_string(f.root().join(&note)).unwrap(), "mine", "an existing note is never rewritten");
+}
+
+#[test]
+fn a_project_becomes_a_repository_and_ticked_commits_become_a_dev_log() {
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        SENT.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(ask.mode, Mode::Devlog(cedarhub::ai::Edit::English));
+        assert!(ask.text.contains("- Hang the lamp") && ask.text.contains("Files: A lamp.txt") && !ask.text.contains("Dig the well"), "{}", ask.text);
+        Ok("# The lamp is up\n\nIt shines.".to_string())
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.click("tab:Log");
+    f.click("log-view:commits");
+    // Nothing is made before the question is answered.
+    f.click("git-init");
+    assert!(f.rt.state.prompt == Some(Prompt::GitInit) && !f.root().join(".git").exists());
+    f.click("prompt-cancel");
+    assert!(!f.root().join(".git").exists());
+    f.click("git-init");
+    f.click("prompt-git-init");
+    assert_eq!(f.error(), None);
+    assert!(f.root().join(".git").is_dir() && f.root().join(".gitignore").is_file());
+    f.settle("the state of the folder", |s| s.commit_desk.status.is_some());
+    assert!(f.rt.find("git-changes").is_some() && f.rt.find("commits-empty").is_some(), "nothing is committed by itself");
+
+    let root = f.root();
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.name=Dana", "-c", "user.email=d@example.com", "-c", "commit.gpgsign=false"]).args(args).status().unwrap().success());
+    for (file, message) in [("well.txt", "Dig the well"), ("lamp.txt", "Hang the lamp"), ("gate.txt", "Mend the gate")] {
+        fs::write(root.join(file), message).unwrap();
+        git(&["add", file]);
+        git(&["commit", "-qm", message]);
+    }
+    f.click("log-refresh");
+    f.settle("the new state of the folder", |s| s.commit_desk.status.as_ref().is_some_and(|st| !st.changes.iter().any(|c| c.path == "gate.txt")));
+    let hashes: Vec<String> = f.rt.state.period_commits().iter().map(|c| c.hash.clone()).collect();
+    assert_eq!(hashes.len(), 3);
+    f.click(&format!("commit-open:{}", hashes[1]));
+    assert_eq!(f.rt.state.commit_desk.open.as_ref().unwrap().1, [cedarhub::gitlog::Change { what: 'A', path: "lamp.txt".to_string() }]);
+
+    // Shift ticks a range; the list is written without AI.
+    f.click(&format!("commit-pick:{}", hashes[0]));
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    f.click(&format!("commit-pick:{}", hashes[1]));
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    assert_eq!(f.rt.state.commit_desk.picked.len(), 2);
+    let name = format!("devlog/{} dev log", f.rt.state.commits[0].day);
+    f.click("devlog-list");
+    assert_eq!(f.error(), None);
+    let text = f.disk(&format!("{name}.md"));
+    assert!(text.ends_with("- Hang the lamp\n- Mend the gate\n"), "{text}");
+    assert_eq!(f.rt.state.doc.as_ref().map(|d| d.rel.clone()), Some(PathBuf::from(format!("{name}.md"))));
+
+    // With AI: shown and confirmed first, kept as a file of its own.
+    f.click("tab:Log");
+    f.click("devlog-ai");
+    assert!(f.rt.state.prompt == Some(Prompt::Ai) && SENT.load(Ordering::SeqCst) == 0);
+    f.click("ai-language:english");
+    f.click("ai-send");
+    f.settle("the entry", |s| s.ai_job.as_ref().is_some_and(|j| j.stage == cedarhub::app::AiStage::Done));
+    assert!(!f.root().join(format!("{name} 2.md")).exists());
+    f.click("ai-keep");
+    assert_eq!(f.error(), None);
+    let text = f.disk(&format!("{name} 2.md"));
+    assert!(text.starts_with("<!-- Written by AI (") && text.ends_with("# The lamp is up\n\nIt shines.\n"), "{text}");
+    assert_eq!(SENT.load(Ordering::SeqCst), 1);
 }
 
 #[test]

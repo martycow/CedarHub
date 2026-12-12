@@ -21,10 +21,10 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Search and links.** `Cmd+K` finds any file, task, block, tag or command, and searches the texts. `[[name]]` links one text to another; each text shows what links to it, and a graph draws all links.
 - **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. 3D models are shown as pictures that Blender renders once, and open in a viewer with their textures. The main colours of a picture can be kept as a block or made into your own skin.
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks, and a timeline of due dates with milestones. A commit of the game that names `#12` shows in task 12.
-- **Dev log.** What happened on each day: tasks done and made, commits, generated files, and a note of your own.
+- **Dev log.** What happened on each day, week or month: tasks done and made, commits, generated files, and a note of your own. The commits of the project stand in a list of their own, and the ones you tick become a dev log, as a plain list or written by AI. A project without git can be made a repository.
 - **Blocks and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, and each category has a page of its own. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
 - **Boards.** A free canvas where pictures of the project, texts, notes and simple shapes are laid out by hand, resized, docked to each other, grouped in containers and drawn over with a brush, lines and arrows, with undo and redo; and world maps: places of the game joined by paths.
-- **Concepts Only.** AI pictures (OpenAI Images, Leonardo), sounds and music (ElevenLabs) and 3D models (Blender MCP), for concepts and prototypes, not for the final game. A result is shown first and becomes a file only when you save it. A saved picture can be varied ("like this one, but..."), and the variation names its source.
+- **Concepts Only.** AI pictures (OpenAI Images, Leonardo), sounds and music (ElevenLabs) and 3D models (Blender MCP), for concepts and prototypes, not for the final game. A result is shown first and becomes a file only when you save it. A picture can be made from what the project says: tick blocks, design documents or the game's description, add reference pictures, and AI writes the prompt. A saved picture can be varied ("like this one, but..."), and the variation names its source.
 - **AI.** OpenAI, Claude, Claude Code or a local model in LM Studio. Every request is shown and confirmed before it is sent, and every reply is reviewed before it changes anything. It can check a design document for contradictions, and turn an idea you dictate or type into task proposals.
 - **MCP server.** An AI client can read the project and, when you allow it, leave proposals that wait in the Inbox for Apply or Reject.
 - **Unity and Blender.** A read-only overview of the Unity project, export of a file into it, import of a model into the running Blender, each on a confirmed press.
@@ -55,7 +55,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (223 pass, 3 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (228 pass, 3 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |

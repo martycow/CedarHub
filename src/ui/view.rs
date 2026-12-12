@@ -1336,6 +1336,7 @@ fn name_dialog(s: &State, t: &Theme, op: &NameOp) -> El {
 /// them, and a button for a file from the disk.
 fn picture_dialog(s: &State, t: &Theme) -> El {
     let found = s.picture_choices();
+    let refs = (s.picture_use == crate::app::PictureUse::Reference).then(|| s.gen_job.as_ref().map(|j| j.refs.as_slice()).unwrap_or_default());
     // The tiles take the size picked here or in Media (one setting, so thumbnails stay sharp).
     let side = s.tile();
     let mut tiles = row().key("pictures").role("listbox").label("Pictures of the project").w_full().gap(8.0).flex_wrap();
@@ -1346,8 +1347,9 @@ fn picture_dialog(s: &State, t: &Theme) -> El {
             None => el().size(side, side * 0.75).center().border(2.0, t.line_dim).child(text("?").font(t.body).color(t.muted)),
         };
         let folder = item.rel.parent().map(crate::workspace::slashed).filter(|d| !d.is_empty()).unwrap_or_else(|| "project folder".to_string());
-        tiles = tiles.child(col().key(path_key("picture", &item.rel)).role("option").label(format!("Insert {}", crate::workspace::slashed(&item.rel))).help(crate::workspace::slashed(&item.rel)).focusable(true)
-            .w(side + 12.0).padding(4.0).gap(2.0).border(2.0, t.line_dim).fill(t.bar).hover_fill(t.selected).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.focus)
+        let taken = refs.is_some_and(|refs| refs.iter().any(|r| r.rel.as_ref() == Some(&item.rel)));
+        tiles = tiles.child(col().key(path_key("picture", &item.rel)).role("option").checked(taken).label(format!("{} {}", if refs.is_none() { "Insert" } else if taken { "Drop" } else { "Take" }, crate::workspace::slashed(&item.rel))).help(crate::workspace::slashed(&item.rel)).focusable(true)
+            .w(side + 12.0).padding(4.0).gap(2.0).border(2.0, if taken { t.accent_hi } else { t.line_dim }).fill(if taken { t.selected } else { t.bar }).hover_fill(t.selected).hover_border(t.accent_hi).focus_ring(2.0, 2.0, t.focus)
             .child(picture)
             .child(text(item.name.clone()).font(t.small).color(t.text).w_full().truncate())
             .child(text(folder).font(t.small).color(t.muted).w_full().truncate())
@@ -1373,14 +1375,23 @@ fn picture_dialog(s: &State, t: &Theme) -> El {
     }
     // As large as the window allows, with room around it.
     let (width, height) = ((t.window.0 - 88.0).clamp(704.0, 1320.0), (t.window.1 - 330.0).max(352.0));
+    let (title, about, done) = match refs {
+        None => ("Insert a picture", "It goes into the text at the caret as a Markdown image on its own line. A picture from the disk is first copied into attachments/ in the project; nothing is replaced.".to_string(), "Cancel"),
+        Some(refs) => ("Reference pictures", format!("{} of {} taken. A press takes a picture or drops it again. Pictures are only read: one from the disk is not copied into the project.", refs.len(), crate::leonardo::MAX_REFS), "Done"),
+    };
+    let failed = match (&s.notice, refs) {
+        (Some(crate::app::Notice::Error(e)), Some(_)) => Some(text(e.clone()).key("picture-error").font(t.body).color(t.accent_hi).w_full().wrap_anywhere()),
+        _ => None,
+    };
     let inner = col().w_full().padding(22.0).gap(11.0)
-        .child(text("Insert a picture").font(t.heading).color(t.title))
-        .child(text("It goes into the text at the caret as a Markdown image on its own line. A picture from the disk is first copied into attachments/ in the project; nothing is replaced.").font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(text(title).font(t.heading).color(t.title))
+        .child(text(about).key("picture-about").font(t.body).color(t.muted).w_full().wrap_anywhere())
         .child(row().w_full().gap(11.0).items_center().child(in_box(t, search).grow(1.0).min_w(0.0)).child(sizes))
         .child(col().key("pictures-scroll").w_full().h(height).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
-        .child(row().w_full().pt(11.0).child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel())).child(spacer())
-            .child(button(t, "picture-file", "From disk...", true, false).help("Pick a picture file on this computer; it is copied into the project").on_press_tx(|s: &mut State, tx| s.ask_picture_file(tx))));
-    let dialog = col().key("prompt").role("dialog").label("Insert a picture").w(width).max_w(t.window.0 - 44.0)
+        .children(failed)
+        .child(row().w_full().pt(11.0).child(button(t, "prompt-cancel", done, refs.is_some(), false).autofocus().on_press(|s: &mut State| s.prompt_cancel())).child(spacer())
+            .child(button(t, "picture-file", "From disk...", refs.is_none(), false).help(if refs.is_none() { "Pick a picture file on this computer; it is copied into the project" } else { "Pick picture files anywhere on this computer" }).on_press_tx(|s: &mut State, tx| s.ask_picture_file(tx))));
+    let dialog = col().key("prompt").role("dialog").label(title).w(width).max_w(t.window.0 - 44.0)
         .modal(false, |s: &mut State| s.prompt_cancel())
         .child(t.frame_fit(t.focus, t.panel, inner));
     el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
@@ -1986,6 +1997,9 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     if *prompt == Prompt::Swatches {
         return swatches_dialog(s, t);
     }
+    if *prompt == Prompt::Sources {
+        return sources_dialog(s, t);
+    }
     if *prompt == Prompt::Duck {
         return duck_dialog(s, t);
     }
@@ -2018,7 +2032,7 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
     }
     let name = s.doc.as_ref().map(|d| d.name.clone()).unwrap_or_default();
     let (title, body, buttons) = match prompt {
-        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::Duck | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor | Prompt::NewProject => unreachable!("handled above"),
+        Prompt::Name(_) | Prompt::Link | Prompt::Tags | Prompt::Picture | Prompt::Sources | Prompt::Palette | Prompt::Graph | Prompt::Swatches | Prompt::Duck | Prompt::History | Prompt::AddSection | Prompt::Ai | Prompt::Presets | Prompt::UnityEditor | Prompt::NewProject => unreachable!("handled above"),
         Prompt::DeleteDocument(id) => (
             "Delete",
             format!("Delete the design document \"{}\"? Its blocks stay. This cannot be undone.", s.documents.iter().find(|d| &d.id == id).map(|d| d.title.clone()).unwrap_or_default()),
@@ -2048,6 +2062,14 @@ fn prompt_dialog(s: &State, t: &Theme, prompt: &Prompt) -> El {
                 .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
                 .child(spacer())
                 .child(button(t, "prompt-to-unity", "Copy", true, false).on_press(|s: &mut State| s.to_unity_confirm())),
+        ),
+        Prompt::GitInit => (
+            "Create a git repository",
+            format!("Run git init in {}? It adds a hidden .git folder and, when there is none, a .gitignore that leaves out what Unity and the system make anew. Nothing is committed and nothing goes online.", s.root.as_ref().map(|r| r.path().display().to_string()).unwrap_or_default()),
+            row().gap(16.0)
+                .child(button(t, "prompt-cancel", "Cancel", false, false).autofocus().on_press(|s: &mut State| s.prompt_cancel()))
+                .child(spacer())
+                .child(button(t, "prompt-git-init", "Create", true, false).on_press(|s: &mut State| s.git_init_confirm())),
         ),
         Prompt::Update => (
             "Update CedarHub",
@@ -2553,19 +2575,6 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                             .child(pick("gen-transparency".to_string(), if clear { "Transparent: on" } else { "Transparent: off" }, clear)
                                 .help("On asks for the subject on a transparent background.")
                                 .on_press(move |s: &mut State| s.gen_set(|j| j.leonardo.transparency = !clear)))));
-                        // The pictures leave the Mac with Send.
-                        let mut refs = col().key("gen-guides").role("list").label("Reference pictures for Leonardo").w_full().gap(8.0)
-                            .child(row().child(small_button(t, "gen-guide-add".to_string(), "+ Reference", &format!("A picture the model looks at: say in the prompt what to take from it. Up to {}. PNG, JPEG, WebP or GIF, up to 3 MB; it goes to Leonardo with Send.", leonardo::MAX_REFS))
-                                .on_press_tx(|s: &mut State, tx| s.gen_ask_guide(tx))));
-                        for (i, r) in picked.refs.iter().enumerate() {
-                            refs = refs.child(row().key(format!("gen-guide:{}", i + 1)).w_full().gap(8.0).items_center()
-                                .child(el().min_w(0.0).child(text(r.name.clone()).font(t.body).color(t.text).truncate()))
-                                .child(small_button(t, format!("gen-guide-drop:{}", i + 1), "x", &format!("Remove the reference {}", r.name)).on_press(move |s: &mut State| s.gen_drop_guide(i))));
-                        }
-                        if !picked.refs.is_empty() {
-                            refs = refs.child(text(format!("{} picture(s) go to Leonardo with Send.", picked.refs.len())).key("gen-guides-note").font(t.body).color(t.accent).w_full().wrap_anywhere());
-                        }
-                        options = options.child(group("Refs", refs));
                     }
                 }
             }
@@ -2589,7 +2598,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
                 }
             }
         }
-        let (label, hint) = ("What to generate", "Describe it. Only this text is sent.");
+        let (label, hint) = ("What to generate", if job.what == What::Image { "Describe the picture, or let Write prompt do it." } else { "Describe it. Only this text is sent." });
         let field = col().key("gen-prompt-scroll").w_full().padding(11.0).fill(t.paper).border(2.0, t.ink)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(text_input(&job.prompt, t.body).key("gen-prompt").label(label.to_string()).color(t.ink)
@@ -2602,9 +2611,7 @@ fn generate_panel(s: &State, t: &Theme) -> El {
         let narrow = t.window.0 - (s.settings.tree_width as f32) < 900.0;
         let field = if narrow { field.h(132.0) } else { field.grow(1.0).min_h(66.0) };
         let mut right = if narrow { col().w_full() } else { col().w(418.0).h_full() }.gap(11.0);
-        if job.what == What::Image {
-            right = right.child(prompt_writer(s, t, job));
-        }
+        let writer = (job.what == What::Image).then(|| prompt_writer(s, t, job));
         right = right.children(variation).child(text("PROMPT").font(t.body).color(t.title)).child(field);
         if let GenStage::Failed(e) = &job.stage {
             right = right.child(el().w_full().child(text(e.clone()).key("gen-error").font(t.body).color(t.accent).w_full().wrap_anywhere()));
@@ -2622,11 +2629,11 @@ fn generate_panel(s: &State, t: &Theme) -> El {
             .child(head);
         let scroller = |inner: El| col().key("gen-options-scroll").min_w(0.0).scroll(ScrollSpec { stick_bottom: false }).child(inner.pr(16.0)).scroll_bar_styled(bars(t, false));
         let form = if narrow {
-            form.child(scroller(col().w_full().gap(16.0).child(about).child(right).child(options)).w_full().grow(1.0).min_h(0.0))
+            form.child(scroller(col().w_full().gap(16.0).child(about).children(writer).child(right).child(options)).w_full().grow(1.0).min_h(0.0))
         } else {
-            // The settings at the left scroll on their own; the prompt and Send stay in sight.
+            // What to show and the settings scroll at the left; the prompt and Send stay in sight.
             form.child(about).child(row().w_full().grow(1.0).min_h(0.0).pt(16.0).gap(22.0)
-                .child(scroller(options).grow(1.0).h_full()).child(right))
+                .child(scroller(col().w_full().gap(16.0).children(writer).child(options)).grow(1.0).h_full()).child(right))
         };
         let form = form.child(foot);
         return col().grow(1.0).min_w(0.0).h_full().child(t.frame(t.line, t.panel, form));
@@ -2698,32 +2705,135 @@ fn prompt_writer(s: &State, t: &Theme, job: &crate::app::GenJob) -> El {
             .caret(t.accent_hi, t.focus.alpha(0.45))
             .on_edit(|s: &mut State| &mut s.gen_job.as_mut().expect("the form is open").brief))
         .scroll_bar_styled(bars(t, true));
-    let mut refs = row().key("gen-refs").role("list").label("Reference pictures").w_full().gap(8.0).items_center().flex_wrap();
-    for (i, r) in job.refs.iter().enumerate() {
-        refs = refs.child(row().key(format!("gen-ref:{}", i + 1)).h(33.0).pl(8.0).gap(8.0).items_center().border(2.0, t.line_dim).max_w(220.0)
-            .child(el().min_w(0.0).child(text(format!("{} ({})", r.name, crate::stats::size(r.bytes))).font(t.body).color(t.text).truncate()))
-            .child(el().key(format!("gen-ref-drop:{}", i + 1)).role("button").label(format!("Remove the reference {}", r.name)).focusable(true)
+    // What the project says about it.
+    let mut sources = row().key("gen-sources").role("list").label("Taken from the project").w_full().gap(8.0).items_center().flex_wrap()
+        .child(small_button(t, "gen-source-add".to_string(), "+ From project", "Pick blocks, design documents, tasks, text files or the game's description: the picture is made from what they say.")
+            .on_press(|s: &mut State| s.ask_sources()));
+    let mut taken = 0;
+    for (i, source) in s.gen_sources.iter().enumerate() {
+        let Some((name, kind)) = s.source_name(source) else { continue };
+        taken += 1;
+        let drop = source.clone();
+        sources = sources.child(row().key(format!("gen-source:{}", i + 1)).role("listitem").label(format!("{name}, {kind}")).help(format!("{name} ({kind})")).h(33.0).pl(8.0).gap(8.0).items_center().border(2.0, t.accent_hi).max_w(220.0)
+            .child(el().min_w(0.0).child(text(name.clone()).font(t.body).color(t.text).truncate()))
+            .child(el().key(format!("gen-source-drop:{}", i + 1)).role("button").label(format!("Leave out {name}")).focusable(true)
                 .size(29.0, 29.0).center().hover_fill(t.selected).focus_ring(2.0, 0.0, t.focus)
+                .child(text("x").font(t.body).color(t.muted))
+                .on_press(move |s: &mut State| s.toggle_source(&drop))));
+    }
+    let mut refs = row().key("gen-refs").role("list").label("Reference pictures").w_full().gap(8.0).items_center().flex_wrap();
+    if job.refs.len() < crate::leonardo::MAX_REFS {
+        refs = refs
+            .child(small_button(t, "gen-ref-add".to_string(), "+ Reference", "Pick reference pictures among the pictures of the project.").on_press(|s: &mut State| s.gen_pick_refs()))
+            .child(small_button(t, "gen-ref-disk".to_string(), "From disk...", "Pick reference pictures anywhere on this computer (PNG, JPEG, WebP or GIF). They are only read; a large one is made smaller in memory.").on_press_tx(|s: &mut State, tx| s.gen_ask_ref(tx)));
+    }
+    for (i, r) in job.refs.iter().enumerate() {
+        refs = refs.child(row().key(format!("gen-ref:{}", i + 1)).role("listitem").label(r.name.clone()).help(format!("{} ({})", r.name, crate::stats::size(r.bytes))).h(48.0).border(2.0, t.line_dim).items_center()
+            .child(el().size(58.0, 44.0).fill(t.paper).pixels_fit(r.thumb.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear))
+            .child(el().key(format!("gen-ref-drop:{}", i + 1)).role("button").label(format!("Remove the reference {}", r.name)).focusable(true)
+                .size(22.0, 44.0).center().hover_fill(t.selected).focus_ring(2.0, 0.0, t.focus)
                 .child(text("x").font(t.body).color(t.muted))
                 .on_press(move |s: &mut State| s.gen_drop_ref(i))));
     }
-    if job.refs.len() < crate::ai::MAX_PICTURES {
-        refs = refs.child(small_button(t, "gen-ref-add".to_string(), "+ Reference", "Add a reference picture (PNG, JPEG, WebP or GIF, up to 3 MB). It is only read; it goes to the AI provider with the request you confirm.")
-            .on_press_tx(|s: &mut State, tx| s.gen_ask_ref(tx)));
+    // Where the references go is said as soon as there is one.
+    let note = (!job.refs.is_empty()).then(|| {
+        let most = crate::ai::MAX_PICTURES;
+        let writer = if s.settings.ai_provider == crate::ai::Provider::ClaudeCode { "the prompt writer gets none".to_string() } else if job.refs.len() > most { format!("the first {most} go with Write prompt") } else { "they go with Write prompt".to_string() };
+        let model = if job.via == crate::generate::Via::Leonardo { "all go to Leonardo with Send" } else { "OpenAI gets none with Send" };
+        text(format!("References: {writer}, {model}.")).key("gen-refs-note").font(t.small).color(t.accent_hi).w_full().wrap_anywhere()
+    });
+    let mut shots = row().key("gen-shots").role("radiogroup").label("Kind of picture").w_full().gap(4.0).flex_wrap();
+    for (i, (id, name, about)) in crate::generate::SHOTS.iter().enumerate() {
+        let on = i == job.shot;
+        shots = shots.child(el().key(format!("gen-shot:{id}")).role("radio").label(name.to_string()).help(format!("The writer is asked for {about}.")).focusable(true).checked(on)
+            .h(27.0).px(6.0).center().border(2.0, t.line_dim).fill(if on { t.text } else { t.bar }).focus_ring(2.0, 2.0, t.focus)
+            .child(text(name.to_string()).font(t.body).color(if on { t.bar } else { t.text }))
+            .on_press(move |s: &mut State| s.gen_set(|j| j.shot = i)));
     }
     let provider = s.settings.ai_provider.label();
+    let mut foot = row().w_full().gap(8.0).items_center();
+    if taken > 0 {
+        foot = foot.child(small_button(t, "gen-sources-put".to_string(), "Put text in", "Puts what the picked parts of the project say into the prompt, shortened, without AI. Undo takes it back.").on_press(|s: &mut State| s.put_sources()));
+    }
     col().key("gen-writer").role("group").label("Prompt writer").w_full().padding(11.0).gap(8.0).border(2.0, t.line_dim)
         .child(row().w_full().gap(8.0).items_center()
-            .child(text("PROMPT WRITER").font(t.body).color(t.title))
-            .child(el().grow(1.0).min_w(0.0).child(text(format!("by {provider}")).font(t.body).color(t.muted).truncate())))
-        .child(brief)
+            .child(text("WHAT TO SHOW").font(t.body).color(t.title))
+            .child(el().grow(1.0).min_w(0.0).child(text(format!("prompt written by {provider}")).font(t.body).color(t.muted).truncate())))
+        .child(sources)
         .child(refs)
+        .children(note)
+        .child(brief)
+        .child(shots)
         .children(cast_row(s, t, job))
-        .child(row().w_full().child(spacer()).child(ai_button(t, "gen-write", "Write prompt", "Ask the AI provider of Settings to write a prompt for the picked model from the brief and the references. You see what is sent and confirm first; the reply only fills the prompt field.")
+        .child(foot.child(spacer()).child(ai_button(t, "gen-write", "Write prompt", "Ask the AI provider of Settings to write a prompt for the picked model from the brief, what is picked from the project and the references. You see what is sent and confirm first; the reply only fills the prompt field.")
             .on_press(|s: &mut State| s.ask_prompt())))
 }
 
-/// Picture form: the cards the brief or the prompt names. A press switches one off or on.
+/// The picker of what a picture takes from the project: the game's description, blocks, design
+/// documents, tasks and text files, narrowed by words.
+fn sources_dialog(s: &State, t: &Theme) -> El {
+    use crate::app::Source;
+    use crate::find::Ref;
+    const SHOWN: usize = 80;
+    let found = s.source_choices();
+    let mut list = col().key("sources").role("listbox").label("Parts of the project").w_full().gap(2.0);
+    let mut heading = String::new();
+    for source in found.iter().take(SHOWN) {
+        let Some((name, _)) = s.source_name(source) else { continue };
+        let block = match source {
+            Source::Item(Ref::Record(Kind::Block, id)) => s.blocks.iter().find(|b| b.id == *id),
+            _ => None,
+        };
+        let group = match (source, block) {
+            (Source::Game, _) => "OVERVIEW".to_string(),
+            (_, Some(b)) if b.category.trim().is_empty() => "BLOCKS".to_string(),
+            (_, Some(b)) => format!("BLOCKS: {}", b.category.trim().to_uppercase()),
+            (Source::Item(Ref::Document(_)), _) => "DESIGN DOCUMENTS".to_string(),
+            (Source::Item(Ref::File(_)), _) => "TEXT FILES".to_string(),
+            _ => "TASKS".to_string(),
+        };
+        if group != heading {
+            list = list.child(text(group.clone()).font(t.small).color(t.muted).pt(6.0));
+            heading = group;
+        }
+        let on = s.gen_sources.contains(source);
+        let card = block.and_then(|b| s.cards.iter().find(|c| c.id == b.id));
+        let extra = match card {
+            Some(card) if !card.refs.is_empty() => format!("card, {} pic", card.refs.len()),
+            Some(_) => "card".to_string(),
+            None => String::new(),
+        };
+        let pick = source.clone();
+        list = list.child(row().key(format!("source:{name}")).role("option").label(name.clone()).focusable(true).checked(on)
+            .w_full().h(29.0).px(8.0).gap(11.0).items_center().fill(if on { t.selected } else { t.panel }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().size(11.0, 11.0).border(2.0, if on { t.accent_hi } else { t.muted }).fill(if on { t.accent_hi } else { t.accent_hi.alpha(0.0) }))
+            .child(text(name.clone()).font(t.body).color(t.text).w(0.0).grow(1.0).min_w(0.0).truncate())
+            .child(text(extra).font(t.small).color(t.muted))
+            .on_press(move |s: &mut State| s.toggle_source(&pick)));
+    }
+    if found.is_empty() {
+        list = list.child(text("Nothing with a text goes by these words.").key("sources-none").font(t.body).color(t.muted).w_full().wrap_anywhere());
+    }
+    if found.len() > SHOWN {
+        list = list.child(text(format!("{} more: type a word to narrow the list.", found.len() - SHOWN)).font(t.body).color(t.muted));
+    }
+    let search = boxed_input(t, &s.source_query, "source-search", "Narrow the list by words", "search by name, category or kind").autofocus()
+        .on_edit(|s: &mut State| &mut s.source_query);
+    let inner = col().w_full().padding(22.0).gap(11.0)
+        .child(text("From the project").font(t.heading).color(t.title))
+        .child(text("What you tick tells the picture what it is about. Nothing is sent from here: Write prompt shows the whole text before it goes.").font(t.body).color(t.muted).w_full().wrap_anywhere())
+        .child(in_box(t, search).w_full())
+        .child(col().key("sources-scroll").w_full().h((t.window.1 - 330.0).clamp(220.0, 528.0)).scroll(ScrollSpec { stick_bottom: false }).child(list.pr(16.0)).scroll_bar_styled(bars(t, false)))
+        .child(row().w_full().pt(11.0).gap(11.0).items_center()
+            .child(text(format!("{} picked", s.gen_sources.len())).key("sources-count").font(t.body).color(t.muted)).child(spacer())
+            .child(button(t, "prompt-cancel", "Done", true, false).on_press(|s: &mut State| s.prompt_cancel())));
+    let dialog = col().key("prompt").role("dialog").label("From the project").w(704.0).max_w(t.window.0 - 44.0)
+        .modal(false, |s: &mut State| s.prompt_cancel())
+        .child(t.frame_fit(t.focus, t.panel, inner));
+    el().key("prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.bar.alpha(0.8)).center().child(dialog)
+}
+
+/// The cards the form uses, each a switch, and what happens with them.
 fn cast_row(s: &State, t: &Theme, job: &crate::app::GenJob) -> Option<El> {
     let cast = s.gen_cast();
     if cast.is_empty() {
@@ -2869,7 +2979,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
     inner = match &job.stage {
         AiStage::Confirm => inner
             .children(match job.ask.mode {
-                Mode::Edit(picked @ (crate::ai::Edit::Russian | crate::ai::Edit::English)) => Some(row().key("ai-languages").role("radiogroup").label("Translate into").w_full().gap(8.0).items_center()
+                Mode::Edit(picked @ (crate::ai::Edit::Russian | crate::ai::Edit::English)) | Mode::Devlog(picked) => Some(row().key("ai-languages").role("radiogroup").label("Language of the result").w_full().gap(8.0).items_center()
                     .child(el().w(113.0).child(text("Into").font(t.body).color(t.muted)))
                     .children([(crate::ai::Edit::Russian, "Russian"), (crate::ai::Edit::English, "English")].into_iter().map(|(into, label)| button(t, &format!("ai-language:{}", into.id()), label, into == picked, false)
                         .on_press(move |s: &mut State| s.ai_language(into))))),
@@ -2896,6 +3006,7 @@ fn ai_dialog(s: &State, t: &Theme) -> El {
                 Mode::Revise => ("A proposal. Lines marked (AI) say something your text did not. It replaces the editor text; the block changes only on Save, and Undo takes it back.", "Put into editor"),
                 Mode::Tasks => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
                 Mode::Lore => ("An AI check, not a verdict: it can miss contradictions and name ones that are not. Your blocks do not change.", "Save as file"),
+                Mode::Devlog(_) => ("Written by AI from the commit messages. Check it before you publish it: a short message leaves it guessing.", "Save as file"),
                 Mode::Duck => ("AI suggestions. Each line that starts with `-` becomes a task proposal in the Inbox; nothing is a task until you apply it there.", "Send to Inbox"),
                 Mode::Chat => ("", "Close"),
                 Mode::Prompt => ("A prompt written by AI. It only fills the prompt field of the form, where you can edit it; nothing is generated before you press Send there.", "Use as prompt"),
@@ -3589,7 +3700,7 @@ fn timeline_panel(s: &State, t: &Theme) -> El {
         .child(text(foot).key("timeline-foot").font(t.small).color(t.ink_muted).px(16.0).py(8.0).w_full().wrap_anywhere()))
 }
 
-/// The dev log: a card per day with what was done, added, committed and generated.
+/// The dev log: a card per day, week or month with what was done, added, committed and generated.
 fn log_panel(s: &State, t: &Theme) -> El {
     let frame = |inner: El| col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line, t.panel, inner));
     if s.root.is_none() {
@@ -3599,22 +3710,45 @@ fn log_panel(s: &State, t: &Theme) -> El {
         Some(repo) => format!("Commits from {}", repo.display()),
         None => "No git repository in the project folder: the log shows tasks and generated files only.".to_string(),
     };
+    let mut views = row().key("log-views").role("radiogroup").label("What the log shows").gap(4.0);
+    for (id, name, view) in [("days", "Days", crate::app::LogView::Days), ("weeks", "Weeks", crate::app::LogView::Weeks), ("months", "Months", crate::app::LogView::Months), ("commits", "Commits", crate::app::LogView::Commits)] {
+        let on = s.log_view == view;
+        views = views.child(button(t, &format!("log-view:{id}"), name, on, false).checked(on).on_press(move |s: &mut State| s.set_log_view(view)));
+    }
+    if s.log_view == crate::app::LogView::Commits {
+        return frame(commits_panel(s, t, views));
+    }
     let head = row().w_full().gap(11.0).items_center()
-        .child(text(format!("The last {} days. {source}", crate::app::LOG_DAYS)).key("log-source").font(t.small).color(t.muted).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere())
+        .child(views)
+        .child(text(format!("{} {source}", match s.log_view { crate::app::LogView::Weeks => "The last 12 weeks.", crate::app::LogView::Months => "The last 12 months.", _ => "The last 30 days." })).key("log-source").font(t.small).color(t.muted).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere())
         .child(button(t, "log-refresh", "Refresh", false, false).on_press(|s: &mut State| s.refresh_log()));
     let mut days = col().key("log").role("list").label("Days").w_full().gap(16.0);
     if s.log.is_empty() {
-        days = days.child(text("Nothing happened in these days: no task made or done, no commit, no generated file.").key("log-empty").font(t.body).color(t.muted).w_full().wrap_anywhere());
+        days = days.child(text("Nothing happened in this time: no task made or done, no commit, no generated file.").key("log-empty").font(t.body).color(t.muted).w_full().wrap_anywhere());
     }
     for day in &s.log {
         let section = |name: &str, count: usize| text(format!("{name} ({count})")).font(t.small).color(t.ink_muted);
         let mut card = col().key(format!("log-day:{}", day.date)).role("group").label(day.date.clone()).w_full().padding(16.0).gap(8.0).fill(t.paper).border(2.0, t.ink_muted);
-        let date = day.date.clone();
-        card = card.child(row().w_full().gap(11.0).items_center()
-            .child(text(if day.date == s.today { format!("{}  today", day.date) } else { day.date.clone() }).font(t.heading).color(t.ink))
+        let (date, entry) = (day.date.clone(), day.date.clone());
+        let now = match &day.span {
+            Some((from, to)) => (from <= &s.today && &s.today <= to).then_some("so far"),
+            None => (day.date == s.today).then_some("today"),
+        };
+        let what = match s.log_view { crate::app::LogView::Weeks => "week", crate::app::LogView::Months => "month", _ => "day" };
+        // A month can hold very much: the card shows the first lines, the note and the AI get all.
+        let shown = if day.span.is_some() { 12 } else { usize::MAX };
+        let rest = |count: usize| (count > shown).then(|| text(format!("+{} more", count - shown)).font(t.small).color(t.ink_muted));
+        card = card.child(row().w_full().gap(11.0).items_center().flex_wrap()
+            .child(text(format!("{}{}", day.date, now.map(|n| format!("  {n}")).unwrap_or_default())).font(t.heading).color(t.ink))
+            .children(day.span.as_ref().map(|(from, to)| text(format!("{from} to {to}")).font(t.body).color(t.ink_muted)))
             .child(spacer())
-            .child(el().key(format!("log-note:{}", day.date)).role("button").label(if day.note.is_some() { "Open the day's note" } else { "Write the day's note" }).focusable(true)
-                .help("devlog/<date>.md: made from what this day shows, then yours to edit. An existing note is only opened.")
+            .children((!day.commits.is_empty() || !day.done.is_empty()).then(|| el().key(format!("log-ai:{}", day.date)).role("button").label(format!("AI dev log of the {what}")).focusable(true)
+                .help("The AI provider writes an entry for players from the commits and the finished tasks. Shows what is sent and asks first.")
+                .h(27.0).px(8.0).center().border(2.0, t.accent).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text("AI dev log...").font(t.body).color(t.ink))
+                .on_press(move |s: &mut State| s.ask_log_devlog(&entry))))
+            .child(el().key(format!("log-note:{}", day.date)).role("button").label(format!("{} the note of the {what}", if day.note.is_some() { "Open" } else { "Write" })).focusable(true)
+                .help(format!("devlog/{}.md: made from everything of this {what}, then yours to edit. An existing note is only opened.", day.date))
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
                 .child(text(if day.note.is_some() { "Open note" } else { "Write note" }).font(t.body).color(t.ink))
                 .on_press_tx(move |s: &mut State, tx| s.open_log_note(&date, tx))));
@@ -3623,7 +3757,7 @@ fn log_panel(s: &State, t: &Theme) -> El {
                 continue;
             }
             card = card.child(section(name, list.len()));
-            for (number, title, id) in list {
+            for (number, title, id) in list.iter().take(shown) {
                 let open = id.clone();
                 card = card.child(row().key(format!("log-task:{}:{id}", name.to_lowercase())).role("link").label(format!("Open {title}")).focusable(true)
                     .w_full().min_h(22.0).gap(8.0).items_center().hover_fill(t.paper_inset).focus_ring(2.0, 2.0, t.accent_hi)
@@ -3631,12 +3765,14 @@ fn log_panel(s: &State, t: &Theme) -> El {
                     .child(text(title.clone()).font(t.body).color(t.ink).truncate())
                     .on_press_tx(move |s: &mut State, tx| s.go(&crate::find::Ref::Record(Kind::Task, open.clone()), tx)));
             }
+            card = card.children(rest(list.len()));
         }
         if !day.commits.is_empty() {
             card = card.child(section("COMMITS", day.commits.len()));
-            for c in &day.commits {
+            for c in day.commits.iter().take(shown) {
                 card = card.child(commit_line(s, t, c));
             }
+            card = card.children(rest(day.commits.len()));
         }
         if !day.generated.is_empty() {
             card = card.child(section("GENERATED", day.generated.len()));
@@ -3657,6 +3793,91 @@ fn log_panel(s: &State, t: &Theme) -> El {
     }
     frame(col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0).child(head)
         .child(col().key("log-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(days.pr(11.0)).scroll_bar_styled(bars(t, false))))
+}
+
+/// The commits of the repository: the working folder's state, a period, and the commits to
+/// look into and to tick for a dev log.
+fn commits_panel(s: &State, t: &Theme, views: El) -> El {
+    use crate::app::COMMIT_DAYS;
+    let desk = &s.commit_desk;
+    let page = col().w_full().grow(1.0).min_h(0.0).padding(16.0).gap(11.0);
+    let refresh = button(t, "log-refresh", "Refresh", false, false).on_press(|s: &mut State| s.refresh_log());
+    let Some(repo) = &s.repo else {
+        return page.child(row().w_full().gap(11.0).items_center().child(views).child(spacer()).child(refresh))
+            .child(col().w_full().grow(1.0).center().gap(16.0)
+                .child(text("The project folder is not a git repository yet.").key("git-none").font(t.body).color(t.text))
+                .child(el().w_full().max_w(620.0).child(text("Git keeps the history of the project: what changed, when and why. With it the log shows your commits, and a dev log can be made from them.").font(t.body).color(t.muted).w_full().wrap_anywhere()))
+                .child(button(t, "git-init", "Create repository...", true, false).on_press(|s: &mut State| s.ask_git_init())));
+    };
+    let state = match &desk.status {
+        None => "reading the folder".to_string(),
+        Some(status) if status.changes.is_empty() => format!("{}, everything is committed", status.branch),
+        Some(status) => format!("{}, {} not committed yet", status.branch, if status.changes.len() == 1 { "1 file".to_string() } else { format!("{} files", status.changes.len()) }),
+    };
+    let head = row().w_full().gap(11.0).items_center()
+        .child(views)
+        .child(text(format!("{}: {state}", repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).key("git-state").font(t.body).color(t.muted).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(refresh);
+    let all = s.period_commits();
+    let count = desk.picked.len();
+    let mut periods = row().key("commit-periods").role("radiogroup").label("Commits of").gap(4.0);
+    for days in COMMIT_DAYS {
+        let on = desk.days == days;
+        let (id, name) = days.map_or(("all".to_string(), "All".to_string()), |d| (d.to_string(), format!("{d} days")));
+        periods = periods.child(button(t, &format!("commit-days:{id}"), &name, on, false).checked(on).on_press(move |s: &mut State| s.set_commit_days(days)));
+    }
+    let off = |b: El, on: bool| if on { b } else { b.disabled(true).opacity(0.45) };
+    let bar = row().w_full().gap(8.0).items_center().flex_wrap()
+        .child(periods)
+        .child(off(button(t, "commit-all", if count > 0 && count == all.len() { "Select none" } else { "Select all" }, false, false), !all.is_empty()).on_press(|s: &mut State| s.pick_all_commits()))
+        .child(text(if count == 0 { format!("{} commits. Tick some for a dev log.", all.len()) } else { format!("{count} of {} ticked", all.len()) }).key("commit-count").font(t.body).color(t.muted))
+        .child(spacer())
+        .child(off(button(t, "devlog-list", "Dev log as a list", false, false).help("Writes the ticked commits by day into a new file of devlog/ and opens it. No AI."), count > 0).on_press_tx(|s: &mut State, tx| s.devlog_list(tx)))
+        .child(off(button(t, "devlog-ai", "AI dev log...", true, false).help("The AI provider writes an entry for players from the ticked commits. Shows what is sent and asks first."), count > 0).on_press(|s: &mut State| s.ask_devlog()));
+    let mut list = col().key("commits").role("list").label("Commits").w_full().padding(11.0).gap(2.0).fill(t.paper).border(2.0, t.ink_muted);
+    let change = |c: &crate::gitlog::Change| row().w_full().gap(8.0)
+        .child(text(c.what.to_string()).font(t.small).color(t.accent))
+        .child(text(c.path.clone()).font(t.small).color(t.ink).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere());
+    let more = |n: usize| (n > 0).then(|| text(format!("and {n} more")).font(t.small).color(t.ink_muted));
+    if let Some(status) = desk.status.as_ref().filter(|st| !st.changes.is_empty()) {
+        list = list.child(col().key("git-changes").w_full().pb(11.0).gap(2.0)
+            .child(text("NOT COMMITTED YET").font(t.small).color(t.ink_muted))
+            .children(status.changes.iter().take(8).map(change)).children(more(status.changes.len().saturating_sub(8))));
+    }
+    if all.is_empty() {
+        list = list.child(text("No commits in this period.").key("commits-empty").font(t.body).color(t.ink_muted));
+    }
+    let mut day = "";
+    for c in all.iter().take(desk.shown) {
+        if c.day != day {
+            day = &c.day;
+            list = list.child(text(if *day == s.today { format!("{day}  today") } else { day.to_string() }).font(t.body).color(t.ink).pt(6.0).pb(2.0));
+        }
+        let ticked = desk.picked.contains(&c.hash);
+        let (pick, open) = (c.hash.clone(), c.hash.clone());
+        let opened = desk.open.as_ref().filter(|(hash, _)| *hash == c.hash);
+        list = list.child(row().w_full().gap(8.0).items_center()
+            .child(el().key(format!("commit-pick:{}", c.hash)).role("checkbox").label(format!("Tick {}", c.subject)).focusable(true).checked(ticked)
+                .size(16.0, 16.0).center().border(2.0, t.ink).fill(if ticked { t.ink } else { t.paper }).focus_ring(2.0, 2.0, t.accent_hi)
+                .children(ticked.then(|| icon(icons::CHECK, (8.0, 8.0), 1.0, t.paper)))
+                .on_press_tx(move |s: &mut State, tx| { let range = tx.mods().shift; s.pick_commit(&pick, range) }))
+            .child(commit_line(s, t, c).w(0.0).grow(1.0).min_w(0.0).hover_fill(t.paper_inset))
+            .child(el().key(format!("commit-open:{}", c.hash)).role("button").label(if opened.is_some() { "Hide the files" } else { "Show the whole message and the files" }).focusable(true)
+                .h(22.0).px(6.0).center().border(2.0, t.ink_muted).focus_ring(2.0, 2.0, t.accent_hi)
+                .child(text(if opened.is_some() { "Less" } else { "More" }).font(t.small).color(t.ink))
+                .on_press(move |s: &mut State| s.open_commit(&open))));
+        if let Some((_, files)) = opened {
+            list = list.child(col().key("commit-files").w_full().pl(24.0).py(6.0).gap(2.0)
+                .child(text(format!("{}, {} {}", c.author, c.day, c.time)).font(t.small).color(t.ink_muted))
+                .children((!c.body.is_empty()).then(|| text(c.body.clone()).font(t.body).color(t.ink).w_full().wrap_anywhere()))
+                .children(files.iter().take(40).map(change)).children(more(files.len().saturating_sub(40))));
+        }
+    }
+    if all.len() > desk.shown {
+        list = list.child(row().pt(8.0).child(button(t, "commits-more", &format!("More ({} left)", all.len() - desk.shown), false, true).on_press(|s: &mut State| s.commit_desk.shown += crate::app::MEDIA_PAGE)));
+    }
+    page.child(head).child(bar)
+        .child(col().key("commits-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().pr(11.0).child(list)).scroll_bar_styled(bars(t, false)))
 }
 
 /// One commit on paper: its hash, time and first line, and the tasks its message names.
@@ -4018,7 +4239,15 @@ fn record_panel(s: &State, t: &Theme, kind: Kind) -> El {
                 .help("Ask the AI provider for ideas, hypotheses, names or gameplay situations from this block. You pick which and confirm before anything is sent; the reply waits in the Inbox.")
                 .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
                 .child(text("AI generate").font(t.body).color(t.ink))
-                .on_press(|s: &mut State| s.ask_ai(Mode::Generate(crate::ai::Gen::Ideas))));
+                .on_press(|s: &mut State| s.ask_ai(Mode::Generate(crate::ai::Gen::Ideas))))
+            .child({
+                let source = crate::app::Source::Item(crate::find::Ref::Record(Kind::Block, d.id.clone()));
+                el().key("block-picture").role("button").label("Picture from this block").focusable(true)
+                    .help("Opens the picture form in Concepts Only with this block (as saved last) as what the picture shows. Nothing is sent.")
+                    .h(27.0).px(8.0).center().border(2.0, t.ink).focus_ring(2.0, 2.0, t.accent_hi)
+                    .child(text("AI picture").font(t.body).color(t.ink))
+                    .on_press(move |s: &mut State| s.picture_from(source.clone()))
+            });
     }
 
     let mut links = row().key("links").w_full().gap(8.0).items_center().flex_wrap().child(label("Links"));
@@ -4439,7 +4668,12 @@ fn document_panel(s: &State, t: &Theme) -> El {
         .child(dim(has_text, paper_button("document-ai-tasks".to_string(), "AI tasks", "Ask the AI provider which tasks this document calls for. You confirm before anything is sent; the tasks wait in the Inbox."))
             .on_press(|s: &mut State| s.ask_ai(Mode::Tasks)))
         .child(dim(has_text, paper_button("document-ai-generate".to_string(), "AI generate", "Ask the AI provider for ideas, hypotheses, names or gameplay situations from this document. You pick which and confirm before anything is sent; the reply waits in the Inbox."))
-            .on_press(|s: &mut State| s.ask_ai(Mode::Generate(crate::ai::Gen::Ideas))));
+            .on_press(|s: &mut State| s.ask_ai(Mode::Generate(crate::ai::Gen::Ideas))))
+        .child({
+            let source = crate::app::Source::Item(crate::find::Ref::Document(d.id.clone()));
+            dim(has_text, paper_button("document-picture".to_string(), "AI picture", "Opens the picture form in Concepts Only with this document as what the picture shows. Nothing is sent."))
+                .on_press(move |s: &mut State| s.picture_from(source.clone()))
+        });
     let mut meta = col().mx(22.0).py(11.0).gap(11.0).border_sides([0.0, 0.0, 2.0, 0.0], t.ink_muted)
         .child(col().key("sections-scroll").w_full().max_h(185.0).scroll(ScrollSpec { stick_bottom: false }).child(sections).scroll_bar_styled(bars(t, true)))
         .child(tools);

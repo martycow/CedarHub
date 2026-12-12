@@ -109,11 +109,14 @@ pub const BOARD_GRID: f32 = 11.0;
 /// The size of a thing on a board.
 pub const BOARD_ITEM: (f32, f32) = (176.0, 154.0);
 
-/// One day of the dev log.
+/// One day, week or month of the dev log.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Day {
-    /// `YYYY-MM-DD`, local.
+    /// The day (`YYYY-MM-DD`, local), the week (`YYYY-Www`) or the month (`YYYY-MM`). Its note
+    /// goes by this name.
     pub date: String,
+    /// The first and the last day of a week or a month.
+    pub span: Option<(String, String)>,
     /// Tasks marked done and tasks made on the day: (number, title, id).
     pub done: Vec<(i64, String, String)>,
     pub added: Vec<(i64, String, String)>,
@@ -125,9 +128,17 @@ pub struct Day {
 }
 
 impl Day {
+    /// The name with the days it covers.
+    pub fn title(&self) -> String {
+        match &self.span {
+            Some((from, to)) => format!("{} ({from} to {to})", self.date),
+            None => self.date.clone(),
+        }
+    }
+
     /// The day as Markdown: the start of its note.
     pub fn markdown(&self) -> String {
-        let mut out = format!("# Dev log {}\n", self.date);
+        let mut out = format!("# Dev log {}\n", self.title());
         let tasks = |list: &[(i64, String, String)]| list.iter().map(|(n, title, _)| format!("- #{n} {title}\n")).collect::<String>();
         if !self.done.is_empty() {
             out.push_str(&format!("\n## Done\n\n{}", tasks(&self.done)));
@@ -154,8 +165,42 @@ impl Day {
 
 /// The folder the notes of the dev log are written into.
 pub const LOG_DIR: &str = "devlog";
-/// How many days back the dev log looks.
+/// How many days back the dev log looks, and how many when it stands by weeks or by months;
+/// the week or month that day falls into is shown whole.
 pub const LOG_DAYS: i64 = 30;
+pub const LOG_WEEKS_DAYS: i64 = 12 * 7;
+pub const LOG_MONTHS_DAYS: i64 = 365;
+
+/// What the Log tab shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogView {
+    /// A card per day with everything that happened.
+    #[default]
+    Days,
+    /// The same per week (from Monday) and per month.
+    Weeks,
+    Months,
+    /// The commits of the repository, to look through and to make a dev log from.
+    Commits,
+}
+
+/// The Log tab's commits: what is shown, ticked and looked into.
+#[derive(Clone, Debug, Default)]
+pub struct CommitDesk {
+    /// Only commits of the last this many days; `None` for all that were read.
+    pub days: Option<i64>,
+    pub picked: BTreeSet<String>,
+    /// The commit ticked last, where a range picked with Shift starts.
+    anchor: Option<String>,
+    /// The commit that is open, with the files it changed.
+    pub open: Option<(String, Vec<crate::gitlog::Change>)>,
+    pub shown: usize,
+    /// The working folder, read in the background when the tab opens.
+    pub status: Option<crate::gitlog::Status>,
+}
+
+/// The periods the commits are narrowed to.
+pub const COMMIT_DAYS: [Option<i64>; 4] = [Some(7), Some(30), Some(90), None];
 
 /// How the tasks are shown while none is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -443,6 +488,8 @@ pub enum Prompt {
     SaveInto,
     /// The picker of a picture to put into the text of the editor.
     Picture,
+    /// The picker of what the picture form takes from the project.
+    Sources,
     /// The command palette and search of the whole project (Cmd+K).
     Palette,
     /// The graph of the links between texts, tasks, blocks and files.
@@ -451,6 +498,8 @@ pub enum Prompt {
     Swatches,
     /// The rubber duck: an idea said or typed, to be turned into tasks.
     Duck,
+    /// Waits for Create or Cancel before the project folder becomes a git repository.
+    GitInit,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
     Update,
     /// The new project wizard in [`State::wizard`]. Nothing is written before Create.
@@ -716,6 +765,30 @@ pub struct AiJob {
     span: Option<(TextPlace, std::ops::Range<usize>)>,
 }
 
+/// Something the project says that a picture can be made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The description of the game on the Overview tab.
+    Game,
+    /// A design block, a design document, a task or a text file.
+    Item(crate::find::Ref),
+}
+
+/// How much of one source, and of all of them, goes into a prompt-writing request.
+pub const SOURCE_CHARS: usize = 6_000;
+pub const SOURCES_CHARS: usize = 24_000;
+
+/// What the picture picker does with a picked picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PictureUse {
+    /// Puts it into the text of the editor.
+    #[default]
+    Text,
+    Board,
+    /// Takes it as a reference of the picture form, or drops it again.
+    Reference,
+}
+
 /// Where a media generation stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenStage {
@@ -734,9 +807,14 @@ pub struct GenResult {
     pub image: Option<(Image, [u32; 2])>,
 }
 
-/// A reference picture of the prompt writer. Read once; nothing is copied into the project.
+/// A reference picture of the picture form. Read once into memory; nothing is copied into the
+/// project.
 pub struct GenRef {
     pub name: String,
+    /// Where it lies in the project, for one picked there.
+    pub rel: Option<PathBuf>,
+    /// What the form shows of it.
+    pub thumb: Image,
     pub picture: ai::Picture,
     pub bytes: u64,
 }
@@ -766,6 +844,10 @@ pub struct GenJob {
     /// The prompt writer (pictures only): a few words on what is wanted, and reference pictures
     /// held in memory. They go to the AI provider only through its own confirmed request.
     pub brief: TextEdit,
+    /// The kind of picture the writer is asked for, an index into [`crate::generate::SHOTS`].
+    pub shot: usize,
+    /// The reference pictures. The first [`ai::MAX_PICTURES`] go with a prompt-writing request
+    /// the user confirms, all of them go to Leonardo on Send.
     pub refs: Vec<GenRef>,
     /// Cards: the ids of the cards the user switched off for this form, of the cards the last
     /// prompt-writing request described, and of the cards a written prompt already describes;
@@ -793,6 +875,7 @@ impl GenJob {
             let side = |edit: &TextEdit, or: u32| edit.text.trim().parse().unwrap_or(or);
             leonardo.custom = Some((side(&self.width, w), side(&self.height, h)));
         }
+        leonardo.refs = self.refs.iter().map(|r| crate::leonardo::Reference { name: r.name.clone(), data: r.picture.data.clone() }).collect();
         leonardo.fit();
         crate::generate::Request {
             what: self.what,
@@ -1043,8 +1126,11 @@ pub struct State {
     pub board_link: Option<i64>,
     /// What was said to the rubber duck.
     pub duck: TextEdit,
-    /// The picture picker puts its pick on the open board, not into a text.
-    pub picture_for_board: bool,
+    pub picture_use: PictureUse,
+    /// What the picture form takes from the project, kept while CedarHub runs, and the field
+    /// that narrows the list they are picked from.
+    pub gen_sources: Vec<Source>,
+    pub source_query: TextEdit,
     /// The commits of the game's repository as read last, newest first, the repository they
     /// came from, and what reads them (a stand-in in tests).
     pub commits: Vec<crate::gitlog::Commit>,
@@ -1052,6 +1138,9 @@ pub struct State {
     pub git_reader: fn(&Path, Option<&str>) -> Result<Vec<crate::gitlog::Commit>, String>,
     /// The days of the dev log, newest first.
     pub log: Vec<Day>,
+    pub log_view: LogView,
+    pub commit_desk: CommitDesk,
+    git_status: Latest<Result<crate::gitlog::Status, String>>,
     /// Tasks without an open task: the board or the timeline.
     pub task_view: TaskView,
     /// The project's files as read last, for the palette, the search and the `[[...]]` links;
@@ -1353,7 +1442,9 @@ impl State {
             board_note: TextEdit::new(""),
             board_armed: false,
             desk: Default::default(),
-            picture_for_board: false,
+            picture_use: PictureUse::Text,
+            gen_sources: Vec::new(),
+            source_query: TextEdit::new(""),
             board_kind: "mood",
             board_place: TextEdit::new(""),
             board_link: None,
@@ -1362,6 +1453,9 @@ impl State {
             repo: None,
             git_reader: crate::gitlog::read,
             log: Vec::new(),
+            log_view: LogView::default(),
+            commit_desk: CommitDesk { days: Some(30), ..CommitDesk::default() },
+            git_status: Latest::default(),
             task_view: TaskView::Board,
             project: Default::default(),
             wiki: Vec::new(),
@@ -1580,6 +1674,9 @@ impl State {
                 self.preview_want.borrow_mut().clear();
                 self.game_dirs = crate::unity::project_dirs(&root);
                 self.root = Some(root);
+                self.gen_sources.clear();
+                self.git_status.cancel();
+                self.commit_desk = CommitDesk { days: self.commit_desk.days, ..CommitDesk::default() };
                 self.media_view = false;
                 (self.board, self.board_pick, self.desk) = (None, None, Default::default());
                 self.media_return = None;
@@ -3165,15 +3262,8 @@ impl State {
         if self.prompt.is_some() || self.board.is_none() {
             return;
         }
-        self.refresh_media();
-        let Some(root) = self.root.clone() else { return };
-        let mut found: Vec<media::Item> = self.media_folders.iter().filter(|f| f.items > 0)
-            .flat_map(|f| media::items(&root, &f.rel)).filter(|i| i.kind == media::Kind::Image).collect();
-        found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
-        self.pictures = found;
-        self.picture_query = TextEdit::new("");
-        self.picture_shown = PICTURE_PAGE;
-        self.picture_for_board = true;
+        self.list_pictures();
+        self.picture_use = PictureUse::Board;
         self.prompt = Some(Prompt::Picture);
     }
 
@@ -3350,6 +3440,195 @@ impl State {
                 Err(e) => self.error(e),
             }
         }
+        let known: BTreeSet<&str> = self.commits.iter().map(|c| c.hash.as_str()).collect();
+        self.commit_desk.picked.retain(|hash| known.contains(hash.as_str()));
+        if self.commit_desk.open.as_ref().is_some_and(|(hash, _)| !known.contains(hash.as_str())) {
+            self.commit_desk.open = None;
+        }
+    }
+
+    // ── The commits of the Log tab ──────────────────────────────────────────────────────────
+
+    pub fn set_log_view(&mut self, view: LogView) {
+        self.log_view = view;
+        if view != LogView::Commits {
+            self.refresh_log();
+        }
+    }
+
+    /// Shows the commits of the last `days` days. Ticks that are out of sight then go.
+    pub fn set_commit_days(&mut self, days: Option<i64>) {
+        self.commit_desk.days = days;
+        self.commit_desk.shown = MEDIA_PAGE;
+        let seen: BTreeSet<String> = self.period_commits().iter().map(|c| c.hash.clone()).collect();
+        self.commit_desk.picked.retain(|hash| seen.contains(hash));
+    }
+
+    /// The commits of the picked period, newest first.
+    pub fn period_commits(&self) -> Vec<&crate::gitlog::Commit> {
+        let since = self.commit_desk.days.and_then(|days| self.days_ago(days - 1));
+        self.commits.iter().filter(|c| since.as_ref().is_none_or(|since| c.day >= *since)).collect()
+    }
+
+    /// Ticks or unticks a commit; with `range` (Shift) all from the one ticked last to it.
+    pub fn pick_commit(&mut self, hash: &str, range: bool) {
+        let order: Vec<String> = self.period_commits().iter().map(|c| c.hash.clone()).collect();
+        let at = |h: &str| order.iter().position(|o| o == h);
+        let from = self.commit_desk.anchor.as_deref().and_then(at).filter(|_| range);
+        if let (Some(from), Some(to)) = (from, at(hash)) {
+            self.commit_desk.picked.extend(order[from.min(to)..=from.max(to)].iter().cloned());
+        } else if !self.commit_desk.picked.remove(hash) {
+            self.commit_desk.picked.insert(hash.to_string());
+        }
+        self.commit_desk.anchor = Some(hash.to_string());
+    }
+
+    /// Ticks every commit of the period, or none when all are ticked.
+    pub fn pick_all_commits(&mut self) {
+        let all: BTreeSet<String> = self.period_commits().iter().map(|c| c.hash.clone()).collect();
+        self.commit_desk.picked = if self.commit_desk.picked == all { BTreeSet::new() } else { all };
+    }
+
+    /// Opens a commit to its whole message and its files, or closes it again.
+    pub fn open_commit(&mut self, hash: &str) {
+        if self.commit_desk.open.as_ref().is_some_and(|(open, _)| open == hash) {
+            self.commit_desk.open = None;
+            return;
+        }
+        let Some(repo) = self.repo.clone() else { return };
+        match crate::gitlog::files(&repo, &[hash.to_string()]) {
+            Ok(mut files) => self.commit_desk.open = Some((hash.to_string(), files.pop().unwrap_or_default())),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// The ticked commits, newest first.
+    fn picked_commits(&self) -> Vec<&crate::gitlog::Commit> {
+        self.commits.iter().filter(|c| self.commit_desk.picked.contains(&c.hash)).collect()
+    }
+
+    /// The name of a dev log of the ticked commits: the day, or the first and the last one.
+    fn devlog_name(&self) -> Option<String> {
+        let picked = self.picked_commits();
+        let (last, first) = (&picked.first()?.day, &picked.last()?.day);
+        Some(if first == last { format!("{first} dev log") } else { format!("{first} to {last} dev log") })
+    }
+
+    /// Writes `text` as a new file of the dev log folder. A taken name gets a number.
+    fn write_devlog(&mut self, name: &str, text: &str) -> Option<PathBuf> {
+        let root = self.root.clone()?;
+        let dir = Path::new(LOG_DIR);
+        let made = if root.list(dir).is_err() { root.create_dir(Path::new(""), LOG_DIR).map(|_| ()) } else { Ok(()) };
+        let created = made.and_then(|()| {
+            let mut n = 1;
+            loop {
+                let file = if n == 1 { format!("{name}.md") } else { format!("{name} {n}.md") };
+                match root.create_file(dir, &file) {
+                    Err(_) if n < 99 && root.size(&dir.join(&file)).is_some() => n += 1,
+                    other => break other,
+                }
+            }
+        });
+        match created.and_then(|rel| root.write_text(&rel, text).map(|()| rel)) {
+            Ok(rel) => {
+                self.rebuild_rows();
+                Some(rel)
+            }
+            Err(e) => {
+                self.error(e);
+                None
+            }
+        }
+    }
+
+    /// The ticked commits as a Markdown list by day, written into the dev log folder and
+    /// opened. No AI.
+    pub fn devlog_list(&mut self, tx: &mut Tx) {
+        let Some(name) = self.devlog_name() else { return };
+        let picked: Vec<_> = self.picked_commits().into_iter().map(|c| (c, Vec::new())).collect();
+        let text = format!("# Dev log\n\n{}", crate::gitlog::material(&picked));
+        if let Some(rel) = self.write_devlog(&name, &text) {
+            self.go(&crate::find::Ref::File(rel), tx);
+        }
+    }
+
+    /// Opens the confirmation of a dev log written by AI from the ticked commits.
+    pub fn ask_devlog(&mut self) {
+        let Some(name) = self.devlog_name() else { return };
+        let picked = self.picked_commits().into_iter().cloned().collect();
+        self.ask_devlog_of(&name, picked, &[]);
+    }
+
+    /// The same for a day, week or month of the log: its commits and the tasks done in it.
+    pub fn ask_log_devlog(&mut self, date: &str) {
+        let Some(day) = self.log.iter().find(|d| d.date == date).cloned() else { return };
+        self.ask_devlog_of(&format!("{date} dev log"), day.commits, &day.done);
+    }
+
+    fn ask_devlog_of(&mut self, name: &str, picked: Vec<crate::gitlog::Commit>, done: &[(i64, String, String)]) {
+        if self.prompt.is_some() || (picked.is_empty() && done.is_empty()) {
+            return;
+        }
+        let hashes: Vec<String> = picked.iter().map(|c| c.hash.clone()).collect();
+        // A list without files still says what was done.
+        let files = self.repo.as_ref().and_then(|repo| crate::gitlog::files(repo, &hashes).ok()).unwrap_or_default();
+        let material = |with_files: bool| {
+            let list: Vec<_> = picked.iter().enumerate().map(|(i, c)| (c, files.get(i).filter(|_| with_files).cloned().unwrap_or_default())).collect();
+            crate::gitlog::material(&list)
+        };
+        let mut text = String::new();
+        if let Some(root) = &self.root {
+            // The pitch and the genre, when the overview has them.
+            let game = crate::game::load(root);
+            for at in [0, 1] {
+                if let Some(value) = game.values.get(at).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                    text.push_str(&format!("{}: {value}\n", crate::game::FIELDS[at].1));
+                }
+            }
+            if !text.is_empty() {
+                text = format!("# The game\n\n{text}\n");
+            }
+        }
+        if !done.is_empty() {
+            text.push_str(&format!("# Tasks finished\n\n{}\n", done.iter().map(|(_, title, _)| format!("- {title}\n")).collect::<String>()));
+        }
+        if !picked.is_empty() {
+            // The files of a long period may be too much: then the messages go alone.
+            let mut commits = material(true);
+            if (text.len() + commits.len()) as u64 > ai::MAX_CONTEXT_BYTES {
+                commits = material(false);
+            }
+            text.push_str(&format!("# Commits\n\n{commits}"));
+        }
+        if text.len() as u64 > ai::MAX_CONTEXT_BYTES {
+            return self.error(format!("That is more than {} KB of commits. Take a shorter period, or tick fewer of them in Commits.", ai::MAX_CONTEXT_BYTES / 1024));
+        }
+        let mut subject = if picked.len() == 1 { "one commit".to_string() } else { format!("{} commits", picked.len()) };
+        if !done.is_empty() {
+            subject.push_str(&format!(" and {} finished task(s)", done.len()));
+        }
+        let provider = self.settings.ai_provider;
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Devlog(ai::Edit::Russian), text, images: Vec::new() };
+        self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: name.to_string(), span: None });
+        self.prompt = Some(Prompt::Ai);
+    }
+
+    /// Asks before the project folder becomes a git repository.
+    pub fn ask_git_init(&mut self) {
+        if self.prompt.is_none() && self.root.is_some() && self.repo.is_none() {
+            self.prompt = Some(Prompt::GitInit);
+        }
+    }
+
+    pub fn git_init_confirm(&mut self) {
+        let (Some(Prompt::GitInit), Some(root)) = (self.prompt.take(), self.root.clone()) else { return };
+        match crate::gitlog::init(root.path(), &crate::unity::project_dirs(&root)) {
+            Ok(()) => {
+                self.refresh_log();
+                self.notice = Some(Notice::Info("The project folder is a git repository now. Make the first commit in your git client.".to_string()));
+            }
+            Err(e) => self.error(e),
+        }
     }
 
     /// The commits whose message names the task `#number`, newest first.
@@ -3357,45 +3636,80 @@ impl State {
         self.commits.iter().filter(|c| number > 0 && c.tasks.contains(&number)).collect()
     }
 
-    /// Builds the dev log: every day of the last [`LOG_DAYS`] on which a task was made or
-    /// done, a commit was made or a generated file was saved, newest first. Only reads.
+    /// The local date `days` days ago, also for a project that has no database yet.
+    fn days_ago(&self, days: i64) -> Option<String> {
+        self.store.as_ref().and_then(|store| store.date_after(-days).ok())
+            .or_else(|| crate::store::Store::in_memory().ok().and_then(|store| store.date_after(-days).ok()))
+    }
+
+    /// Builds the dev log: every day, week or month of late in which a task was made or done,
+    /// a commit was made or a generated file was saved, newest first. Only reads.
     pub fn refresh_log(&mut self) {
         self.refresh_commits();
+        self.commit_desk.shown = self.commit_desk.shown.max(MEDIA_PAGE);
+        // The last state stays in sight until the new one is read, so the list does not jump.
+        if self.repo.is_none() {
+            self.commit_desk.status = None;
+        }
+        if let Some(repo) = self.repo.clone() {
+            self.git_status.request(repo, |repo| crate::gitlog::status(&repo));
+        }
         self.log.clear();
         let Some(root) = self.root.clone() else { return };
-        let since = self.store.as_ref().and_then(|store| store.date_after(-LOG_DAYS).ok())
-            .or_else(|| crate::store::Store::in_memory().ok().and_then(|store| store.date_after(-LOG_DAYS).ok())).unwrap_or_default();
-        let mut days: Vec<Day> = Vec::new();
-        fn day<'a>(days: &'a mut Vec<Day>, date: &str) -> &'a mut Day {
-            match days.iter().position(|d| d.date == date) {
-                Some(at) => &mut days[at],
-                None => {
-                    days.push(Day { date: date.to_string(), ..Day::default() });
-                    days.last_mut().unwrap()
-                }
-            }
+        if self.today.is_empty() {
+            // A project without a database has no date of its own yet.
+            self.today = self.days_ago(0).unwrap_or_default();
         }
+        let view = self.log_view;
+        let period = move |date: &str| match view {
+            LogView::Weeks => crate::stats::week(date),
+            LogView::Months => crate::stats::month(date),
+            _ => None,
+        };
+        let back = match view {
+            LogView::Weeks => LOG_WEEKS_DAYS,
+            LogView::Months => LOG_MONTHS_DAYS,
+            _ => LOG_DAYS,
+        };
+        let since = self.days_ago(back).map(|day| period(&day).map_or(day, |(_, from, _)| from)).unwrap_or_default();
+        let mut days: Vec<Day> = Vec::new();
+        let day = |days: &mut Vec<Day>, date: &str| -> usize {
+            let (name, span) = period(date).map_or_else(|| (date.to_string(), None), |(name, from, to)| (name, Some((from, to))));
+            days.iter().position(|d| d.date == name).unwrap_or_else(|| {
+                days.push(Day { date: name, span, ..Day::default() });
+                days.len() - 1
+            })
+        };
         if let Some(store) = &self.store {
             for task in &self.tasks {
                 let entry = (task.number, task.title.clone(), task.id.clone());
                 if let Ok(date) = store.local_date(&task.created_at) && date.as_str() >= since.as_str() {
-                    day(&mut days, &date).added.push(entry.clone());
+                    let at = day(&mut days, &date);
+                    days[at].added.push(entry.clone());
                 }
                 if let Some(Ok(date)) = task.done_at.as_deref().filter(|_| task.status == "done").map(|at| store.local_date(at)) && date.as_str() >= since.as_str() {
-                    day(&mut days, &date).done.push(entry);
+                    let at = day(&mut days, &date);
+                    days[at].done.push(entry);
                 }
             }
         }
         for commit in &self.commits {
             if commit.day.as_str() >= since.as_str() {
-                day(&mut days, &commit.day).commits.push(commit.clone());
+                let at = day(&mut days, &commit.day);
+                let mut commit = commit.clone();
+                if days[at].span.is_some() {
+                    // Of a week or a month the day is told too.
+                    commit.time = format!("{} {}", commit.day.get(5..).unwrap_or_default(), commit.time);
+                }
+                days[at].commits.push(commit);
             }
         }
         let mut made = media::items(&root, &self.gen_dir());
         made.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name)));
         for item in made {
             if let Some(date) = crate::store::local_stamp(item.modified).and_then(|stamp| stamp.split(' ').next().map(str::to_string)) && date.as_str() >= since.as_str() {
-                day(&mut days, &date).generated.push(item.rel);
+                let at = day(&mut days, &date);
+                days[at].generated.push(item.rel);
             }
         }
         for d in &mut days {
@@ -3406,8 +3720,8 @@ impl State {
         self.log = days;
     }
 
-    /// The dev log: opens the day's note, `devlog/<date>.md`. A day without one gets it first,
-    /// filled with what the log shows for the day; an existing note is never changed here.
+    /// The dev log: opens the note of a day, week or month, `devlog/<its name>.md`. One without one gets it first,
+    /// filled with what the log shows for it; an existing note is never changed here.
     pub fn open_log_note(&mut self, date: &str, tx: &mut Tx) {
         let (Some(root), Some(day)) = (self.root.clone(), self.log.iter().find(|d| d.date == date).cloned()) else { return };
         let rel = match day.note.clone() {
@@ -5503,6 +5817,13 @@ impl State {
         if self.prompt.is_some() || !self.can_insert_picture() {
             return;
         }
+        self.list_pictures();
+        self.picture_use = PictureUse::Text;
+        self.prompt = Some(Prompt::Picture);
+    }
+
+    /// Reads the project's pictures for the picker, newest first.
+    fn list_pictures(&mut self) {
         // The folder list is the one the gallery keeps.
         self.refresh_media();
         let Some(root) = self.root.clone() else { return };
@@ -5512,8 +5833,6 @@ impl State {
         self.pictures = found;
         self.picture_query = TextEdit::new("");
         self.picture_shown = PICTURE_PAGE;
-        self.picture_for_board = false;
-        self.prompt = Some(Prompt::Picture);
     }
 
     /// The picture picker: the pictures whose path holds every typed word.
@@ -5568,10 +5887,15 @@ impl State {
     }
 
     pub fn insert_picture(&mut self, rel: &Path) {
-        if self.prompt == Some(Prompt::Picture) {
+        let picking = self.prompt == Some(Prompt::Picture);
+        if picking && self.picture_use == PictureUse::Reference {
+            // Several can be picked, so the picker stays.
+            return self.gen_toggle_ref(rel);
+        }
+        if picking {
             self.prompt = None;
         }
-        if std::mem::take(&mut self.picture_for_board) {
+        if std::mem::take(&mut self.picture_use) == PictureUse::Board {
             return self.board_add_picture(rel);
         }
         if !self.can_insert_picture() {
@@ -5602,6 +5926,9 @@ impl State {
     pub fn ask_picture_file(&mut self, tx: &mut Tx) {
         if self.prompt != Some(Prompt::Picture) {
             return;
+        }
+        if self.picture_use == PictureUse::Reference {
+            return self.gen_ask_ref(tx);
         }
         let options = FileDialogOptions { title: "Insert a picture".into(), ..Default::default() };
         tx.open_file(options, |s: &mut State, result, _| match result {
@@ -5718,6 +6045,7 @@ impl State {
         }
         self.blender_reply.set_waker(waker.clone());
         self.preview_done.set_waker(waker.clone());
+        self.git_status.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
         self.unity_tools_reply.set_waker(waker.clone());
@@ -5734,7 +6062,11 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
-        let drawn = self.previews_sync();
+        let mut drawn = self.previews_sync();
+        if let Some(status) = self.git_status.take() {
+            self.commit_desk.status = status.ok();
+            drawn = true;
+        }
         // A clip that plays moves its time display.
         let mut changed = drawn | self.asset.as_ref().and_then(|a| a.kind.player()).is_some_and(|p| matches!(p.state(), PlayerState::Playing | PlayerState::Loading));
         if self.busy_tick.take().is_some() {
@@ -6078,7 +6410,8 @@ impl State {
             // generation form ([`State::ask_prompt`]).
             // The file editor's buttons go through [`State::ask_ai_edit`].
             // The duck has its own dialog ([`State::ask_duck`]).
-            Mode::Chat | Mode::Prompt | Mode::Edit(_) | Mode::Duck => return,
+            // The dev log starts from ticked commits ([`State::ask_devlog`]).
+            Mode::Chat | Mode::Prompt | Mode::Edit(_) | Mode::Duck | Mode::Devlog(_) => return,
             Mode::Tasks | Mode::Generate(_) if self.tab != Tab::Blocks => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
@@ -6161,10 +6494,10 @@ impl State {
         self.prompt = Some(Prompt::Ai);
     }
 
-    /// AI translate, before Send: picks the language. The text to send stays the same.
+    /// AI translate and the AI dev log, before Send: picks the language. The text to send stays the same.
     pub fn ai_language(&mut self, into: ai::Edit) {
-        if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Confirm && matches!(j.ask.mode, Mode::Edit(ai::Edit::Russian | ai::Edit::English))) {
-            job.ask.mode = Mode::Edit(into);
+        if let Some(job) = self.ai_job.as_mut().filter(|j| j.stage == AiStage::Confirm && matches!(j.ask.mode, Mode::Edit(ai::Edit::Russian | ai::Edit::English) | Mode::Devlog(_))) {
+            job.ask.mode = if matches!(job.ask.mode, Mode::Devlog(_)) { Mode::Devlog(into) } else { Mode::Edit(into) };
             job.preview = TextEdit::new(job.ask.preview());
         }
     }
@@ -6338,7 +6671,7 @@ impl State {
             what, prompt, size: 0, seconds: 0, instrumental: true, via, leonardo,
             width: TextEdit::new(""), height: TextEdit::new(""),
             style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
-            brief: TextEdit::new(""), refs: Vec::new(),
+            brief: TextEdit::new(""), shot: 0, refs: Vec::new(),
             cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(), parent: None,
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
@@ -6359,49 +6692,182 @@ impl State {
         }
     }
 
-    /// Prompt writer: shows the file dialog for a reference picture.
-    pub fn gen_ask_ref(&mut self, tx: &mut Tx) {
+    /// Picture form: opens the picker of the project's pictures for its references.
+    pub fn gen_pick_refs(&mut self) {
         if self.prompt.is_some() || self.gen_job.is_none() {
             return;
         }
-        let options = FileDialogOptions {
-            title: "Add a reference picture".into(),
-            directory: self.root.as_ref().map(|r| r.path().to_path_buf()),
-            ..Default::default()
-        };
-        tx.open_file(options, |s: &mut State, result, _| match result {
-            Ok(Some(path)) => s.gen_ref_path(&path),
+        self.list_pictures();
+        self.picture_use = PictureUse::Reference;
+        self.prompt = Some(Prompt::Picture);
+    }
+
+    /// The picture picker, for references: takes the project picture `rel`, or drops it when
+    /// it is taken already.
+    fn gen_toggle_ref(&mut self, rel: &Path) {
+        if let Some(at) = self.gen_job.as_ref().and_then(|j| j.refs.iter().position(|r| r.rel.as_deref() == Some(rel))) {
+            return self.gen_drop_ref(at);
+        }
+        match self.root.as_ref().map(|root| root.file_path(rel)) {
+            Some(Ok(path)) => self.gen_ref_path(&path),
+            Some(Err(e)) => self.error(e),
+            None => {}
+        }
+    }
+
+    /// Picture form: shows the file dialog for reference pictures from anywhere on this
+    /// computer.
+    pub fn gen_ask_ref(&mut self, tx: &mut Tx) {
+        if self.gen_job.is_none() {
+            return;
+        }
+        let options = FileDialogOptions { title: "Add reference pictures".into(), ..Default::default() };
+        tx.open_files(options, |s: &mut State, result, _| match result {
+            Ok(Some(paths)) => paths.iter().for_each(|path| s.gen_ref_path(path)),
             Ok(None) => {}
             Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
         });
     }
 
-    /// Prompt writer: takes the picture at `path` as a reference. The file is only read, into
-    /// memory; it leaves the Mac only with a prompt request the user confirms.
+    /// Picture form: takes the picture at `path` as a reference. The file is only read, into
+    /// memory, and made smaller there when it is too large to be sent. It leaves the Mac with
+    /// a prompt request the user confirms, and to Leonardo on Send.
     pub fn gen_ref_path(&mut self, path: &Path) {
+        use crate::leonardo::MAX_REFS;
         let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
-        if job.refs.len() >= ai::MAX_PICTURES {
-            return self.error(format!("At most {} reference pictures go with one request.", ai::MAX_PICTURES));
+        if job.refs.len() >= MAX_REFS {
+            return self.error(format!("At most {MAX_REFS} reference pictures go with one request."));
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let read = std::fs::metadata(path).map_err(|e| format!("Cannot read {name}: {e}")).and_then(|meta| {
             if !meta.is_file() {
                 return Err(format!("{name} is not a file."));
             }
-            if meta.len() > ai::MAX_PICTURE_BYTES {
-                return Err(format!("{name} is {}; a reference picture can be up to {}.", crate::stats::size(meta.len()), crate::stats::size(ai::MAX_PICTURE_BYTES)));
+            if meta.len() > MAX_IMAGE_BYTES {
+                return Err(format!("{name} is {}; a reference picture can be up to {}.", crate::stats::size(meta.len()), crate::stats::size(MAX_IMAGE_BYTES)));
             }
             std::fs::read(path).map_err(|e| format!("Cannot read {name}: {e}"))
         });
-        let picture = read.and_then(|bytes| ai::Picture::new(&bytes).map(|p| (p, bytes.len() as u64)).ok_or_else(|| format!("{name} is not a PNG, JPEG, WebP or GIF picture.")));
+        let picture = read.and_then(|bytes| {
+            let bytes = if bytes.len() as u64 > ai::MAX_PICTURE_BYTES { ai::smaller(&bytes).map_err(|e| format!("{name}: {e}"))? } else { bytes };
+            let picture = ai::Picture::new(&bytes).ok_or_else(|| format!("{name} is not a PNG, JPEG, WebP or GIF picture."))?;
+            Ok((picture, bytes))
+        });
         match picture {
             Ok((picture, bytes)) => {
-                if let Some(job) = self.gen_job.as_mut() {
-                    job.refs.push(GenRef { name, picture, bytes });
-                }
+                let rel = self.root.as_ref().and_then(|root| root.rel_of(path));
+                let size = bytes.len() as u64;
+                let thumb = self.images.load_scaled(bytes, THUMB, 2.0);
+                self.gen_set(|job| job.refs.push(GenRef { name, rel, thumb, picture, bytes: size }));
             }
             Err(e) => self.error(e),
         }
+    }
+
+    // ── What a picture takes from the project ───────────────────────────────────────────────
+
+    /// Opens the picker of what the picture form takes from the project.
+    pub fn ask_sources(&mut self) {
+        if self.prompt.is_some() || self.gen_job.is_none() {
+            return;
+        }
+        self.refresh_links();
+        self.source_query = TextEdit::new("");
+        self.prompt = Some(Prompt::Sources);
+    }
+
+    /// The name of a source and what it is; `None` when it is gone.
+    pub fn source_name(&self, source: &Source) -> Option<(String, &'static str)> {
+        use crate::find::Ref;
+        Some(match source {
+            Source::Game => ("About the game".to_string(), "overview"),
+            Source::Item(Ref::File(rel)) => (workspace::slashed(rel), "file"),
+            Source::Item(Ref::Document(id)) => (self.documents.iter().find(|d| d.id == *id)?.title.clone(), "design document"),
+            Source::Item(Ref::Record(Kind::Task, id)) => (self.tasks.iter().find(|t| t.id == *id)?.title.clone(), "task"),
+            Source::Item(Ref::Record(_, id)) => (self.blocks.iter().find(|b| b.id == *id)?.title.clone(), "design block"),
+        })
+    }
+
+    /// Everything of the project that has a text and whose name holds the typed words.
+    pub fn source_choices(&self) -> Vec<Source> {
+        use crate::find::Ref;
+        let mut all: Vec<Source> = Vec::new();
+        if self.root.as_ref().is_some_and(|root| !crate::game::load(root).is_empty()) {
+            all.push(Source::Game);
+        }
+        let mut blocks: Vec<&Block> = self.blocks.iter().filter(|b| !b.body_md.trim().is_empty()).collect();
+        blocks.sort_by_key(|b| (b.category.to_lowercase(), b.title.to_lowercase()));
+        all.extend(blocks.iter().map(|b| Source::Item(Ref::Record(Kind::Block, b.id.clone()))));
+        all.extend(self.documents.iter().filter(|d| d.sections > 0).map(|d| Source::Item(Ref::Document(d.id.clone()))));
+        all.extend(self.tasks.iter().filter(|t| t.status != "done" && !t.notes_md.trim().is_empty()).map(|t| Source::Item(Ref::Record(Kind::Task, t.id.clone()))));
+        all.extend(self.project.texts.iter().filter(|(_, text)| !text.trim().is_empty()).map(|(rel, _)| Source::Item(Ref::File(rel.clone()))));
+        let words = crate::find::words(&self.source_query.text);
+        all.retain(|source| words.is_empty() || self.source_name(source).is_some_and(|(name, kind)| {
+            let category = match source {
+                Source::Item(Ref::Record(Kind::Block, id)) => self.blocks.iter().find(|b| b.id == *id).map(|b| b.category.as_str()).unwrap_or_default(),
+                _ => "",
+            };
+            crate::find::in_title(&words, &format!("{name} {kind} {category}"))
+        }));
+        all
+    }
+
+    /// What a source says now, at most [`SOURCE_CHARS`] of it. Only reads.
+    fn source_text(&self, source: &Source) -> Option<String> {
+        use crate::find::Ref;
+        let root = self.root.as_ref()?;
+        let text = match source {
+            Source::Game => crate::game::load(root).text(),
+            Source::Item(Ref::File(rel)) => root.read_text(rel).ok()?,
+            Source::Item(Ref::Document(id)) => {
+                let list = self.store.as_ref()?.sections(id).ok()?;
+                list.iter().map(|s| format!("{}\n{}\n", s.title, s.body_md.trim())).collect::<Vec<_>>().join("\n")
+            }
+            Source::Item(Ref::Record(Kind::Task, id)) => self.tasks.iter().find(|t| t.id == *id)?.notes_md.clone(),
+            Source::Item(Ref::Record(_, id)) => self.blocks.iter().find(|b| b.id == *id)?.body_md.clone(),
+        };
+        Some(text.trim().chars().take(SOURCE_CHARS).collect()).filter(|t: &String| !t.is_empty())
+    }
+
+    pub fn toggle_source(&mut self, source: &Source) {
+        match self.gen_sources.iter().position(|s| s == source) {
+            Some(at) => { self.gen_sources.remove(at); }
+            None => self.gen_sources.push(source.clone()),
+        }
+    }
+
+    /// The picked sources that are not cards: a card goes its own way ([`State::gen_cast`]).
+    fn plain_sources(&self) -> Vec<(String, &'static str, String)> {
+        use crate::find::Ref;
+        self.gen_sources.iter()
+            .filter(|s| !matches!(s, Source::Item(Ref::Record(Kind::Block, id)) if self.cards.iter().any(|c| c.id == *id)))
+            .filter_map(|s| self.source_name(s).zip(self.source_text(s)).map(|((name, kind), text)| (name, kind, text)))
+            .collect()
+    }
+
+    /// Picture form: puts what the picked sources say into the prompt as it is, shortened,
+    /// without AI. An undoable edit. Cards are left out: they go after the prompt on Send.
+    pub fn put_sources(&mut self) {
+        let lines: Vec<String> = self.plain_sources().iter().map(|(name, _, text)| format!("{name}: {}", crate::cards::description(text))).collect();
+        if lines.is_empty() {
+            return self.error("The picked parts of the project have no text to put in (cards go after the prompt on Send by themselves).");
+        }
+        self.gen_set(|job| job.prompt.undo_group(|e| {
+            let start = e.text.trim_end().len();
+            e.set_selection(start, e.text.len());
+            e.insert(&format!("{}{}", if start == 0 { "" } else { "\n" }, lines.join("\n")));
+        }));
+    }
+
+    /// From a block or a design document: opens the picture form with that text picked as
+    /// what the picture is made from. Nothing is sent.
+    pub fn picture_from(&mut self, source: Source) {
+        if self.gen_job.as_ref().is_some_and(|job| matches!(job.stage, GenStage::Waiting | GenStage::Done)) {
+            return self.error("Finish or discard the generation on screen first.");
+        }
+        self.set_tab(Tab::Generate);
+        self.ask_generate(crate::generate::What::Image);
+        self.gen_sources = vec![source];
     }
 
     /// Leonardo: switches between the listed sizes and a size of the user's own, which starts
@@ -6419,61 +6885,13 @@ impl State {
         });
     }
 
-    /// Leonardo: shows the file dialog for a reference picture.
-    pub fn gen_ask_guide(&mut self, tx: &mut Tx) {
-        if self.prompt.is_some() || self.gen_job.is_none() {
-            return;
-        }
-        let options = FileDialogOptions {
-            title: "Add a reference picture for Leonardo".into(),
-            directory: self.root.as_ref().map(|r| r.path().to_path_buf()),
-            ..Default::default()
-        };
-        tx.open_file(options, |s: &mut State, result, _| match result {
-            Ok(Some(path)) => s.gen_guide_path(&path),
-            Ok(None) => {}
-            Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
-        });
-    }
-
-    /// Leonardo: takes the picture at `path` as a reference. The file is only read,
-    /// into memory; it goes to Leonardo with the request when the user presses Send.
-    pub fn gen_guide_path(&mut self, path: &Path) {
-        use crate::leonardo::{MAX_REFS, Reference};
-        let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && j.via == crate::generate::Via::Leonardo && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
-        if job.leonardo.refs.len() >= MAX_REFS {
-            return self.error(format!("At most {MAX_REFS} reference pictures go with one request."));
-        }
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let read = std::fs::metadata(path).map_err(|e| format!("Cannot read {name}: {e}")).and_then(|meta| {
-            if !meta.is_file() {
-                return Err(format!("{name} is not a file."));
-            }
-            if meta.len() > ai::MAX_PICTURE_BYTES {
-                return Err(format!("{name} is {}; a reference picture can be up to {}.", crate::stats::size(meta.len()), crate::stats::size(ai::MAX_PICTURE_BYTES)));
-            }
-            std::fs::read(path).map_err(|e| format!("Cannot read {name}: {e}"))
-        });
-        match read.and_then(|bytes| ai::Picture::new(&bytes).ok_or_else(|| format!("{name} is not a PNG, JPEG, WebP or GIF picture."))) {
-            Ok(picture) => self.gen_set(|job| job.leonardo.refs.push(Reference { name, data: picture.data })),
-            Err(e) => self.error(e),
-        }
-    }
-
-    /// Leonardo: drops a reference picture from the form.
-    pub fn gen_drop_guide(&mut self, index: usize) {
-        self.gen_set(|job| {
-            if index < job.leonardo.refs.len() {
-                job.leonardo.refs.remove(index);
-            }
-        });
-    }
-
-    /// Picture form: the cards its brief or prompt names, each with whether it is switched on.
+    /// Picture form: the cards its brief or prompt names or that are picked as sources, each
+    /// with whether it is switched on.
     pub fn gen_cast(&self) -> Vec<(&crate::cards::Card, bool)> {
         let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image) else { return Vec::new() };
         let text = format!("{}\n{}", job.brief.text, job.prompt.text);
-        crate::cards::named(&self.cards, &text).into_iter().map(|card| (card, !job.cards_off.contains(&card.id))).collect()
+        let picked = |card: &crate::cards::Card| self.gen_sources.contains(&Source::Item(crate::find::Ref::Record(Kind::Block, card.id.clone())));
+        self.cards.iter().filter(|card| card.named_in(&text) || picked(card)).map(|card| (card, !job.cards_off.contains(&card.id))).collect()
     }
 
     /// Picture form: switches a named card off or on again for this form.
@@ -6508,9 +6926,9 @@ impl State {
 
     /// Prompt writer: drops a reference picture from the form.
     pub fn gen_drop_ref(&mut self, index: usize) {
-        if let Some(job) = self.gen_job.as_mut().filter(|j| index < j.refs.len()) {
+        self.gen_set(|job| if index < job.refs.len() {
             job.refs.remove(index);
-        }
+        });
     }
 
     /// Prompt writer: opens the confirmation of an AI request that writes a prompt for the
@@ -6522,32 +6940,55 @@ impl State {
         }
         let Some(job) = self.gen_job.as_ref().filter(|j| j.what == crate::generate::What::Image && matches!(j.stage, GenStage::Edit | GenStage::Failed(_))) else { return };
         let brief = job.brief.text.trim().to_string();
-        if brief.is_empty() && job.refs.is_empty() {
-            return self.error("Write a few words on what you want, or add a reference picture, first.");
+        // The cards the brief names, or that are picked, tell the writer who is meant; the other
+        // picked sources go as material.
+        let cast: Vec<&crate::cards::Card> = self.gen_cast().into_iter().filter(|(_, on)| *on).map(|(card, _)| card).collect();
+        let sources = self.plain_sources();
+        if brief.is_empty() && job.refs.is_empty() && sources.is_empty() && cast.iter().all(|c| c.text.is_empty()) {
+            return self.error("Write a few words on what you want, pick something from the project, or add a reference picture, first.");
+        }
+        let (mut material, mut cut) = (String::new(), false);
+        for (name, kind, text) in &sources {
+            let room = SOURCES_CHARS.saturating_sub(material.chars().count());
+            cut |= text.chars().count() > room || text.chars().count() >= SOURCE_CHARS;
+            if room > 0 {
+                material.push_str(&format!("### {name} ({kind})\n{}\n\n", text.chars().take(room).collect::<String>()));
+            }
+        }
+        if !material.is_empty() {
+            material = format!("From the game's own notes (material: take from it what can be seen in this picture and keep to what it says; leave out rules, numbers and plans{}):\n{material}", if cut { "; long texts are cut short" } else { "" });
         }
         let request = job.request(&self.settings.blender_mcp);
         let target = crate::generate::prompt_target(&request);
         let provider = self.settings.ai_provider;
-        let names = job.refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
+        // A request takes fewer pictures than Leonardo does.
+        let shown = &job.refs[..job.refs.len().min(ai::MAX_PICTURES)];
+        let names = shown.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
         // The claude command reads text only, so the pictures stay here and the dialog says so.
         let sent = provider != Provider::ClaudeCode;
-        let (pictures, subject) = match (job.refs.len(), sent) {
+        let (pictures, mut subject) = match (shown.len(), sent) {
             (0, _) => ("none".to_string(), "the brief for a picture prompt".to_string()),
             (n, true) => (format!("{n} attached ({names})"), format!("the brief and {n} reference picture(s) ({names})")),
             (n, false) => (format!("{n} picked but not attached"), format!("the brief only; the {n} reference picture(s) are not sent, because the claude command takes no pictures")),
         };
-        // The cards the brief names tell the writer who is meant.
-        let cast: Vec<&crate::cards::Card> = self.gen_cast().into_iter().filter(|(_, on)| *on).map(|(card, _)| card).collect();
+        if !sources.is_empty() {
+            subject.push_str(&format!(", with {} text(s) of the project ({})", sources.len(), sources.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
         let asked: Vec<String> = cast.iter().filter(|c| !c.text.is_empty()).map(|c| c.id.clone()).collect();
         let text = format!(
-            "Target model: {}\nHow it reads prompts: {}\nWhat to avoid goes inside the prompt: there is no separate negative prompt\nSettings picked: {}\nReference pictures: {pictures}\n{}{}\nBrief:\n{}\n",
+            "Target model: {}\nHow it reads prompts: {}\nWhat to avoid goes inside the prompt: there is no separate negative prompt\nSettings picked: {}\nKind of picture: {}\nReference pictures: {pictures}\n{}{}\n{material}Brief:\n{}\n",
             target.name, target.how,
             target.settings,
+            crate::generate::SHOTS[job.shot.min(crate::generate::SHOTS.len() - 1)].2,
             style_line(&job.style_text.text),
             crate::cards::writer_lines(&cast),
-            if brief.is_empty() { "(none; work from the reference pictures)" } else { &brief },
+            match (brief.is_empty(), sources.is_empty() && cast.is_empty()) {
+                (false, _) => brief.as_str(),
+                (true, true) => "(none; work from the reference pictures)",
+                (true, false) => "(none; choose one strong picture that shows what the notes and descriptions above are about)",
+            },
         );
-        let images = if sent { job.refs.iter().map(|r| r.picture.clone()).collect() } else { Vec::new() };
+        let images = if sent { shown.iter().map(|r| r.picture.clone()).collect() } else { Vec::new() };
         if let Some(job) = self.gen_job.as_mut() {
             job.cards_asked = asked;
         }
@@ -6866,6 +7307,13 @@ impl State {
             };
             if let Some(e) = failed {
                 self.error(e);
+            }
+            return;
+        }
+        if matches!(job.ask.mode, Mode::Devlog(_)) {
+            let text = format!("<!-- Written by AI ({by}) from commits. Check it before you publish it. -->\n\n{reply}\n");
+            if let Some(rel) = self.write_devlog(&job.target, &text) {
+                self.notice = Some(Notice::Info(format!("Saved to {}", workspace::slashed(&rel))));
             }
             return;
         }
