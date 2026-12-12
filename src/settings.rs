@@ -113,6 +113,9 @@ pub struct Settings {
     pub gen_dir: String,
     /// The size of the gallery's tiles: `s`, `l`, or empty for the middle one.
     pub media_tile: String,
+    /// Boards: the names of pictures and the grid are shown.
+    pub board_names: bool,
+    pub board_grid: bool,
     /// The MCP server (`cedarhub --mcp`) serves its tools. `mcp = "off"` switches it off.
     pub mcp: bool,
     /// Proposals are allowed even when the server was started without
@@ -162,6 +165,8 @@ impl Default for Settings {
             block_folded: String::new(),
             gen_dir: String::new(),
             media_tile: String::new(),
+            board_names: true,
+            board_grid: true,
             mcp: true,
             mcp_proposals: false,
             mcp_off: String::new(),
@@ -245,6 +250,8 @@ impl Settings {
                 }
                 "block_folded" => s.block_folded = value.chars().filter(|c| !c.is_control()).take(4000).collect(),
                 "gen_dir" => s.gen_dir = value.chars().filter(|c| !c.is_control()).take(512).collect(),
+                "board_names" => s.board_names = value != "off",
+                "board_grid" => s.board_grid = value != "off",
                 "media_tile" => s.media_tile = if matches!(value.as_str(), "s" | "l") { value.to_string() } else { String::new() },
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
                 "skin" => s.skin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect(),
@@ -280,7 +287,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -324,6 +331,11 @@ impl Settings {
         }
         if !self.block_folded.is_empty() {
             lines.push(format!("block_folded = {}", quote(&self.block_folded)));
+        }
+        for (key, on) in [("board_names", self.board_names), ("board_grid", self.board_grid)] {
+            if !on {
+                lines.push(format!("{key} = \"off\""));
+            }
         }
         if !self.media_tile.is_empty() {
             lines.push(format!("media_tile = {}", quote(&self.media_tile)));

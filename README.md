@@ -23,7 +23,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks, and a timeline of due dates with milestones. A commit of the game that names `#12` shows in task 12.
 - **Dev log.** What happened on each day: tasks done and made, commits, generated files, and a note of your own.
 - **Blocks and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, and each category has a page of its own. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
-- **Boards.** A free canvas where pictures of the project and short notes are laid out by hand, and world maps: places of the game joined by paths.
+- **Boards.** A free canvas where pictures of the project, texts, notes and simple shapes are laid out by hand, resized, docked to each other, grouped in containers and drawn over with a brush, lines and arrows, with undo and redo; and world maps: places of the game joined by paths.
 - **Concepts Only.** AI pictures (OpenAI Images, Leonardo), sounds and music (ElevenLabs) and 3D models (Blender MCP), for concepts and prototypes, not for the final game. A result is shown first and becomes a file only when you save it. A saved picture can be varied ("like this one, but..."), and the variation names its source.
 - **AI.** OpenAI, Claude, Claude Code or a local model in LM Studio. Every request is shown and confirmed before it is sent, and every reply is reviewed before it changes anything. It can check a design document for contradictions, and turn an idea you dictate or type into task proposals.
 - **MCP server.** An AI client can read the project and, when you allow it, leave proposals that wait in the Inbox for Apply or Reject.
@@ -55,7 +55,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (214 pass, 3 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (219 pass, 3 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |

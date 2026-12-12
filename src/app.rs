@@ -993,7 +993,7 @@ pub struct State {
     pub name_error: Option<String>,
     /// How Delete removes entries: the app uses the Trash, tests delete for good.
     pub delete: Delete,
-    images: ImageCache,
+    pub(crate) images: ImageCache,
     /// Images of the open Markdown document by project path; `None` when one cannot be shown.
     inline: RefCell<HashMap<PathBuf, Option<Image>>>,
     pub tab: Tab,
@@ -1022,6 +1022,8 @@ pub struct State {
     pub board_new: TextEdit,
     pub board_note: TextEdit,
     pub board_armed: bool,
+    /// The tools of the canvas, what is drawn on it and the drag in work.
+    pub desk: crate::board::Desk,
     /// Which boards the tab shows: `mood` (moodboards) or `map` (world maps).
     pub board_kind: &'static str,
     /// A world map: the field a place is named in, and the place a path is being drawn from
@@ -1333,6 +1335,7 @@ impl State {
             board_new: TextEdit::new(""),
             board_note: TextEdit::new(""),
             board_armed: false,
+            desk: Default::default(),
             picture_for_board: false,
             board_kind: "mood",
             board_place: TextEdit::new(""),
@@ -1534,7 +1537,7 @@ impl State {
         }
     }
 
-    fn error(&mut self, e: impl ToString) {
+    pub(crate) fn error(&mut self, e: impl ToString) {
         self.notice = Some(Notice::Error(e.to_string()));
     }
 
@@ -1555,6 +1558,7 @@ impl State {
                 self.game_dirs = crate::unity::project_dirs(&root);
                 self.root = Some(root);
                 self.media_view = false;
+                (self.board, self.board_pick, self.desk) = (None, None, Default::default());
                 self.media_return = None;
                 self.image_peers.clear();
                 (self.media_found, self.media_query) = (None, TextEdit::new(""));
@@ -2656,7 +2660,7 @@ impl State {
     }
 
     /// Runs `f` on the database and shows its error; `None` when there was one.
-    fn db<T>(&mut self, f: impl FnOnce(&Store) -> Result<T, crate::store::StoreError>) -> Option<T> {
+    pub(crate) fn db<T>(&mut self, f: impl FnOnce(&Store) -> Result<T, crate::store::StoreError>) -> Option<T> {
         let done = f(self.store_for_write()?);
         match done {
             Ok(value) => Some(value),
@@ -2782,6 +2786,9 @@ impl State {
         if tab != self.tab && self.media_view && (tab == Tab::Generate || self.tab == Tab::Generate) {
             self.close_asset();
         }
+        if self.tab == Tab::Boards {
+            self.board_text_done();
+        }
         self.tab = tab;
         self.media_return = None;
         if tab == Tab::Overview {
@@ -2808,6 +2815,10 @@ impl State {
             self.refresh_log();
         }
         if tab == Tab::Boards {
+            // Files may have changed since the boards were looked at.
+            self.desk.pictures.borrow_mut().clear();
+            self.desk.ratios.borrow_mut().clear();
+            self.desk.history.outside = true;
             self.reload_records();
             self.refresh_boards();
         }
@@ -2896,6 +2907,7 @@ impl State {
             self.board_pick = None;
         }
         let open = self.board.clone();
+        self.desk.lines = self.store.as_ref().zip(open.as_ref()).and_then(|(store, id)| store.board_lines(id).ok()).unwrap_or_default();
         (self.board_items, self.board_edges) = match (&self.store, open) {
             (Some(store), Some(id)) => (store.board_items(&id).unwrap_or_default(), store.board_edges(&id).unwrap_or_default()),
             _ => Default::default(),
@@ -2903,6 +2915,12 @@ impl State {
         if self.board_pick.is_some_and(|id| !self.board_items.iter().any(|i| i.id == id)) {
             self.board_pick = None;
         }
+        let here: BTreeSet<i64> = self.board_items.iter().map(|i| i.id).collect();
+        self.desk.also.retain(|id| here.contains(id));
+        if self.desk.text.as_ref().is_some_and(|(id, _)| !here.contains(id)) {
+            self.desk.text = None;
+        }
+        self.board_remember();
     }
 
     /// Makes a board named by what is typed, and opens it.
@@ -2914,14 +2932,16 @@ impl State {
         let kind = self.board_kind;
         if let Some(id) = self.db(|store| store.add_board(kind, &title)) {
             self.board_new = TextEdit::new("");
+            self.board_pick_only(None);
             self.board = Some(id);
-            self.board_pick = None;
             self.refresh_boards();
         }
     }
 
     pub fn open_board(&mut self, id: &str) {
-        (self.board, self.board_pick, self.board_armed, self.board_link) = (Some(id.to_string()), None, false, None);
+        self.board_pick_only(None);
+        self.desk.title = None;
+        (self.board, self.board_armed, self.board_link) = (Some(id.to_string()), false, None);
         self.refresh_boards();
     }
 
@@ -2933,6 +2953,7 @@ impl State {
             return;
         }
         self.board_armed = false;
+        self.desk.title = None;
         self.db(|store| store.delete_board(&id));
         self.board = None;
         self.refresh_boards();
@@ -2940,11 +2961,15 @@ impl State {
 
     /// Where the next new thing lands on the open board: a free place on a loose grid, so new
     /// things do not pile up on one spot.
-    fn board_free_place(&self) -> (f64, f64) {
+    pub(crate) fn board_free_place(&self) -> (f64, f64) {
         let (w, h) = (BOARD_ITEM.0 as f64 + 22.0, BOARD_ITEM.1 as f64 + 22.0);
         for n in 0..crate::store::MAX_BOARD_ITEMS {
             let (x, y) = (22.0 + (n % 6) as f64 * w, 22.0 + (n / 6) as f64 * h);
-            if !self.board_items.iter().any(|i| (i.x - x).abs() < w - 22.0 && (i.y - y).abs() < h - 22.0) {
+            let taken = |i: &crate::store::BoardItem| {
+                let [left, top, wide, high] = self.board_rect(i).map(f64::from);
+                left < x + w - 22.0 && left + wide > x && top < y + h - 22.0 && top + high > y
+            };
+            if !self.board_items.iter().any(taken) {
                 return (x, y);
             }
         }
@@ -2961,7 +2986,7 @@ impl State {
         if let Some(id) = self.db(|store| store.add_board_item(&board, "note", "", &text, x, y)) {
             self.board_note = TextEdit::new("");
             self.refresh_boards();
-            self.board_pick = Some(id);
+            self.board_pick_only(Some(id));
         }
     }
 
@@ -2989,7 +3014,7 @@ impl State {
         let target = workspace::slashed(rel);
         if let Some(id) = self.db(|store| store.add_board_item(&board, "image", &target, "", x, y)) {
             self.refresh_boards();
-            self.board_pick = Some(id);
+            self.board_pick_only(Some(id));
         }
     }
 
@@ -3004,13 +3029,16 @@ impl State {
             }
             return;
         }
-        self.board_pick = if self.board_pick == Some(id) { None } else { Some(id) };
+        let again = self.board_pick == Some(id) && self.desk.also.is_empty();
+        self.board_pick_only((!again).then_some(id));
     }
 
     /// Shows moodboards (`mood`) or world maps (`map`).
     pub fn set_board_kind(&mut self, kind: &'static str) {
         if self.board_kind != kind {
-            (self.board_kind, self.board, self.board_pick, self.board_link, self.board_armed) = (kind, None, None, None, false);
+            self.board_pick_only(None);
+            self.desk.title = None;
+            (self.board_kind, self.board, self.board_link, self.board_armed) = (kind, None, None, false);
             if kind == "map" {
                 self.reload_records();
             }
@@ -3038,7 +3066,7 @@ impl State {
         let (x, y) = self.board_free_place();
         if let Some(item) = self.db(|store| store.add_board_item(&board, "block", id, "", x, y)) {
             self.refresh_boards();
-            self.board_pick = Some(item);
+            self.board_pick_only(Some(item));
         }
     }
 
@@ -3095,24 +3123,49 @@ impl State {
     /// Moves a thing of the board so that its top left corner is at (`x`, `y`), on the grid
     /// and inside the canvas. Written at once.
     pub fn board_move(&mut self, id: i64, x: f32, y: f32) {
-        let snap = |v: f32, max: f32| ((v / BOARD_GRID).round() * BOARD_GRID).clamp(0.0, max) as f64;
-        let (x, y) = (snap(x, BOARD_SIZE.0 - BOARD_ITEM.0), snap(y, BOARD_SIZE.1 - BOARD_ITEM.1));
-        self.db(|store| store.move_board_item(id, x, y));
-        self.refresh_boards();
+        let Some([_, _, w, h]) = self.board_item(id).map(|i| self.board_rect(i)) else { return };
+        let ([x, y], _) = crate::board::dock([x, y, w, h], &[]);
+        if let Some(item) = self.board_items.iter_mut().find(|i| i.id == id) {
+            (item.x, item.y) = (x as f64, y as f64);
+        }
+        self.board_store(&[id]);
     }
 
-    /// Moves the picked thing by a number of grid steps.
+    /// Moves the picked things by a number of grid steps, together; the edge of the canvas
+    /// stops them all.
     pub fn board_nudge(&mut self, dx: f32, dy: f32) {
-        let Some(item) = self.board_pick.and_then(|id| self.board_items.iter().find(|i| i.id == id)) else { return };
-        let (id, x, y) = (item.id, item.x as f32 + dx * BOARD_GRID * 2.0, item.y as f32 + dy * BOARD_GRID * 2.0);
-        self.board_move(id, x, y);
+        let ids = self.board_moving();
+        let rects: Vec<[f32; 4]> = ids.iter().filter_map(|id| self.board_item(*id)).map(|i| self.board_rect(i)).collect();
+        let (dx, dy) = (dx * BOARD_GRID * 2.0, dy * BOARD_GRID * 2.0);
+        if rects.iter().any(|r| r[0] + dx < 0.0 || r[1] + dy < 0.0 || r[0] + r[2] + dx > BOARD_SIZE.0 || r[1] + r[3] + dy > BOARD_SIZE.1) {
+            return;
+        }
+        for item in self.board_items.iter_mut().filter(|i| ids.contains(&i.id)) {
+            (item.x, item.y) = (item.x + dx as f64, item.y + dy as f64);
+        }
+        self.board_store(&ids);
     }
 
-    /// Takes the picked thing off the board. The file it showed stays.
+    /// Takes the picked things off the board. The files they showed stay.
     pub fn board_remove(&mut self) {
-        let Some(id) = self.board_pick.take() else { return };
-        self.db(|store| store.delete_board_item(id));
+        self.desk.text = None;
+        for id in self.board_picks() {
+            self.db(|store| store.delete_board_item(id));
+        }
+        self.board_pick_only(None);
         self.refresh_boards();
+    }
+
+    /// Shows or hides the names of the pictures on boards.
+    pub fn toggle_board_names(&mut self) {
+        self.settings.board_names = !self.settings.board_names;
+        self.persist_settings();
+    }
+
+    /// Shows or hides the grid of boards. Things stand on it either way.
+    pub fn toggle_board_grid(&mut self) {
+        self.settings.board_grid = !self.settings.board_grid;
+        self.persist_settings();
     }
 
     // ── Commits, the dev log and the timeline ───────────────────────────────────────────────

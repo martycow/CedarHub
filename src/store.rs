@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 13;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 10] = ["
+const MIGRATIONS: [&str; 12] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -250,6 +250,32 @@ CREATE TABLE category_page (
     body_md    TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+", "
+-- Version 12: a thing on a board has a size of its own (0: the usual one) and a colour, and a
+-- board keeps what is drawn on it: brush strokes ('pen'), lines ('line') and arrows ('arrow').
+-- The points are 'x,y x,y ...' in points of the canvas; an end tied to a thing follows it.
+ALTER TABLE board_item ADD COLUMN w REAL NOT NULL DEFAULT 0;
+ALTER TABLE board_item ADD COLUMN h REAL NOT NULL DEFAULT 0;
+ALTER TABLE board_item ADD COLUMN color INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE board_line (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_id TEXT NOT NULL REFERENCES board (id) ON DELETE CASCADE,
+    kind     TEXT NOT NULL,
+    points   TEXT NOT NULL,
+    color    INTEGER NOT NULL DEFAULT 0,
+    width    REAL NOT NULL,
+    a        INTEGER REFERENCES board_item (id) ON DELETE CASCADE,
+    b        INTEGER REFERENCES board_item (id) ON DELETE CASCADE
+);
+CREATE INDEX board_line_by_board ON board_line (board_id);
+", "
+-- Version 13: how the text of a thing on a board is set: its size (0 to 3), its side (0 left,
+-- 1 middle, 2 right), the look of what holds it (0 filled, 1 a frame, 2 nothing) and its colour
+-- (0: what reads on the fill).
+ALTER TABLE board_item ADD COLUMN text_size INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE board_item ADD COLUMN align INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE board_item ADD COLUMN look INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE board_item ADD COLUMN ink INTEGER NOT NULL DEFAULT 0;
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -429,15 +455,53 @@ pub struct Board {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardItem {
     pub id: i64,
-    /// `image` (`target` is a file path), `note` (`body` is its text) or `block` (`target` is
-    /// a block id).
+    /// `image` (`target` is a file path), `note` or `text` (`body` is the text; a `text` is
+    /// typed on the canvas), `shape` (`target` is which one, `body` the text in it),
+    /// `container` (an area under the other things; `body` is its subtitle or empty) or `block`
+    /// (`target` is a block id).
     pub kind: String,
     pub target: String,
     pub body: String,
     pub x: f64,
     pub y: f64,
+    /// The size in points; 0 for the usual size of its kind.
+    pub w: f64,
+    pub h: f64,
+    /// 0 for the plain look, else one of the colours things are drawn in.
+    pub color: i64,
+    /// The size of its text: 0 (small) to 3 (the largest).
+    pub text_size: i64,
+    /// 0 left, 1 middle, 2 right.
+    pub align: i64,
+    /// 0 filled, 1 a frame, 2 neither.
+    pub look: i64,
+    /// The colour of its text: 0 for what reads on the fill, else a colour's number plus one.
+    pub ink: i64,
 }
 
+/// Something drawn on a board: a brush stroke (`pen`), a `line` or an `arrow` (from the first
+/// point to the last).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardLine {
+    pub id: i64,
+    pub kind: String,
+    pub points: Vec<[f32; 2]>,
+    pub color: i64,
+    pub width: f64,
+    /// The things its ends are tied to.
+    pub a: Option<i64>,
+    pub b: Option<i64>,
+}
+
+fn points_text(points: &[[f32; 2]]) -> String {
+    points.iter().map(|[x, y]| format!("{x:.1},{y:.1}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The most strokes, lines and arrows one board holds, and the most points of one.
+pub const MAX_BOARD_LINES: i64 = 1000;
+pub const MAX_LINE_POINTS: usize = 2000;
+/// The longest text typed on the canvas of a board, in characters.
+pub const MAX_BOARD_TEXT: usize = 2000;
 /// The longest note of a board, in characters.
 pub const MAX_BOARD_NOTE: usize = 400;
 /// The most items one board holds.
@@ -1417,15 +1481,15 @@ impl Store {
     }
 
     pub fn board_items(&self, board: &str) -> Result<Vec<BoardItem>> {
-        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y FROM board_item WHERE board_id = ?1 ORDER BY id")?;
-        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)? }))?;
+        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y, w, h, color, text_size, align, look, ink FROM board_item WHERE board_id = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)?, w: r.get(6)?, h: r.get(7)?, color: r.get(8)?, text_size: r.get(9)?, align: r.get(10)?, look: r.get(11)?, ink: r.get(12)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Puts a picture (`image`, target a file path), a note (`note`, body its text) or a block
     /// (`block`, target its id) on a board.
     pub fn add_board_item(&self, board: &str, kind: &str, target: &str, body: &str, x: f64, y: f64) -> Result<i64> {
-        one_of(kind, &[("image", ""), ("note", ""), ("block", "")])?;
+        one_of(kind, &[("image", ""), ("note", ""), ("text", ""), ("shape", ""), ("container", ""), ("block", "")])?;
         if body.chars().count() > MAX_BOARD_NOTE {
             return Err(StoreError::Invalid(format!("A note is up to {MAX_BOARD_NOTE} characters")));
         }
@@ -1437,8 +1501,63 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn move_board_item(&self, id: i64, x: f64, y: f64) -> Result<()> {
-        self.conn.execute("UPDATE board_item SET x = ?2, y = ?3 WHERE id = ?1", params![id, x, y])?;
+    /// Writes the place, size, colour and text of things on a board, all or none.
+    pub fn save_board_items(&self, items: &[BoardItem]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for i in items {
+            let body: String = i.body.chars().take(MAX_BOARD_TEXT).collect();
+            tx.execute("UPDATE board_item SET x = ?2, y = ?3, w = ?4, h = ?5, color = ?6, body = ?7, text_size = ?8, align = ?9, look = ?10, ink = ?11 WHERE id = ?1", params![i.id, i.x, i.y, i.w, i.h, i.color, body, i.text_size, i.align, i.look, i.ink])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Puts a board back to what it held before: exactly these things, lines and paths, under
+    /// the ids they had.
+    pub fn restore_board(&self, board: &str, items: &[BoardItem], lines: &[BoardLine], edges: &[(i64, i64)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        // The lines and paths of the things go with them.
+        tx.execute("DELETE FROM board_line WHERE board_id = ?1", params![board])?;
+        tx.execute("DELETE FROM board_item WHERE board_id = ?1", params![board])?;
+        for i in items {
+            tx.execute("INSERT INTO board_item (id, board_id, kind, target, body, x, y, w, h, color, text_size, align, look, ink) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", params![i.id, board, i.kind, i.target, i.body, i.x, i.y, i.w, i.h, i.color, i.text_size, i.align, i.look, i.ink])?;
+        }
+        for l in lines {
+            tx.execute("INSERT INTO board_line (id, board_id, kind, points, color, width, a, b) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![l.id, board, l.kind, points_text(&l.points), l.color, l.width, l.a, l.b])?;
+        }
+        for (a, b) in edges {
+            tx.execute("INSERT INTO board_edge (a, b) VALUES (?1, ?2)", params![a, b])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What is drawn on a board, oldest first.
+    pub fn board_lines(&self, board: &str) -> Result<Vec<BoardLine>> {
+        let mut q = self.conn.prepare("SELECT id, kind, points, color, width, a, b FROM board_line WHERE board_id = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![board], |r| {
+            let points: String = r.get(2)?;
+            let points = points.split(' ').filter_map(|p| p.split_once(',')).filter_map(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?])).collect();
+            Ok(BoardLine { id: r.get(0)?, kind: r.get(1)?, points, color: r.get(3)?, width: r.get(4)?, a: r.get(5)?, b: r.get(6)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keeps a stroke, line or arrow on a board; its `id` is given here.
+    pub fn add_board_line(&self, board: &str, line: &BoardLine) -> Result<i64> {
+        if line.points.len() < 2 || line.points.len() > MAX_LINE_POINTS {
+            return Err(StoreError::Invalid(format!("A line has 2 to {MAX_LINE_POINTS} points")));
+        }
+        let count: i64 = self.conn.query_row("SELECT count(*) FROM board_line WHERE board_id = ?1", params![board], |r| r.get(0))?;
+        if count >= MAX_BOARD_LINES {
+            return Err(StoreError::Invalid(format!("A board holds up to {MAX_BOARD_LINES} strokes and lines")));
+        }
+        self.conn.execute("INSERT INTO board_line (board_id, kind, points, color, width, a, b) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![board, line.kind, points_text(&line.points), line.color, line.width, line.a, line.b])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_board_line(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM board_line WHERE id = ?1", params![id])?;
         Ok(())
     }
 

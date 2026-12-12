@@ -4118,7 +4118,8 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     f.rt.pointer_up(to.0, to.1);
     f.rt.frame(0.0);
     let note = f.rt.state.board_items.iter().find(|i| i.id == items[0].id).cloned().unwrap();
-    assert_eq!((note.x, note.y), (407.0, 275.0), "the middle of the note lands under the pointer, on the grid");
+    let (dx, dy) = (to.0 - a.0, to.1 - a.1);
+    assert!((note.x - items[0].x - dx as f64).abs() <= 9.0 && (note.y - items[0].y - dy as f64).abs() <= 9.0, "the note goes as far as the hand, to the grid or to a neighbour's edge");
     // A renamed picture stays on the board; a removed thing only leaves the board.
     let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
     store.rename_path(Path::new("art/b gate.png"), Path::new("art/gate.png")).unwrap();
@@ -4136,6 +4137,311 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     assert_eq!(f.rt.state.boards.len(), 1);
     f.click("board-delete");
     assert!(f.rt.state.boards.is_empty() && f.rt.find("board-empty").is_some());
+}
+
+#[test]
+fn a_board_resizes_docks_draws_and_holds_texts() {
+    let mut f = fixture();
+    // A grey 24-bit BMP of a size.
+    let bmp = |w: u32, h: u32| {
+        let data = (w * 3).div_ceil(4) * 4 * h;
+        let mut out = b"BM".to_vec();
+        for n in [54 + data, 0, 54, 40, w, h, 1 | 24 << 16, 0, data, 2835, 2835, 0, 0] {
+            out.extend(n.to_le_bytes());
+        }
+        out.resize((54 + data) as usize, 120);
+        out
+    };
+    fs::write(f.root().join("art/wide.bmp"), bmp(80, 40)).unwrap();
+    fs::write(f.root().join("art/tall.bmp"), bmp(40, 80)).unwrap();
+    f.click("tab:Boards");
+    f.click("board-new");
+    f.enter("Wall");
+    f.click("board-add");
+    for name in ["art/wide.bmp", "art/tall.bmp"] {
+        f.click("board-picture");
+        f.click(&path_key("picture", Path::new(name)));
+    }
+    let [wide, tall] = f.rt.state.board_items.iter().map(|i| i.id).collect::<Vec<_>>()[..] else { panic!("two pictures") };
+    let rect = |f: &Fixture, id: i64| f.rt.state.board_rect(f.rt.state.board_item(id).unwrap());
+    assert_eq!((rect(&f, wide)[2], rect(&f, wide)[3], rect(&f, tall)[3]), (176.0, 88.0, 352.0), "a picture stands in its own shape");
+    // A drag from one place to another, with a few stops.
+    let drag = |f: &mut Fixture, a: (f32, f32), b: (f32, f32)| {
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.pointer_down(a.0, a.1);
+        for k in 1..=4 {
+            f.rt.pointer_move(a.0 + (b.0 - a.0) * k as f32 / 4.0, a.1 + (b.1 - a.1) * k as f32 / 4.0);
+            f.rt.frame(0.0);
+        }
+        f.rt.pointer_up(b.0, b.1);
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+    };
+    let place = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let center = |r: [f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+
+    // The corner of the one picked thing resizes it; the shape stays, and so it does in the database.
+    f.click(&format!("board-item:{wide}"));
+    assert_eq!(f.rt.state.board_picks(), [wide]);
+    let corner = center(place(&f, "board-corner"));
+    // The other picture stands 22 points to the right: the edge docks to it.
+    drag(&mut f, corner, (corner.0 + 20.0, corner.1 + 4.0));
+    assert_eq!(f.rt.state.board_picks(), [wide], "the picked thing stays picked");
+    let r = rect(&f, wide);
+    assert_eq!((r[0] + r[2], r[2] / r[3]), (rect(&f, tall)[0], 2.0));
+    f.click("board-size:less");
+    assert!(rect(&f, wide)[2] < r[2]);
+
+    // A moved thing docks to the edge of its neighbour.
+    let (t, to) = (center(place(&f, &format!("board-item:{tall}"))), rect(&f, wide));
+    let gap = to[0] + to[2] - rect(&f, tall)[0];
+    drag(&mut f, t, (t.0 + gap + 5.0, t.1 + 4.0));
+    assert_eq!(rect(&f, tall)[..2], [to[0] + to[2], to[1]]);
+    assert!(f.rt.state.desk.hand.is_none() && f.rt.state.desk.guides == (None, None));
+
+    // A rectangle on the empty canvas picks both; a drag of one moves both, and Row docks them.
+    let canvas = place(&f, "board-canvas");
+    let on = |x: f32, y: f32| (canvas[0] + x, canvas[1] + y);
+    drag(&mut f, on(5.0, 400.0), on(500.0, 30.0));
+    assert_eq!(f.rt.state.board_picks().len(), 2);
+    let before = [rect(&f, wide), rect(&f, tall)];
+    let w = center(place(&f, &format!("board-item:{wide}")));
+    drag(&mut f, w, (w.0 + 110.0, w.1 + 44.0));
+    let after = [rect(&f, wide), rect(&f, tall)];
+    assert!(after[0][0] > before[0][0] && after[0][0] - before[0][0] == after[1][0] - before[1][0] && after[0][1] - before[0][1] == after[1][1] - before[1][1]);
+    assert_eq!(f.rt.state.board_picks().len(), 2);
+    f.click("board-row");
+    let (a, b) = (rect(&f, wide), rect(&f, tall));
+    assert_eq!((a[1], a[3]), (b[1], b[3]));
+    assert!((a[0] + a[2] - b[0]).abs() < 0.01 && (b[2] / b[3] - 0.5).abs() < 0.01);
+    // Join ties an arrow to both; the same again removes it.
+    f.click("board-join");
+    assert_eq!(f.rt.state.desk.lines.iter().map(|l| (l.kind.as_str(), l.a.is_some(), l.b.is_some())).collect::<Vec<_>>(), [("arrow", true, true)]);
+    f.click("board-join");
+    assert!(f.rt.state.desk.lines.is_empty());
+
+    // Names and the grid are switched off, and the choice is kept.
+    assert!(f.rt.find(&format!("board-name:{wide}")).is_some());
+    f.click("board-names");
+    f.click("board-grid");
+    assert!(f.rt.find(&format!("board-name:{wide}")).is_none());
+    let kept = fs::read_to_string(f.settings()).unwrap();
+    assert!(kept.contains("board_names = \"off\"") && kept.contains("board_grid = \"off\""));
+
+    // A text is typed on the canvas and written as it is typed; an empty one goes.
+    f.click("board-text");
+    assert_eq!(f.error(), None);
+    assert!(f.rt.find("board-typing").is_some());
+    f.enter("Cold light, \nwarm lamp");
+    let text = f.rt.state.board_pick.unwrap();
+    f.click("board-color:2");
+    f.click("board-tool:Brush");
+    let item = f.rt.state.board_item(text).unwrap();
+    assert_eq!((item.kind.as_str(), item.body.as_str(), item.color), ("text", "Cold light, \nwarm lamp", 2));
+    f.click("board-text");
+    f.click("board-tool:Brush");
+    assert_eq!(f.rt.state.board_items.len(), 3);
+
+    // The brush draws over the things and moves nothing; the arrow follows the thing it starts on.
+    let before = f.rt.state.board_items.clone();
+    let w = center(place(&f, &format!("board-item:{wide}")));
+    drag(&mut f, w, (w.0 + 60.0, w.1 + 90.0));
+    assert_eq!(f.rt.state.board_items, before);
+    f.click("board-width:L");
+    f.click("board-tool:Arrow");
+    let free = on(60.0, 420.0);
+    drag(&mut f, w, free);
+    let lines = f.rt.state.desk.lines.clone();
+    assert_eq!(lines.iter().map(|l| (l.kind.as_str(), l.color, l.width, l.a, l.b)).collect::<Vec<_>>(), [("pen", 2, 4.0, None, None), ("arrow", 2, 11.0, Some(wide), None)]);
+    let route = f.rt.state.board_route(&lines[1]);
+    f.click("board-tool:Move");
+    f.click(&format!("board-item:{wide}"));
+    f.click("board-move:right");
+    assert_ne!(f.rt.state.board_route(&lines[1])[0], route[0]);
+    assert_eq!(f.rt.state.board_route(&lines[1])[1], route[1]);
+    // The eraser takes a line away, and only a line.
+    f.click("board-tool:Eraser");
+    let end = f.rt.state.board_route(&lines[1])[1];
+    drag(&mut f, on(end[0] - 40.0, end[1]), on(end[0] + 10.0, end[1]));
+    assert_eq!(f.rt.state.desk.lines.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["pen"]);
+    assert_eq!(f.rt.state.board_items.len(), 3);
+    // All of it is read again as it was left.
+    let (items, lines) = (f.rt.state.board_items.clone(), f.rt.state.desk.lines.clone());
+    f.click("tab:Tasks");
+    f.click("tab:Boards");
+    assert_eq!((&f.rt.state.board_items, &f.rt.state.desk.lines), (&items, &lines));
+    assert_eq!(f.error(), None);
+}
+
+#[test]
+fn a_board_undoes_holds_shapes_and_containers_and_takes_another_name() {
+    let mut f = fixture();
+    fs::write(f.root().join("art/gate.png"), TINY_PNG).unwrap();
+    f.click("tab:Boards");
+    f.click("board-new");
+    f.enter("Wall");
+    f.click("board-add");
+    let place = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let center = |r: [f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    let rect = |f: &Fixture, id: i64| f.rt.state.board_rect(f.rt.state.board_item(id).unwrap());
+    let drag = |f: &mut Fixture, a: (f32, f32), b: (f32, f32)| {
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.pointer_down(a.0, a.1);
+        for k in 1..=4 {
+            f.rt.pointer_move(a.0 + (b.0 - a.0) * k as f32 / 4.0, a.1 + (b.1 - a.1) * k as f32 / 4.0);
+            f.rt.frame(0.0);
+        }
+        f.rt.pointer_up(b.0, b.1);
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+    };
+    let twice = |f: &mut Fixture, at: (f32, f32)| {
+        for _ in 0..2 {
+            f.rt.pointer_down(at.0, at.1);
+            f.rt.pointer_up(at.0, at.1);
+            f.rt.frame(0.0);
+        }
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+        assert!(f.rt.find("board-typing").is_some());
+    };
+    let shift_z = |f: &mut Fixture| {
+        f.rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
+        f.rt.frame(0.0);
+    };
+
+    // The board gets another name; Esc leaves it.
+    f.click("board-rename");
+    f.enter("Gate wall");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.boards[0].title, "Gate wall");
+    f.click("board-rename");
+    f.enter("Nothing");
+    f.rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert!(f.rt.state.boards[0].title == "Gate wall" && f.rt.find("board-rename").is_some());
+
+    // A shape is drawn from corner to corner, gets a text, and the text is set.
+    let canvas = place(&f, "board-canvas");
+    let on = |x: f32, y: f32| (canvas[0] + x, canvas[1] + y);
+    f.click("board-tool:Ellipse");
+    drag(&mut f, on(330.0, 44.0), on(550.0, 154.0));
+    let shape = f.rt.state.board_pick.unwrap();
+    let item = f.rt.state.board_item(shape).unwrap();
+    assert_eq!((item.kind.as_str(), item.target.as_str(), rect(&f, shape)), ("shape", "ellipse", [330.0, 44.0, 220.0, 110.0]));
+    assert_eq!(f.rt.state.desk.tool, cedarhub::board::Tool::Move);
+    f.click("board-text-size:L");
+    f.click("board-text-align:Right");
+    f.click("board-text-look:Fill");
+    f.click("board-text-ink:3");
+    f.click("board-color:4");
+    let item = f.rt.state.board_item(shape).unwrap().clone();
+    assert_eq!((item.text_size, item.align, item.look, item.ink, item.color), (2, 2, 0, 3, 4));
+    let at = center(place(&f, &format!("board-item:{shape}")));
+    twice(&mut f, at);
+    f.enter("Lamp");
+    f.enter(" room");
+    f.click("board-tool:Move");
+    assert_eq!(f.rt.state.board_item(shape).unwrap().body, "Lamp room");
+
+    // Typing is one step back; then the five settings, then the shape itself.
+    f.cmd('z');
+    assert_eq!(f.rt.state.board_item(shape), Some(&item));
+    f.cmd('z');
+    assert_eq!(f.rt.state.board_item(shape).unwrap().color, 0);
+    for _ in 0..4 {
+        f.click("board-undo");
+    }
+    assert_eq!(f.rt.state.board_item(shape).unwrap().text_size, 1);
+    f.click("board-undo");
+    assert!(f.rt.state.board_items.is_empty() && !f.rt.state.board_can_undo());
+    for _ in 0..6 {
+        shift_z(&mut f);
+    }
+    assert_eq!(f.rt.state.board_item(shape), Some(&item));
+    f.click("board-redo");
+    assert_eq!(f.rt.state.board_item(shape).unwrap().body, "Lamp room");
+    assert!(!f.rt.state.board_can_redo());
+
+    // A container is put around the picked picture. It lies under it, though it came later,
+    // stands without a subtitle, and moves with what lies on it.
+    f.click("board-picture");
+    f.click(&path_key("picture", Path::new("art/gate.png")));
+    let picture = f.rt.state.board_pick.unwrap();
+    f.click("board-container");
+    let area = f.rt.state.board_pick.unwrap();
+    assert!(area > picture && f.rt.state.board_item(area).unwrap().body.is_empty());
+    let (a, p) = (rect(&f, area), rect(&f, picture));
+    assert!(a[0] <= p[0] && a[1] <= p[1] && a[0] + a[2] > p[0] + p[2] && a[1] + a[3] > p[1] + p[3]);
+    f.click(&format!("board-item:{picture}"));
+    assert_eq!(f.rt.state.board_picks(), [picture], "the picture is over the container");
+    let q = place(&f, &format!("board-item:{area}"));
+    let foot = (q[0] + q[2] / 2.0, q[1] + q[3] - 8.0);
+    drag(&mut f, foot, (foot.0 + 44.0, foot.1 + 154.0));
+    let (a2, p2) = (rect(&f, area), rect(&f, picture));
+    assert!(a2[1] > a[1] && (a2[0] - a[0], a2[1] - a[1]) == (p2[0] - p[0], p2[1] - p[1]), "{a:?} {a2:?} {p:?} {p2:?}");
+    assert_eq!(rect(&f, shape), [330.0, 44.0, 220.0, 110.0], "what lies beside it stays");
+    f.cmd('z');
+    assert_eq!((rect(&f, area), rect(&f, picture)), (a, p), "one step takes both back");
+    // A subtitle is typed into it, and taken away again; the container stays.
+    for (typed, kept) in [("The way in", "The way in"), ("", "")] {
+        let q = place(&f, &format!("board-item:{area}"));
+        twice(&mut f, (q[0] + q[2] / 2.0, q[1] + q[3] - 8.0));
+        f.cmd('a');
+        if typed.is_empty() {
+            f.rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+            f.rt.frame(0.0);
+        } else {
+            f.enter(typed);
+        }
+        f.click("board-tool:Move");
+        assert_eq!(f.rt.state.board_item(area).unwrap().body, kept);
+    }
+
+    // Esc during a drag puts everything back, and is no step.
+    let before = (rect(&f, area), rect(&f, picture));
+    let at = center(place(&f, &format!("board-item:{picture}")));
+    f.rt.pointer_move(at.0, at.1);
+    f.rt.pointer_down(at.0, at.1);
+    for k in 1..=3 {
+        f.rt.pointer_move(at.0 + 30.0 * k as f32, at.1);
+        f.rt.frame(0.0);
+    }
+    assert_ne!(rect(&f, picture), before.1);
+    f.rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    f.rt.frame(0.0);
+    f.rt.pointer_up(at.0 + 90.0, at.1);
+    f.rt.frame(0.5);
+    assert_eq!((rect(&f, area), rect(&f, picture)), before);
+
+    // A thing taken off comes back with the arrow tied to it; one sweep of the eraser is one step.
+    assert_eq!(f.rt.state.board_picks(), [picture], "the cancelled drag left it picked");
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    f.click(&format!("board-item:{shape}"));
+    f.rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    assert_eq!(f.rt.state.board_picks(), [picture, shape]);
+    f.click("board-join");
+    assert_eq!(f.rt.state.desk.lines.len(), 1);
+    f.click("board-remove");
+    assert!(f.rt.state.desk.lines.is_empty() && f.rt.state.board_items.len() == 1);
+    f.cmd('z');
+    assert_eq!((f.rt.state.board_items.len(), f.rt.state.desk.lines.len()), (3, 1));
+    let c = center(place(&f, "board-scroll"));
+    f.click("board-tool:Brush");
+    drag(&mut f, (c.0, c.1 + 60.0), (c.0 + 60.0, c.1 + 60.0));
+    drag(&mut f, (c.0, c.1 + 90.0), (c.0 + 60.0, c.1 + 90.0));
+    assert_eq!(f.rt.state.desk.lines.len(), 3);
+    f.click("board-tool:Eraser");
+    drag(&mut f, (c.0 + 30.0, c.1 + 50.0), (c.0 + 30.0, c.1 + 100.0));
+    assert_eq!(f.rt.state.desk.lines.len(), 1);
+    f.cmd('z');
+    assert_eq!(f.rt.state.desk.lines.len(), 3);
+    assert_eq!(f.error(), None);
+    // Another tab and back: the steps are still there.
+    f.click("tab:Tasks");
+    f.click("tab:Boards");
+    assert!(f.rt.state.board_can_undo());
 }
 
 #[test]

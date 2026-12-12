@@ -1,0 +1,888 @@
+//! Boards: the geometry of the canvas (docking, sizes, strokes, arrows) and what the hand does
+//! on it. The boards themselves are rows of the project database (`store.rs`).
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use rune::{Image, TextEdit};
+
+use crate::app::{BOARD_GRID, BOARD_ITEM, BOARD_SIZE, State};
+use crate::store::{BoardItem, BoardLine, MAX_BOARD_TEXT, MAX_LINE_POINTS};
+use crate::workspace::MAX_IMAGE_BYTES;
+
+/// How near (points) an edge comes to another thing's edge before it docks to it.
+const DOCK: f32 = 9.0;
+/// Things further away than this across the other axis are not docked to.
+const DOCK_REACH: f32 = 330.0;
+/// The smallest and the largest side of a thing.
+const SIDES: (f32, f32) = (44.0, 1320.0);
+/// How far the pointer travels before a press becomes a drag.
+const SLOP: f32 = 4.0;
+/// The widths a brush, line or arrow can have.
+pub const WIDTHS: [(&str, f32); 3] = [("S", 2.0), ("M", 4.0), ("L", 11.0)];
+/// Which of [`WIDTHS`] is in use; the middle one at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Width(pub usize);
+
+impl Default for Width {
+    fn default() -> Self {
+        Width(1)
+    }
+}
+
+/// How many colours there are: the ink, then the first colours of tags.
+pub const COLORS: i64 = 7;
+
+/// What a press on the canvas does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    #[default]
+    Move,
+    Brush,
+    Arrow,
+    Line,
+    Eraser,
+    Rectangle,
+    Ellipse,
+    Triangle,
+    Diamond,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 9] = [Tool::Move, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond];
+
+    /// The shape the tool puts on the board, as it is stored.
+    pub fn shape(self) -> Option<&'static str> {
+        match self {
+            Tool::Rectangle => Some("rectangle"),
+            Tool::Ellipse => Some("ellipse"),
+            Tool::Triangle => Some("triangle"),
+            Tool::Diamond => Some("diamond"),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Move => "Move",
+            Tool::Brush => "Brush",
+            Tool::Arrow => "Arrow",
+            Tool::Line => "Line",
+            Tool::Eraser => "Eraser",
+            Tool::Rectangle => "Rectangle",
+            Tool::Ellipse => "Ellipse",
+            Tool::Triangle => "Triangle",
+            Tool::Diamond => "Diamond",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Tool::Move => "Pick, move and resize things; a drag on the empty canvas picks what it touches",
+            Tool::Brush => "Draw by hand over the board",
+            Tool::Arrow => "Drag from one place or thing to another to draw an arrow; an end on a thing follows it",
+            Tool::Line => "Drag from one place or thing to another to draw a line; an end on a thing follows it",
+            Tool::Eraser => "Press or drag over strokes, lines and arrows to remove them; pictures and texts stay",
+            Tool::Rectangle => "Rectangle: drag from corner to corner, or press for the usual size",
+            Tool::Ellipse => "Ellipse: drag from corner to corner, or press for a circle of the usual size",
+            Tool::Triangle => "Triangle: drag from corner to corner, or press for the usual size",
+            Tool::Diamond => "Diamond: drag from corner to corner, or press for the usual size",
+        }
+    }
+}
+
+/// A drag in work on the canvas.
+#[derive(Clone, Debug)]
+pub enum Hand {
+    /// Things on the way: each with the place it came from.
+    Move(Vec<(i64, f32, f32)>),
+    /// A thing that changes its size, and the size it had.
+    Size(i64, f32, f32),
+    /// The rectangle that picks things, from and to, and what was picked before.
+    Pick([f32; 2], [f32; 2], BTreeSet<i64>),
+    /// A brush stroke, or the two ends of a line or an arrow.
+    Draw(Vec<[f32; 2]>),
+    Erase,
+}
+
+/// What a board held at one moment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snap {
+    items: Vec<BoardItem>,
+    lines: Vec<BoardLine>,
+    edges: Vec<(i64, i64)>,
+}
+
+/// The steps that can be undone on the open board.
+#[derive(Default)]
+pub struct History {
+    /// The board they are of.
+    board: Option<String>,
+    now: Snap,
+    back: Vec<Snap>,
+    forward: Vec<Snap>,
+    /// The board may have been changed from outside the tab (a file was renamed): its next
+    /// reading is not a step of the user.
+    pub outside: bool,
+}
+
+/// The most steps that are kept.
+const STEPS: usize = 100;
+
+/// What the Boards tab holds besides the rows of the open board.
+#[derive(Default)]
+pub struct Desk {
+    pub lines: Vec<BoardLine>,
+    /// Picked things besides `State::board_pick`, the one picked last.
+    pub also: BTreeSet<i64>,
+    pub tool: Tool,
+    pub color: i64,
+    pub width: Width,
+    pub hand: Option<Hand>,
+    /// The press in work became a drag, so its release is not a press.
+    pub dragged: bool,
+    /// The lines a drag docks to, while it does: an x and a y of the canvas.
+    pub guides: (Option<f32>, Option<f32>),
+    /// The text being typed on the canvas, and whose it is.
+    pub text: Option<(i64, TextEdit)>,
+    pub history: History,
+    /// The open board's new name, while it is typed.
+    pub title: Option<TextEdit>,
+    /// The heights texts and cards were drawn at.
+    pub heights: HashMap<i64, f32>,
+    /// The shapes (width / height) of pictures, by path; `None` for one that cannot be read.
+    pub ratios: RefCell<HashMap<String, Option<f32>>>,
+    /// Pictures decoded for the canvas, by path and the side they were decoded for.
+    pub pictures: RefCell<HashMap<(PathBuf, u32), Option<Image>>>,
+}
+
+type Rect = [f32; 4];
+
+fn on_grid(v: f32) -> f32 {
+    (v / BOARD_GRID).round() * BOARD_GRID
+}
+
+/// The smallest shift that brings one of `edges` to one of `targets`, when one is near.
+fn nearest(edges: &[f32], targets: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
+    targets.flat_map(|to| edges.iter().map(move |e| (to - e, to)))
+        .filter(|(d, _)| d.abs() <= DOCK)
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+}
+
+/// The edges along one axis (0: x, 1: y) of the things within reach of `r` across the other.
+fn edges<'a>(r: Rect, others: &'a [Rect], axis: usize) -> impl Iterator<Item = f32> + 'a {
+    let across = 1 - axis;
+    let (from, to) = (r[across] - DOCK_REACH, r[across] + r[across + 2] + DOCK_REACH);
+    others.iter().filter(move |o| o[across] < to && o[across] + o[across + 2] > from).flat_map(move |o| [o[axis], o[axis] + o[axis + 2]])
+}
+
+/// Where the box `r` goes when it is let go: its edges dock to the edges of `others`, else it
+/// stands on the grid; always inside the canvas. Also the lines it docked to.
+pub fn dock(r: Rect, others: &[Rect]) -> ([f32; 2], (Option<f32>, Option<f32>)) {
+    let side = |axis: usize, max: f32| {
+        let found = nearest(&[r[axis], r[axis] + r[axis + 2]], edges(r, others, axis));
+        let at = found.map_or_else(|| on_grid(r[axis]), |(d, _)| r[axis] + d);
+        let held = at.clamp(0.0, (max - r[axis + 2]).max(0.0));
+        (held, found.filter(|_| held == at).map(|(_, line)| line))
+    };
+    let ((x, gx), (y, gy)) = (side(0, BOARD_SIZE.0), side(1, BOARD_SIZE.1));
+    ([x, y], (gx, gy))
+}
+
+/// The size of the box `r` whose corner is being dragged: its right and bottom edges dock like
+/// those of a moved one. With `ratio` (width / height) the shape is kept.
+pub fn resize(r: Rect, ratio: Option<f32>, others: &[Rect]) -> [f32; 2] {
+    let edge = |axis: usize| nearest(&[r[axis] + r[axis + 2]], edges(r, others, axis)).map(|(d, _)| r[axis + 2] + d);
+    let most = [(BOARD_SIZE.0 - r[0]).min(SIDES.1), (BOARD_SIZE.1 - r[1]).min(SIDES.1)];
+    match ratio {
+        Some(ratio) => {
+            let w = edge(0).or_else(|| edge(1).map(|h| h * ratio)).unwrap_or_else(|| on_grid(r[2]));
+            // Both sides stay within their limits; the upper one wins for a very long picture.
+            let w = w.max(SIDES.0.max(SIDES.0 * ratio)).min(most[0]).min(most[1] * ratio);
+            [w, w / ratio]
+        }
+        None => [0, 1].map(|axis| edge(axis).unwrap_or_else(|| on_grid(r[axis + 2])).max(SIDES.0).min(most[axis])),
+    }
+}
+
+fn distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let long = dx * dx + dy * dy;
+    let f = if long == 0.0 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / long).clamp(0.0, 1.0) };
+    (p[0] - a[0] - dx * f).hypot(p[1] - a[1] - dy * f)
+}
+
+/// A stroke without the points that lie within half a point of the line through the rest.
+pub fn simplify(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut keep = vec![false; points.len()];
+    let mut spans = vec![(0, points.len().saturating_sub(1))];
+    while let Some((a, b)) = spans.pop() {
+        for i in [a, b] {
+            if let Some(k) = keep.get_mut(i) {
+                *k = true;
+            }
+        }
+        let far = (a + 1..b).map(|i| (i, distance(points[i], points[a], points[b]))).max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((i, d)) = far
+            && d > 0.5
+        {
+            spans.extend([(a, i), (i, b)]);
+        }
+    }
+    points.iter().zip(keep).filter_map(|(p, k)| k.then_some(*p)).collect()
+}
+
+fn middle(r: Rect) -> [f32; 2] {
+    [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0]
+}
+
+/// The outline of a thing: of its shape (`rectangle`, `ellipse`, `triangle`, `diamond`), and the
+/// box for everything else.
+pub fn outline(shape: &str, [x, y, w, h]: Rect) -> Vec<[f32; 2]> {
+    let (mx, my) = (x + w / 2.0, y + h / 2.0);
+    match shape {
+        "ellipse" => (0..48).map(|n| {
+            let turn = n as f32 / 48.0 * std::f32::consts::TAU;
+            [mx + w / 2.0 * turn.cos(), my + h / 2.0 * turn.sin()]
+        }).collect(),
+        "triangle" => vec![[mx, y], [x + w, y + h], [x, y + h]],
+        "diamond" => vec![[mx, y], [x + w, my], [mx, y + h], [x, my]],
+        _ => vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+    }
+}
+
+/// Where the line from the middle of `r` to `to` leaves the thing, a little outside its outline.
+/// `None` when `to` is inside.
+fn leave(shape: &str, r: Rect, to: [f32; 2]) -> Option<[f32; 2]> {
+    let (m, gap) = (middle(r), 4.0);
+    let (dx, dy) = (to[0] - m[0], to[1] - m[1]);
+    let points = outline(shape, r);
+    let out = (0..points.len()).filter_map(|n| {
+        let (a, b) = (points[n], points[(n + 1) % points.len()]);
+        let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+        let cross = dx * ey - dy * ex;
+        if cross == 0.0 {
+            return None;
+        }
+        let along = ((a[0] - m[0]) * ey - (a[1] - m[1]) * ex) / cross;
+        let on_edge = ((a[0] - m[0]) * dy - (a[1] - m[1]) * dx) / cross;
+        (along > 0.0 && (-0.001..=1.001).contains(&on_edge)).then_some(along)
+    }).fold(0.0, f32::max) + gap / dx.hypot(dy).max(1.0);
+    (out < 1.0).then(|| [m[0] + dx * out, m[1] + dy * out])
+}
+
+/// The ends of a line as drawn: an end tied to a thing (its shape and box) stands at that
+/// thing's edge.
+pub fn ends(from: [f32; 2], to: [f32; 2], a: Option<(&str, Rect)>, b: Option<(&str, Rect)>) -> ([f32; 2], [f32; 2]) {
+    let (far_a, far_b) = (a.map_or(from, |a| middle(a.1)), b.map_or(to, |b| middle(b.1)));
+    (a.and_then(|(shape, r)| leave(shape, r, far_b)).unwrap_or(far_a), b.and_then(|(shape, r)| leave(shape, r, far_a)).unwrap_or(far_b))
+}
+
+/// The two strokes of an arrow's head at `to`.
+pub fn head(from: [f32; 2], to: [f32; 2], width: f32) -> [[f32; 2]; 3] {
+    let back = (from[1] - to[1]).atan2(from[0] - to[0]);
+    let long = 10.0 + width * 2.5;
+    let side = |turn: f32| [to[0] + long * (back + turn).cos(), to[1] + long * (back + turn).sin()];
+    [side(0.5), to, side(-0.5)]
+}
+
+/// The shape (width / height) a picture is shown in, from its header. A photo turned by its
+/// camera's note counts as it is shown.
+fn shape_of(bytes: &[u8]) -> Option<f32> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = decoder.orientation().is_ok_and(|o| o.to_exif() >= 5);
+    (w > 0 && h > 0).then(|| (if turned { h as f32 / w as f32 } else { w as f32 / h as f32 }).clamp(0.1, 10.0))
+}
+
+/// Whether a thing of this kind holds a text that is typed in place.
+pub fn holds_text(kind: &str) -> bool {
+    matches!(kind, "note" | "text" | "shape" | "container")
+}
+
+/// The box a shape is drawn into between two points.
+pub fn spanned(a: [f32; 2], b: [f32; 2]) -> Rect {
+    [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
+}
+
+impl State {
+    /// Notes what the board holds after it was read: a change since the last reading is one
+    /// step of Undo. Typing a text and one sweep of the eraser are a step each, when they end.
+    pub(crate) fn board_remember(&mut self) {
+        let now = Snap { items: self.board_items.clone(), lines: self.desk.lines.clone(), edges: self.board_edges.clone() };
+        let outside = std::mem::take(&mut self.desk.history.outside);
+        let history = &mut self.desk.history;
+        if history.board != self.board || (outside && history.now != now) {
+            *history = History { board: self.board.clone(), now, ..Default::default() };
+        } else if self.desk.text.is_none() && !matches!(self.desk.hand, Some(Hand::Erase)) && history.now != now {
+            history.back.push(std::mem::replace(&mut history.now, now));
+            if history.back.len() > STEPS {
+                history.back.remove(0);
+            }
+            history.forward.clear();
+        }
+    }
+
+    pub fn board_can_undo(&self) -> bool {
+        !self.desk.history.back.is_empty()
+    }
+
+    pub fn board_can_redo(&self) -> bool {
+        !self.desk.history.forward.is_empty()
+    }
+
+    /// Takes the last change of the open board back, or (`forward`) makes it again.
+    pub fn board_undo(&mut self, forward: bool) {
+        if self.desk.hand.is_some() {
+            return;
+        }
+        self.board_text_done();
+        let (Some(board), history) = (self.board.clone(), &mut self.desk.history) else { return };
+        let (from, onto) = if forward { (&mut history.forward, &mut history.back) } else { (&mut history.back, &mut history.forward) };
+        let Some(snap) = from.pop() else { return };
+        onto.push(std::mem::replace(&mut history.now, snap.clone()));
+        if self.db(|store| store.restore_board(&board, &snap.items, &snap.lines, &snap.edges)).is_none() {
+            // Not written: the board is as it was, and what it holds is the truth.
+            self.desk.history = History::default();
+        }
+        self.refresh_boards();
+    }
+
+    /// Puts a new thing on the open board as one step, and picks it.
+    fn board_put(&mut self, kind: &str, target: &str, place: Rect, look: i64, align: i64) -> Option<i64> {
+        let (board, color) = (self.board.clone()?, self.desk.color);
+        let [x, y, w, h] = place.map(f64::from);
+        let id = self.db(|store| {
+            let id = store.add_board_item(&board, kind, target, "", x, y)?;
+            store.save_board_items(&[BoardItem { id, kind: kind.to_string(), target: target.to_string(), body: String::new(), x, y, w, h, color, text_size: 1, align, look, ink: 0 }])?;
+            Ok(id)
+        })?;
+        if kind == "text" {
+            self.desk.text = Some((id, TextEdit::new("")));
+        }
+        self.refresh_boards();
+        self.board_pick_only(Some(id));
+        Some(id)
+    }
+
+    /// The picked things that hold a text.
+    pub fn board_texts(&self) -> Vec<&BoardItem> {
+        self.board_picks().into_iter().filter_map(|id| self.board_item(id)).filter(|i| holds_text(&i.kind)).collect()
+    }
+
+    /// Changes how the picked texts look.
+    pub fn board_set_text(&mut self, change: impl Fn(&mut BoardItem)) {
+        let ids: Vec<i64> = self.board_texts().iter().map(|i| i.id).collect();
+        for item in self.board_items.iter_mut().filter(|i| ids.contains(&i.id)) {
+            change(item);
+        }
+        self.board_store(&ids);
+    }
+
+    /// The picked things of the board, the one picked last at the end.
+    pub fn board_picks(&self) -> Vec<i64> {
+        self.desk.also.iter().copied().filter(|id| Some(*id) != self.board_pick).chain(self.board_pick).collect()
+    }
+
+    /// Picks one thing and lets the others go. A text being typed is finished.
+    pub fn board_pick_only(&mut self, id: Option<i64>) {
+        (self.board_pick, self.desk.also) = (id, BTreeSet::new());
+        if self.desk.text.as_ref().is_some_and(|(open, _)| Some(*open) != id) {
+            self.board_text_done();
+        }
+    }
+
+    /// A press on a thing. With `more` (Shift or Cmd) it joins or leaves the picked ones.
+    pub fn board_press(&mut self, id: i64, more: bool) {
+        if !more || self.board_link.is_some() {
+            return self.board_pick(id);
+        }
+        if self.desk.also.remove(&id) {
+            return;
+        }
+        if self.board_pick == Some(id) {
+            self.board_pick = self.desk.also.pop_last();
+        } else if let Some(last) = self.board_pick.replace(id) {
+            self.desk.also.insert(last);
+        }
+    }
+
+    pub fn board_item(&self, id: i64) -> Option<&BoardItem> {
+        self.board_items.iter().find(|i| i.id == id)
+    }
+
+    /// The shape (width / height) of a picture, read once from the start of its file.
+    fn board_ratio(&self, target: &str) -> Option<f32> {
+        if let Some(known) = self.desk.ratios.borrow().get(target) {
+            return *known;
+        }
+        let ratio = self.root.as_ref().and_then(|root| root.read_bytes(Path::new(target), MAX_IMAGE_BYTES).ok()).and_then(|bytes| shape_of(&bytes));
+        self.desk.ratios.borrow_mut().insert(target.to_string(), ratio);
+        ratio
+    }
+
+    /// The place and size of a thing on the canvas. A picture without a size of its own has the
+    /// usual width and its own shape; a text is at least as high as what it says.
+    pub fn board_rect(&self, item: &BoardItem) -> Rect {
+        let w = if item.w > 0.0 { item.w as f32 } else { BOARD_ITEM.0 };
+        let h = if item.kind != "image" {
+            (item.h as f32).max(self.desk.heights.get(&item.id).copied().unwrap_or(SIDES.0))
+        } else if item.h > 0.0 {
+            item.h as f32
+        } else {
+            (w / self.board_ratio(&item.target).unwrap_or(4.0 / 3.0)).round()
+        };
+        [item.x as f32, item.y as f32, w, h]
+    }
+
+    /// The picture `rel` for the canvas, shown `side` points wide or high. While a larger one is
+    /// being decoded, the one there is stands in.
+    pub fn board_image(&self, rel: &Path, side: f32, scale: f32) -> Option<Image> {
+        let size = [264, 660, 1320].into_iter().find(|s| *s as f32 >= side).unwrap_or(1320);
+        let key = (rel.to_path_buf(), size);
+        if !self.desk.pictures.borrow().contains_key(&key) {
+            let image = self.root.as_ref().and_then(|root| root.read_bytes(rel, MAX_IMAGE_BYTES).ok())
+                .map(|bytes| self.images.load_scaled(bytes, size as f32, scale));
+            self.desk.pictures.borrow_mut().insert(key.clone(), image);
+        }
+        let pictures = self.desk.pictures.borrow();
+        let wanted = pictures.get(&key).cloned().flatten()?;
+        if wanted.intrinsic_size().is_none()
+            && let Some(other) = pictures.iter().filter(|((path, _), _)| path == rel).find_map(|(_, i)| i.as_ref().filter(|i| i.intrinsic_size().is_some()))
+        {
+            return Some(other.clone());
+        }
+        Some(wanted)
+    }
+
+    /// The topmost thing under a point of the canvas.
+    fn board_at(&self, p: [f32; 2]) -> Option<i64> {
+        let under = |i: &&BoardItem| {
+            let [x, y, w, h] = self.board_rect(i);
+            (x..=x + w).contains(&p[0]) && (y..=y + h).contains(&p[1])
+        };
+        // Containers lie under everything else.
+        self.board_items.iter().rev().filter(|i| i.kind != "container").find(under)
+            .or_else(|| self.board_items.iter().rev().filter(|i| i.kind == "container").find(under)).map(|i| i.id)
+    }
+
+    /// What the things `but` dock to. A container is an area, so only containers dock to it.
+    fn board_others(&self, but: &[i64]) -> Vec<Rect> {
+        let areas = but.iter().any(|id| self.board_item(*id).is_some_and(|i| i.kind == "container"));
+        self.board_items.iter().filter(|i| !but.contains(&i.id) && (areas || i.kind != "container")).map(|i| self.board_rect(i)).collect()
+    }
+
+    /// The picked things with what lies in the picked containers (by its middle; a container in
+    /// a container when it lies there whole): these move together.
+    pub(crate) fn board_moving(&self) -> Vec<i64> {
+        let mut ids = self.board_picks();
+        let areas: Vec<(i64, Rect)> = ids.iter().filter_map(|id| self.board_item(*id)).filter(|i| i.kind == "container").map(|i| (i.id, self.board_rect(i))).collect();
+        for item in &self.board_items {
+            let r = self.board_rect(item);
+            let holds = |p: [f32; 2], a: Rect| (a[0]..=a[0] + a[2]).contains(&p[0]) && (a[1]..=a[1] + a[3]).contains(&p[1]);
+            let inside = areas.iter().any(|(_, a)| if item.kind == "container" { holds([r[0], r[1]], *a) && holds([r[0] + r[2], r[1] + r[3]], *a) } else { holds(middle(r), *a) });
+            if inside && !ids.contains(&item.id) {
+                ids.push(item.id);
+            }
+        }
+        ids
+    }
+
+    /// Puts a container on the board: around the picked things, or an empty one on a free place.
+    pub fn board_add_container(&mut self) {
+        if self.board.is_none() {
+            return;
+        }
+        self.set_board_tool(Tool::Move);
+        let boxes: Vec<Rect> = self.board_picks().into_iter().filter_map(|id| self.board_item(id)).map(|i| self.board_rect(i)).collect();
+        let place = if boxes.is_empty() {
+            let (x, y) = self.board_free_place();
+            [x as f32, y as f32, 396.0, 286.0]
+        } else {
+            // A margin on each side, and room for a subtitle above.
+            let x = (boxes.iter().map(|b| b[0]).fold(f32::MAX, f32::min) - 22.0).max(0.0);
+            let y = (boxes.iter().map(|b| b[1]).fold(f32::MAX, f32::min) - 44.0).max(0.0);
+            let right = (boxes.iter().map(|b| b[0] + b[2]).fold(0.0, f32::max) + 22.0).min(BOARD_SIZE.0);
+            let foot = (boxes.iter().map(|b| b[1] + b[3]).fold(0.0, f32::max) + 22.0).min(BOARD_SIZE.1);
+            [x, y, right - x, foot - y]
+        };
+        self.board_put("container", "", place, 0, 0);
+    }
+
+    /// Starts typing a new name of the open board.
+    pub fn board_rename(&mut self) {
+        self.desk.title = self.board.as_ref().and_then(|id| self.boards.iter().find(|b| &b.id == id)).map(|b| {
+            let mut edit = TextEdit::new(&b.title);
+            edit.set_selection(0, b.title.len());
+            edit
+        });
+    }
+
+    /// Gives the open board the typed name. An empty one changes nothing.
+    pub fn board_rename_done(&mut self) {
+        let (Some(edit), Some(id)) = (self.desk.title.take(), self.board.clone()) else { return };
+        let title = edit.text.trim().to_string();
+        if !title.is_empty() && self.db(|store| store.rename_board(&id, &title)).is_some() {
+            self.refresh_boards();
+        }
+    }
+
+    fn board_place(&mut self, id: i64, at: [f32; 2]) {
+        if let Some(item) = self.board_items.iter_mut().find(|i| i.id == id) {
+            (item.x, item.y) = (at[0] as f64, at[1] as f64);
+        }
+    }
+
+    /// Writes the named things as they stand on the canvas now.
+    pub(crate) fn board_store(&mut self, ids: &[i64]) {
+        let items: Vec<BoardItem> = self.board_items.iter().filter(|i| ids.contains(&i.id)).cloned().collect();
+        self.db(|store| store.save_board_items(&items));
+        self.refresh_boards();
+    }
+
+    /// A drag on the thing `id` went `dx`, `dy` points: it moves, with the other picked things
+    /// when it is one of them. Nothing is written before [`State::board_drop`].
+    pub fn board_drag(&mut self, id: i64, dx: f32, dy: f32, more: bool) {
+        if self.desk.hand.is_none() {
+            if dx.hypot(dy) <= SLOP {
+                return;
+            }
+            self.desk.dragged = true;
+            if !self.board_picks().contains(&id) {
+                if more { self.board_press(id, true) } else { self.board_pick_only(Some(id)) }
+            }
+            let from = self.board_moving().into_iter().filter_map(|id| self.board_item(id)).map(|i| (i.id, i.x as f32, i.y as f32)).collect();
+            self.desk.hand = Some(Hand::Move(from));
+        }
+        let Some(Hand::Move(from)) = self.desk.hand.clone() else { return };
+        let ids: Vec<i64> = from.iter().map(|f| f.0).collect();
+        // The picked things move as one box.
+        let boxes: Vec<Rect> = from.iter().filter_map(|(id, x, y)| self.board_item(*id).map(|i| { let r = self.board_rect(i); [*x, *y, r[2], r[3]] })).collect();
+        let low = |axis: usize| boxes.iter().map(|b| b[axis]).fold(f32::MAX, f32::min);
+        let high = |axis: usize| boxes.iter().map(|b| b[axis] + b[axis + 2]).fold(0.0, f32::max);
+        if boxes.is_empty() {
+            return;
+        }
+        let (x, y) = (low(0), low(1));
+        let ([to_x, to_y], guides) = dock([x + dx, y + dy, high(0) - x, high(1) - y], &self.board_others(&ids));
+        self.desk.guides = guides;
+        for (id, at_x, at_y) in from {
+            self.board_place(id, [at_x + to_x - x, at_y + to_y - y]);
+        }
+    }
+
+    /// The corner of the thing `id` was dragged `dx`, `dy` points from where it was.
+    pub fn board_stretch(&mut self, id: i64, dx: f32, dy: f32) {
+        let Some(item) = self.board_item(id) else { return };
+        let (r, picture) = (self.board_rect(item), item.kind == "image");
+        let (w, h) = match self.desk.hand {
+            Some(Hand::Size(_, w, h)) => (w, h),
+            _ => (r[2], r[3]),
+        };
+        self.desk.hand = Some(Hand::Size(id, w, h));
+        // A picture follows the hand along the side it went further on.
+        let ratio = picture.then_some(w / h);
+        let to = match ratio {
+            Some(ratio) => w + if dx.abs() >= (dy * ratio).abs() { dx } else { dy * ratio },
+            None => w + dx,
+        };
+        let [w, h] = resize([r[0], r[1], to, ratio.map_or(h + dy, |ratio| to / ratio)], ratio, &self.board_others(&[id]));
+        if let Some(item) = self.board_items.iter_mut().find(|i| i.id == id) {
+            (item.w, item.h) = (w as f64, h as f64);
+        }
+    }
+
+    /// The hand let go: what it moved or resized is written, what it drew is kept. Cancelled,
+    /// everything is as it was.
+    pub fn board_drop(&mut self, cancelled: bool) {
+        self.desk.guides = (None, None);
+        let Some(hand) = self.desk.hand.take() else { return };
+        if cancelled {
+            return self.refresh_boards();
+        }
+        match hand {
+            // Read again, now that the sweep is over: it is one step.
+            Hand::Erase => self.refresh_boards(),
+            Hand::Move(from) => self.board_store(&from.iter().map(|f| f.0).collect::<Vec<_>>()),
+            Hand::Size(id, ..) => self.board_store(&[id]),
+            Hand::Draw(points) => self.board_keep(points),
+            Hand::Pick(..) => {}
+        }
+    }
+
+    /// Makes the picked things a step larger or smaller; pictures keep their shape.
+    pub fn board_grow(&mut self, step: f32) {
+        let ids = self.board_picks();
+        for id in &ids {
+            let Some(item) = self.board_item(*id) else { continue };
+            let (r, picture) = (self.board_rect(item), matches!(item.kind.as_str(), "image" | "shape" | "container"));
+            let w = r[2] + step * BOARD_GRID * 2.0;
+            let [w, h] = resize([r[0], r[1], w, if picture { w * r[3] / r[2] } else { r[3] }], picture.then_some(r[2] / r[3]), &[]);
+            if let Some(item) = self.board_items.iter_mut().find(|i| i.id == *id) {
+                (item.w, item.h) = (w as f64, if picture { h as f64 } else { item.h });
+            }
+        }
+        self.board_store(&ids);
+    }
+
+    /// Docks the picked things edge to edge, in a row (from the left one) or a column (from the
+    /// top one). Pictures take the height (in a row) or width of the first picture.
+    pub fn board_line_up(&mut self, in_row: bool) {
+        let (along, across) = if in_row { (0, 1) } else { (1, 0) };
+        let mut things: Vec<(i64, Rect, bool)> = self.board_picks().into_iter().filter_map(|id| self.board_item(id)).filter(|i| i.kind != "container")
+            .map(|i| (i.id, self.board_rect(i), i.kind == "image")).collect();
+        things.sort_by(|a, b| a.1[along].total_cmp(&b.1[along]));
+        if things.len() < 2 {
+            return;
+        }
+        let side = things.iter().find(|t| t.2).map(|t| t.1[across + 2]);
+        for (_, r, picture) in &mut things {
+            if let (true, Some(side)) = (*picture, side) {
+                (r[along + 2], r[across + 2]) = (r[along + 2] * side / r[across + 2], side);
+            }
+        }
+        let max = [BOARD_SIZE.0, BOARD_SIZE.1];
+        let long: f32 = things.iter().map(|t| t.1[along + 2]).sum();
+        let wide = things.iter().map(|t| t.1[across + 2]).fold(0.0, f32::max);
+        if long > max[along] {
+            return self.error("The picked things do not fit on the board side by side. Make them smaller first.");
+        }
+        let mut at = things[0].1[along].min(max[along] - long);
+        let level = things[0].1[across].min(max[across] - wide).max(0.0);
+        let ids: Vec<i64> = things.iter().map(|t| t.0).collect();
+        for (id, mut r, picture) in things {
+            (r[along], r[across]) = (at, level);
+            at += r[along + 2];
+            if let Some(item) = self.board_items.iter_mut().find(|i| i.id == id) {
+                (item.x, item.y) = (r[0] as f64, r[1] as f64);
+                if picture {
+                    (item.w, item.h) = (r[2] as f64, r[3] as f64);
+                }
+            }
+        }
+        self.board_store(&ids);
+    }
+
+    /// The canvas hears the hand: with the tool Move a rectangle picks things (with `more`
+    /// besides the picked ones), with the others it draws or erases.
+    pub fn board_hand_down(&mut self, p: [f32; 2], more: bool) {
+        self.desk.hand = Some(match self.desk.tool {
+            Tool::Move => {
+                let before = if more { self.board_picks().into_iter().collect() } else { BTreeSet::new() };
+                if !more {
+                    self.board_pick_only(None);
+                }
+                Hand::Pick(p, p, before)
+            }
+            Tool::Eraser => {
+                self.board_erase(p);
+                Hand::Erase
+            }
+            _ => Hand::Draw(vec![p]),
+        });
+        // What was picked is not touched by a drawing.
+        if self.desk.tool != Tool::Move {
+            self.board_pick_only(None);
+        }
+    }
+
+    pub fn board_hand_move(&mut self, p: [f32; 2]) {
+        let p = [p[0].clamp(0.0, BOARD_SIZE.0), p[1].clamp(0.0, BOARD_SIZE.1)];
+        let brush = self.desk.tool == Tool::Brush;
+        match self.desk.hand.as_mut() {
+            Some(Hand::Pick(from, to, before)) => {
+                *to = p;
+                let (from, mut picked) = (*from, before.clone());
+                let (x0, x1, y0, y1) = (from[0].min(p[0]), from[0].max(p[0]), from[1].min(p[1]), from[1].max(p[1]));
+                picked.extend(self.board_items.iter().filter(|i| {
+                    let [x, y, w, h] = self.board_rect(i);
+                    if i.kind == "container" {
+                        // An area is picked whole, so that the things on it can be picked apart.
+                        return x >= x0 && x + w <= x1 && y >= y0 && y + h <= y1;
+                    }
+                    x < x1 && x + w > x0 && y < y1 && y + h > y0
+                }).map(|i| i.id));
+                self.board_pick = picked.pop_last();
+                self.desk.also = picked;
+            }
+            Some(Hand::Draw(points)) if brush => {
+                let last = points[points.len() - 1];
+                if (p[0] - last[0]).hypot(p[1] - last[1]) >= 2.0 && points.len() < MAX_LINE_POINTS {
+                    points.push(p);
+                }
+            }
+            Some(Hand::Draw(points)) => {
+                points.truncate(1);
+                points.push(p);
+            }
+            Some(Hand::Erase) => self.board_erase(p),
+            _ => {}
+        }
+    }
+
+    /// Keeps what the hand drew with the tool in use.
+    fn board_keep(&mut self, points: Vec<[f32; 2]>) {
+        let Some(board) = self.board.clone() else { return };
+        let (first, last) = (points[0], points[points.len() - 1]);
+        if let Some(shape) = self.desk.tool.shape() {
+            let [x, y, w, h] = spanned(first, last);
+            let usual = if w < BOARD_GRID && h < BOARD_GRID { 132.0 } else { SIDES.0 };
+            let (w, h) = (on_grid(w).clamp(usual, SIDES.1), on_grid(h).clamp(usual, SIDES.1));
+            let ([x, y], _) = dock([x, y, w, h], &[]);
+            self.board_put("shape", shape, [x, y, w, h], 1, 1);
+            return self.set_board_tool(Tool::Move);
+        }
+        let mut line = BoardLine { id: 0, kind: "pen".to_string(), points, color: self.desk.color, width: WIDTHS[self.desk.width.0].1 as f64, a: None, b: None };
+        if self.desk.tool == Tool::Brush {
+            // A press without a drag is a dot.
+            line.points = if line.points.len() == 1 { vec![first, [first[0] + 0.5, first[1]]] } else { simplify(&line.points) };
+        } else {
+            if (last[0] - first[0]).hypot(last[1] - first[1]) < BOARD_GRID {
+                return;
+            }
+            line.kind = if self.desk.tool == Tool::Arrow { "arrow" } else { "line" }.to_string();
+            (line.a, line.b) = (self.board_at(first), self.board_at(last));
+            if line.a == line.b {
+                // Inside one thing, or between no things: the ends stand where they were drawn.
+                (line.a, line.b) = (None, None);
+            }
+        }
+        self.db(|store| store.add_board_line(&board, &line));
+        self.refresh_boards();
+    }
+
+    /// Draws an arrow from the thing picked before to the one picked last, or removes the
+    /// arrow there is.
+    pub fn board_join(&mut self) {
+        let (Some(board), &[a, b]) = (self.board.clone(), self.board_picks().as_slice()) else { return };
+        if let Some(id) = self.desk.lines.iter().find(|l| (l.a, l.b) == (Some(a), Some(b))).map(|l| l.id) {
+            self.db(|store| store.delete_board_line(id));
+        } else if let (Some(from), Some(to)) = (self.board_item(a), self.board_item(b)) {
+            let points = vec![middle(self.board_rect(from)), middle(self.board_rect(to))];
+            let line = BoardLine { id: 0, kind: "arrow".to_string(), points, color: self.desk.color, width: WIDTHS[self.desk.width.0].1 as f64, a: Some(a), b: Some(b) };
+            self.db(|store| store.add_board_line(&board, &line));
+        }
+        self.refresh_boards();
+    }
+
+    /// The points a stroke, line or arrow is drawn through now.
+    pub fn board_route(&self, line: &BoardLine) -> Vec<[f32; 2]> {
+        if line.kind == "pen" || line.points.len() < 2 {
+            return line.points.clone();
+        }
+        let rect = |id: Option<i64>| id.and_then(|id| self.board_item(id)).map(|i| (i.target.as_str(), self.board_rect(i)));
+        let (from, to) = ends(line.points[0], line.points[line.points.len() - 1], rect(line.a), rect(line.b));
+        vec![from, to]
+    }
+
+    fn board_erase(&mut self, p: [f32; 2]) {
+        let hit: Vec<i64> = self.desk.lines.iter().filter(|l| {
+            let near = l.width as f32 / 2.0 + 6.0;
+            self.board_route(l).windows(2).any(|s| distance(p, s[0], s[1]) <= near)
+        }).map(|l| l.id).collect();
+        if !hit.is_empty() {
+            for id in hit {
+                self.db(|store| store.delete_board_line(id));
+            }
+            self.refresh_boards();
+        }
+    }
+
+    pub fn set_board_tool(&mut self, tool: Tool) {
+        self.board_text_done();
+        (self.desk.tool, self.desk.hand, self.board_link) = (tool, None, None);
+    }
+
+    /// The colour of what is drawn next; picked texts and notes take it at once.
+    pub fn set_board_color(&mut self, color: i64) {
+        self.desk.color = color;
+        let ids = self.board_picks();
+        let texts: Vec<i64> = self.board_items.iter_mut().filter(|i| ids.contains(&i.id) && holds_text(&i.kind)).map(|i| { i.color = color; i.id }).collect();
+        if !texts.is_empty() {
+            self.board_store(&texts);
+        }
+    }
+
+    /// Puts an empty text on the board and opens it for typing.
+    pub fn board_add_text(&mut self) {
+        if self.board.is_none() {
+            return;
+        }
+        self.set_board_tool(Tool::Move);
+        let (x, y) = self.board_free_place();
+        self.board_put("text", "", [x as f32, y as f32, 0.0, 0.0], 0, 0);
+    }
+
+    /// Opens a note, a text or a shape for typing in place.
+    pub fn board_edit(&mut self, id: i64) {
+        let Some(item) = self.board_item(id).filter(|i| holds_text(&i.kind)) else { return };
+        let edit = TextEdit::new(&item.body);
+        self.board_pick_only(Some(id));
+        self.desk.text = Some((id, edit));
+    }
+
+    /// Something was typed on the canvas: it is written at once, like every change of a board.
+    pub fn board_typed(&mut self) {
+        let Some((id, text)) = self.desk.text.as_ref().map(|(id, edit)| (*id, edit.text.clone())) else { return };
+        if text.chars().count() > MAX_BOARD_TEXT {
+            self.error(format!("A text on a board is up to {MAX_BOARD_TEXT} characters; what is beyond that is not kept."));
+        }
+        if let Some(item) = self.board_items.iter_mut().find(|i| i.id == id) {
+            item.body = text;
+        }
+        self.board_store(&[id]);
+    }
+
+    /// Ends typing. A text left empty is taken off the board.
+    pub fn board_text_done(&mut self) {
+        let Some((id, edit)) = self.desk.text.take() else { return };
+        // A shape and a container stand without a text too.
+        if edit.text.trim().is_empty() && self.board_item(id).is_some_and(|i| matches!(i.kind.as_str(), "note" | "text")) {
+            self.db(|store| store.delete_board_item(id));
+        }
+        self.refresh_boards();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_thing_docks_to_its_neighbour_else_to_the_grid() {
+        let other = [100.0, 100.0, 170.0, 127.0];
+        // Its left edge comes near the neighbour's right one, its top near the neighbour's top.
+        assert_eq!(dock([275.0, 95.0, 80.0, 60.0], &[other]), ([270.0, 100.0], (Some(270.0), Some(100.0))));
+        assert_eq!(dock([500.0, 400.0, 80.0, 60.0], &[other]), ([495.0, 396.0], (None, None)));
+        // Far away across, an edge does not pull; the canvas holds everything.
+        assert_eq!(dock([275.0, 900.0, 80.0, 60.0], &[other]).0, [275.0, 902.0]);
+        assert_eq!(dock([-50.0, 5000.0, 80.0, 60.0], &[]).0, [0.0, BOARD_SIZE.1 - 60.0]);
+    }
+
+    #[test]
+    fn a_resized_picture_keeps_its_shape() {
+        assert_eq!(resize([0.0, 0.0, 223.0, 111.0], Some(2.0), &[]), [220.0, 110.0]);
+        assert_eq!(resize([0.0, 0.0, 3.0, 1.5], Some(2.0), &[]), [88.0, 44.0]);
+        // Its right edge docks to the left edge of another thing.
+        assert_eq!(resize([0.0, 0.0, 296.0, 148.0], Some(2.0), &[[300.0, 0.0, 50.0, 50.0]]), [300.0, 150.0]);
+        assert_eq!(resize([0.0, 0.0, 10.0, 300.0], None, &[]), [44.0, 297.0]);
+        let [w, h] = resize([2500.0, 0.0, 900.0, 450.0], Some(2.0), &[]);
+        assert_eq!((w, h), (140.0, 70.0));
+    }
+
+    #[test]
+    fn strokes_are_simplified_and_arrows_stand_at_the_edges() {
+        let line: Vec<[f32; 2]> = (0..50).map(|i| [i as f32 * 3.0, 10.0]).collect();
+        assert_eq!(simplify(&line), [[0.0, 10.0], [147.0, 10.0]]);
+        assert_eq!(simplify(&[[0.0, 0.0], [10.0, 10.0], [20.0, 0.0]]).len(), 3);
+        let (from, to) = ends([0.0, 0.0], [0.0, 0.0], Some(("", [0.0, 0.0, 100.0, 100.0])), Some(("ellipse", [300.0, 0.0, 100.0, 100.0])));
+        assert_eq!((from, to), ([104.0, 50.0], [296.0, 50.0]));
+        assert_eq!(ends([1.0, 2.0], [30.0, 40.0], None, None), ([1.0, 2.0], [30.0, 40.0]));
+        // An arrow stops at the slope of a triangle, not at its box.
+        let (_, tip) = ends([350.0, -100.0], [0.0, 0.0], None, Some(("triangle", [0.0, 0.0, 100.0, 100.0])));
+        assert!(tip[0] > 50.0 && tip[0] < 100.0 && tip[1] > 0.0 && tip[1] < 50.0, "{tip:?}");
+        assert!(head(from, to, 2.0).iter().all(|p| p[0] <= 296.0));
+    }
+}

@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod app;
 pub mod blender;
+pub mod board;
 pub mod document;
 pub mod cards;
 pub mod game;
@@ -450,6 +451,60 @@ pub fn build() -> App<State> {
                     s.board_add_note();
                     if let Some(id) = s.board_pick {
                         s.board_move(id, 660.0, 242.0);
+                    }
+                    // The first two pictures docked and made larger, a text, an arrow and a ring drawn by hand.
+                    let of = |s: &app::State, kind: &str| s.board_items.iter().filter(|i| i.kind == kind).map(|i| i.id).collect::<Vec<_>>();
+                    if let (&[a, b, ..], &[.., note]) = (of(s, "image").as_slice(), of(s, "note").as_slice()) {
+                        s.board_pick_only(Some(a));
+                        s.board_press(b, true);
+                        s.board_grow(5.0);
+                        s.board_line_up(true);
+                        s.board_move(of(s, "note")[0], 22.0, 286.0);
+                        s.board_pick_only(Some(note));
+                        s.board_press(a, true);
+                        s.board_join();
+                        s.board_add_text();
+                        s.desk.text = s.board_pick.map(|id| (id, rune::TextEdit::new("The way in: the lamp leads the eye")));
+                        s.board_typed();
+                        s.board_text_done();
+                        if let Some(id) = s.board_pick {
+                            s.board_move(id, 308.0, 330.0);
+                        }
+                        s.set_board_color(3);
+                        s.set_board_tool(board::Tool::Brush);
+                        s.board_hand_down([250.0, 90.0], false);
+                        for n in 1..=40 {
+                            let turn = n as f32 / 40.0 * std::f32::consts::TAU;
+                            s.board_hand_move([190.0 + 60.0 * turn.cos(), 90.0 + 44.0 * turn.sin()]);
+                        }
+                        s.board_drop(false);
+                        // A container around the two pictures, with a subtitle, and two shapes.
+                        s.set_board_tool(board::Tool::Move);
+                        s.set_board_color(0);
+                        s.board_pick_only(Some(a));
+                        s.board_press(b, true);
+                        let moved = s.board_moving();
+                        for _ in 0..2 {
+                            s.board_nudge(0.0, 1.0);
+                        }
+                        debug_assert_eq!(moved.len(), 2);
+                        s.board_add_container();
+                        s.set_board_color(2);
+                        s.desk.text = s.board_pick.map(|id| (id, rune::TextEdit::new("The way to the station")));
+                        s.board_typed();
+                        s.board_text_done();
+                        for (tool, from, to, color, words) in [(board::Tool::Ellipse, [550.0, 396.0], [726.0, 484.0], 5, "Gate"), (board::Tool::Diamond, [770.0, 385.0], [946.0, 495.0], 1, "Open?")] {
+                            s.board_pick_only(None);
+                            s.set_board_color(color);
+                            s.set_board_tool(tool);
+                            s.board_hand_down(from, false);
+                            s.board_hand_move(to);
+                            s.board_drop(false);
+                            s.desk.text = s.board_pick.map(|id| (id, rune::TextEdit::new(words)));
+                            s.board_typed();
+                            s.board_text_done();
+                        }
+                        s.board_set_text(|i| i.look = 0);
                     }
                 }
             }),
