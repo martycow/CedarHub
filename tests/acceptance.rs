@@ -71,6 +71,14 @@ impl Fixture {
             "texts-ai"
         } else if starts(&["tool-turn:"]) {
             "tool-turn"
+        } else if starts(&["web-method:"]) {
+            "web-method"
+        } else if starts(&["web-as:"]) {
+            "web-as"
+        } else if starts(&["play-sample:", "play-own:"]) {
+            "play-open"
+        } else if starts(&["shelf-new:"]) {
+            "shelf-new"
         } else if starts(&["tool-gradient:"]) {
             "tool-gradients"
         } else if starts(&["tool-log-file", "tool-log:"]) {
@@ -126,6 +134,15 @@ impl Fixture {
     fn doc_text(&self) -> String {
         self.rt.state.doc.as_ref().expect("a document is open").edit.text.clone()
     }
+    /// Opens a tool; the lower ones stand below the fold of their list.
+    fn tool(&mut self, tool: cedarhub::bench::Tool) {
+        self.rt.update(|s, _| s.open_tool(tool));
+        self.rt.frame(0.1);
+    }
+    fn press_return(&mut self) {
+        self.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        self.rt.frame(0.1);
+    }
     /// Runs frames until background work has landed its answer.
     fn settle(&mut self, what: &str, done: impl Fn(&State) -> bool) {
         for _ in 0..400 {
@@ -171,6 +188,10 @@ fn fixture() -> Fixture {
     rt.state.blender = None;
     // Nor its synth and its sound card.
     rt.state.rig = Box::new(cedarhub::audio::Silent);
+    // Nor the web.
+    rt.state.web_send = |_| Err("no network in tests".to_string());
+    // Nor the user's own shell, which would write into its history.
+    rt.state.terms.shell = ["/usr/bin/env", "-i", "PS1=ready> ", "HISTFILE=/dev/null", "/bin/sh"].map(String::from).to_vec();
     // Nor the real Unity relay.
     rt.state.unity_lister = |_, _| Err("no Unity in tests".to_string());
     rt.state.unity_caller = |_, _, _, _| Err("no Unity in tests".to_string());
@@ -6603,4 +6624,175 @@ fn tools_rename_and_count() {
     f.rt.update(|s, _| s.bench.craft.a = rune::TextEdit::new("one"));
     f.rt.frame(0.1);
     assert!(f.rt.find("tool-vector-error").is_some());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_terminal_runs_in_the_project() {
+    let mut f = fixture();
+    f.click("tab:Tools");
+    f.tool(cedarhub::bench::Tool::Terminal);
+    assert!(f.rt.find("term-none").is_some() && f.rt.state.terms.open.is_empty(), "nothing starts by itself");
+    f.click("term-new");
+    let shows = |s: &State, what: &str| s.terms.now().is_some_and(|t| t.text().contains(what));
+    f.settle("the shell", |s| shows(s, "ready>"));
+    // Started from the press, the keyboard is in it.
+    f.enter("pwd; echo $((40+2))");
+    f.press_return();
+    f.settle("an answer", |s| shows(s, "42") && shows(s, "/project"));
+    assert!(f.rt.state.terms.typed.text.is_empty());
+    let (rows, cols) = f.rt.state.terms.now().unwrap().size();
+    assert!(rows > 30 && cols > 100, "it fills its place: {rows} x {cols}");
+
+    // A pasted text goes in, and does not run before Return.
+    let clipboard = rune::clipboard::memory();
+    f.rt.use_clipboard(&clipboard);
+    clipboard.set_content(rune::ClipboardContent::new("echo pas''ted"));
+    f.cmd('v');
+    f.settle("the paste", |s| shows(s, "echo pas''ted"));
+    assert!(!shows(&f.rt.state, "\npasted"));
+    f.press_return();
+    f.settle("the echo", |s| shows(s, "\npasted"));
+
+    // Another project: what runs goes on. A closed tab ends its program.
+    f.click("term-new");
+    assert_eq!(f.rt.state.terms.open.len(), 2);
+    let first = f.rt.state.terms.open[0].0;
+    f.click(&format!("term-close:{}", f.rt.state.terms.at));
+    assert_eq!(f.rt.state.terms.at, first);
+    f.rt.update(|s, _| s.terms.now_mut().unwrap().send(b"exit 3\r"));
+    f.settle("the end", |s| s.terms.now().unwrap().over() == Some(3));
+    f.click(&format!("term-close:{first}"));
+    assert!(f.rt.find("term-none").is_some());
+}
+
+#[test]
+fn a_request_is_sent_read_and_kept() {
+    let mut f = fixture();
+    f.rt.state.web_send = |ask| {
+        if ask.url.ends_with("/old") { return Ok(cedarhub::http::Reply { status: 302, reason: "Found".into(), headers: vec![("Location".into(), "/new".into())], body: Vec::new(), cut: false, millis: 1 }); }
+        assert_eq!((ask.method.as_str(), ask.body.as_str()), ("POST", "{\"a\":1}"));
+        Ok(cedarhub::http::Reply { status: 201, reason: "Created".into(), headers: vec![("Content-Type".into(), "application/json".into())], body: b"{\"ok\":true}".to_vec(), cut: false, millis: 5 })
+    };
+    f.click("tab:Tools");
+    f.tool(cedarhub::bench::Tool::Http);
+    f.set_field("web-url", "example.com/old?token=abc");
+    f.rt.update(|s, _| s.web.url = rune::TextEdit::new("https://example.com/old"));
+    f.rt.frame(0.1);
+    f.click("web-send");
+    f.settle("an answer", |s| s.web.reply.is_some());
+    f.click("web-follow");
+    assert_eq!(f.rt.state.web.url.text, "https://example.com/new", "another address is only put into the field");
+
+    f.click("web-method:POST");
+    f.click("web-part:body");
+    f.rt.update(|s, _| { s.web.body = rune::TextEdit::new("{\"a\":1}"); s.web.headers = rune::TextEdit::new("Authorization: Bearer hunter2\nAccept: */*"); });
+    f.rt.frame(0.1);
+    f.click("web-send");
+    f.settle("an answer", |s| s.web.reply.as_ref().is_some_and(|r| r.status == 201));
+    assert_eq!(f.rt.state.web.text.as_deref(), Some("{\n  \"ok\": true\n}\n"));
+    f.click("tool-save");
+    f.click("tool-save-go");
+    assert_eq!(fs::read_to_string(f.root().join("Docs/response.json")).unwrap(), "{\"ok\":true}", "the file is the answer as it came");
+
+    f.click("web-keep");
+    let kept = fs::read_to_string(f.settings().with_file_name("requests.json")).unwrap();
+    assert!(kept.contains("example.com/new") && kept.contains("Accept") && !kept.contains("hunter2"), "{kept}");
+    f.click("web-kept:0");
+    assert!(f.rt.state.web.reply.is_none() && f.rt.state.web.method == "POST");
+    f.click("web-drop:0");
+    assert_eq!(f.rt.state.web.kept.len(), 1, "the first press only asks");
+    f.click("web-drop:0");
+    assert!(f.rt.state.web.kept.is_empty());
+}
+
+#[test]
+fn a_script_is_played_and_its_wishes_wait() {
+    let mut f = fixture();
+    f.click("tab:Tools");
+    f.tool(cedarhub::bench::Tool::Play);
+    assert!(f.rt.find("play-drawn").is_some(), "the first sample draws");
+    assert!(f.rt.state.play.run.as_ref().unwrap().error().is_none());
+    f.rt.update(|s, _| { s.play.source = rune::TextEdit::new("const ui = require('@rune/ui'); let n = 0; module.exports = { render: () => ui.row({ key: 'burn', px: 12, py: 6, onPress: () => console.log('burnt ' + ++n) }, ['Burn']) };"); s.play_typed(); });
+    f.rt.frame(0.1);
+    f.click("burn");
+    f.click("burn");
+    assert_eq!(f.rt.state.play.run.as_ref().unwrap().console.borrow().last().unwrap().1, "burnt 2", "a press in what it draws reaches the script");
+    f.rt.update(|s, _| { s.play.source = rune::TextEdit::new("const c = require('cedar'); c.write('Docs/new.md', 'lamp ' + c.files().length); c.task('Light it'); c.task('Walk');"); s.play_typed(); });
+    f.rt.frame(0.1);
+    assert!(f.rt.find("play-drawn").is_none());
+    f.click("play-propose");
+    assert_eq!(f.rt.state.proposals.len(), 2);
+    assert!(f.rt.state.tasks.is_empty() && f.rt.find("play-propose").is_none());
+    f.click("play-write");
+    assert!(f.rt.state.prompt == Some(Prompt::Export) && !f.root().join("Docs/new.md").exists());
+    f.rt.update(|s, _| s.export_write());
+    f.rt.frame(0.1);
+    assert!(f.disk("Docs/new.md").starts_with("lamp "));
+    f.rt.update(|s, _| s.prompt_cancel());
+    f.rt.frame(0.1);
+
+    // A mistake says what it is, and the window goes on.
+    f.rt.update(|s, _| { s.play.source = rune::TextEdit::new("nothing.here"); s.play_typed(); });
+    f.rt.frame(0.1);
+    assert!(f.rt.state.play.run.as_ref().unwrap().error().unwrap().contains("nothing"));
+
+    f.set_field("play-as", "try");
+    f.click("play-keep-as");
+    assert_eq!(fs::read_to_string(f.settings().with_file_name("scripts").join("try.js")).unwrap(), "nothing.here");
+    // Another project: what ran had read the one before, so it starts anew.
+    f.rt.update(|s, _| { s.play.source = rune::TextEdit::new("console.log(require('cedar').files().length)"); s.play_typed(); });
+    let other = f.tmp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    f.rt.update(move |s, _| s.set_root(&other));
+    let said = f.rt.state.play.run.as_ref().map(|r| r.console.borrow()[0].1.clone());
+    assert!(said.is_none_or(|n| n == "0"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_macro_does_its_steps_one_after_another() {
+    let mut f = fixture();
+    f.click("tab:Tools");
+    f.tool(cedarhub::bench::Tool::Shelf);
+    f.set_field("shelf-name", "mark");
+    f.click("shelf-new:sh");
+    assert!(f.rt.state.shelf.text.text.starts_with("#!/bin/sh"));
+    f.rt.update(|s, _| s.shelf.text = rune::TextEdit::new("#!/bin/sh\nsleep 0.3\necho \"$CEDARHUB_PROJECT\" > mark.txt\n"));
+    f.rt.frame(0.1);
+    // With changes, nothing else is opened over them.
+    f.set_field("shelf-name", "Morning");
+    f.click("shelf-new:macro");
+    assert!(f.error().unwrap_or_default().contains("changes"));
+    f.click("shelf-save");
+    f.click("shelf-new:macro");
+    f.set_field("shelf-find", "mark");
+    f.click("shelf-add:Run mark.sh");
+    f.set_field("shelf-find", "settings");
+    f.press_return();
+    f.set_field("shelf-find", "go to tasks");
+    f.press_return();
+    let names: Vec<String> = f.rt.state.shelf.picked().unwrap().steps.iter().map(|s| s.label()).collect();
+    assert_eq!(names, ["Run mark.sh", "Settings", "Go to Tasks"]);
+    assert_eq!(cedarhub::macros::load(f.settings().parent().unwrap()).unwrap()[0].steps.len(), 3);
+
+    // From the search, as any command.
+    f.cmd('k');
+    f.enter("morning");
+    f.press_return();
+    f.settle("the script starts", |s| !s.terms.open.is_empty());
+    assert!(!f.rt.state.settings_open, "the next step waits for the script");
+    f.settle("Settings open", |s| s.settings_open);
+    assert!(f.disk("mark.txt").trim().ends_with("project"));
+    for _ in 0..5 { std::thread::sleep(std::time::Duration::from_millis(60)); f.rt.frame(0.1); }
+    assert!(f.rt.state.tab == Tab::Tools && f.rt.state.shelf.march.is_some(), "and for its dialog");
+    f.rt.update(|s, _| s.settings_open = false);
+    f.settle("the end", |s| s.shelf.march.is_none());
+    assert!(f.rt.state.tab == Tab::Tasks);
+
+    // A script that fails stops what follows.
+    fs::write(f.settings().with_file_name("scripts").join("mark.sh"), "exit 4\n").unwrap();
+    f.rt.update(|s, _| { s.set_tab(Tab::Log); s.run_macro("Morning"); });
+    f.settle("the stop", |s| s.shelf.march.is_none());
+    assert!(f.error().unwrap_or_default().contains('4') && !f.rt.state.settings_open);
 }

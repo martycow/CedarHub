@@ -236,7 +236,39 @@ pub fn tools(s: &mut State, tool: crate::bench::Tool) {
             s.show_commit(Some(hash));
             if let Some(text) = s.bench.changes.iter().find(|c| c.path.ends_with(".md") || c.path.ends_with(".cs")).cloned() { s.open_change(text); }
         },
+        Tool::Terminal | Tool::Http | Tool::Play | Tool::Shelf => workshop(s, tool),
         _ => {}
+    }
+}
+
+/// The same for the tools that run something. The shell is a plain one with nothing of the
+/// user's in it, and no request goes out.
+fn workshop(s: &mut State, tool: crate::bench::Tool) {
+    use crate::bench::Tool;
+    use crate::macros::{Macro, Step};
+    use crate::workshop::Pick;
+    use rune::TextEdit;
+    s.shelf.scripts = vec!["backup.sh".to_string(), "count words.js".to_string()];
+    s.shelf.macros = vec![
+        Macro { name: "Morning".to_string(), steps: vec![Step::Script("backup.sh".into()), Step::Tab(Tab::Tasks), Step::Act(crate::app::Act::Focus)] },
+        Macro { name: "End of the day".to_string(), steps: vec![Step::Act(crate::app::Act::EndDay), Step::Tool(Tool::Git)] },
+    ];
+    match tool {
+        Tool::Terminal => {
+            let sh = |name: &str, line: &str| crate::term::Launch { name: name.into(), command: vec!["/bin/sh".into(), "-c".into(), line.into()], env: vec![("HISTFILE".into(), "/dev/null".into()), ("PS1".into(), "demo $ ".into())], ..Default::default() };
+            s.start_term(sh("backup.sh", "exit 0"));
+            s.start_term(sh("Shell", "echo 'demo $ git log --oneline'; git log --oneline --color=always -6; echo; echo 'demo $ ./build.sh'; printf '\\033[32m  ok\\033[0m  242 scripts compiled\\n\\033[33mwarn\\033[0m  Lamp.cs(12): \\033[4mglow\\033[0m is never used\\n\\033[1;31mfail\\033[0m  Gate.cs(31): ; expected\\n\\033[7m 1 of 242 \\033[0m \\033[38;5;141m####\\033[38;5;60m####\\033[0m\\n\\n'; exec /bin/sh -i"));
+            for _ in 0..100 { if s.terms.now().is_some_and(|t| t.text().trim_end().ends_with('$')) { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        }
+        Tool::Http => {
+            s.web.url = TextEdit::new("https://api.example.com/items?kind=lamp");
+            s.web.headers = TextEdit::new("Accept: application/json\nAuthorization: Bearer ...\n");
+            let reply = crate::http::Reply { status: 200, reason: "OK".into(), headers: vec![("content-type".into(), "application/json".into())], body: br#"{"items":[{"id":"lamp","price":12,"burns":90},{"id":"old-lamp","price":4,"burns":20}],"next":null}"#.to_vec(), cut: false, millis: 142 };
+            (s.web.went, s.web.text, s.web.reply) = (s.web.url.text.clone(), reply.text(), Some(reply));
+            s.web.kept = [("GET", "https://api.example.com/items"), ("POST", "https://api.example.com/scores")].map(|(m, u)| crate::http::Ask { method: m.into(), url: u.into(), headers: Vec::new(), body: String::new() }).to_vec();
+        }
+        Tool::Play => { s.play.source = TextEdit::new(crate::play::SAMPLES[0].1); s.play_run(); }
+        _ => s.shelf.pick = Some(Pick::Macro("Morning".into())),
     }
 }
 

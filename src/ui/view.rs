@@ -449,7 +449,7 @@ fn status_bar(s: &State, t: &Theme) -> El {
     // Work in the background shows here from every screen, also when its own panel is hidden.
     {
         use crate::app::Busy;
-        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update"), (Busy::Previews, "Blender is drawing model previews")];
+        let names = [(Busy::Generate, "Generating"), (Busy::Ai, "AI is answering"), (Busy::Chat, "AI chat is answering"), (Busy::Blender, "Blender is working"), (Busy::Unity, "Unity is working"), (Busy::Models, "Asking for models"), (Busy::Update, "Update"), (Busy::Previews, "Blender is drawing model previews"), (Busy::Web, "Waiting for an answer")];
         if let Some((name, secs)) = names.iter().find_map(|(kind, name)| s.busy(*kind).map(|secs| (*name, secs))) {
             bar = bar.child(row().key("status-busy").gap(8.0).items_center()
                 .child(busy_cells(t, s.busy_frame, 5.0))
@@ -748,6 +748,11 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
         return true;
+    }
+    // Off macOS the shortcuts are on Ctrl, and in a terminal Ctrl belongs to the program there.
+    // Ctrl+K stays the way out.
+    if cfg!(not(target_os = "macos")) && ev.mods.ctrl && !ev.is_command('k') && tx.focused().is_some_and(|key| key.ends_with("term-type")) {
+        return false;
     }
     if ev.is_command('k') && !s.settings_open {
         // Cmd+K finds and does; Cmd+Shift+K puts a [[...]] link into the text.

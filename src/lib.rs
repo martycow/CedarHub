@@ -19,6 +19,7 @@ pub mod focus;
 pub mod goals;
 pub mod scripts;
 pub mod sheets;
+pub mod term;
 pub mod texts;
 pub mod cards;
 pub mod formats;
@@ -27,6 +28,8 @@ pub mod keys;
 pub mod generate;
 pub mod leonardo;
 pub mod markdown;
+pub mod http;
+pub mod macros;
 pub mod mcp;
 pub mod mcp_client;
 pub mod settings;
@@ -44,6 +47,7 @@ pub mod music;
 pub mod paths;
 pub mod numbers;
 pub mod pixels;
+pub mod play;
 pub mod presets;
 pub mod previews;
 pub mod project;
@@ -53,6 +57,7 @@ pub mod unity;
 pub mod store;
 pub mod studio;
 pub mod ui;
+pub mod workshop;
 pub mod workspace;
 
 use rune::{App, AppSpec, CloseResponse, QuitResponse};
@@ -591,6 +596,12 @@ pub fn build() -> App<State> {
             ("tool-vectors", |s| samples::tools(s, bench::Tool::Vectors)),
             ("tool-sounds", |s| samples::tools(s, bench::Tool::Sounds)),
             ("tool-rename", |s| samples::tools(s, bench::Tool::Rename)),
+            ("tool-terminal", |s| samples::tools(s, bench::Tool::Terminal)),
+            ("tool-http", |s| samples::tools(s, bench::Tool::Http)),
+            ("tool-play", |s| samples::tools(s, bench::Tool::Play)),
+            ("tool-play-wishes", |s| { samples::tools(s, bench::Tool::Play); s.play.source = rune::TextEdit::new(play::SAMPLES.last().expect("there are samples").1); s.play_run(); }),
+            ("tool-shelf", |s| samples::tools(s, bench::Tool::Shelf)),
+            ("tool-shelf-script", |s| { samples::tools(s, bench::Tool::Shelf); let text = macros::Lang::Shell.first(); (s.shelf.text, s.shelf.saved) = (rune::TextEdit::new(text), text.to_string()); s.shelf.pick = Some(workshop::Pick::Script("backup.sh".into())); }),
             ("tool-many", |s| { samples::tools(s, bench::Tool::Atlas); s.ask_tool_file(bench::Goes::Tool); }),
             ("tool-save", |s| { samples::tools(s, bench::Tool::Mermaid); s.ask_tool_save(); }),
             ("tool-open", |s| { samples::tools(s, bench::Tool::Data); s.ask_tool_file(bench::Goes::Tool); }),
@@ -838,7 +849,7 @@ pub fn build() -> App<State> {
             s.rig = Box::new(audio::Devices::default());
         }),
         // Background answers (an AI reply, a Keychain lookup) land here.
-        poll: Some(|s, _, tx| {
+        poll: Some(|s, now, tx| {
             let changed = s.poll();
             // A timer moved the screenshots on: nothing in the window asked for it, so the
             // commit is told to play the change.
@@ -864,7 +875,12 @@ pub fn build() -> App<State> {
             if let Some(next) = next {
                 tx.wake_after(next);
             }
-            changed | pulled | beat | second
+            let (step, next) = s.macro_tick(tx);
+            if let Some(next) = next {
+                tx.wake_after(next);
+            }
+            let played = s.play.run.as_ref().is_some_and(|r| r.script.poll(now, tx));
+            changed | pulled | beat | second | step | played
         }),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };

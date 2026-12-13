@@ -23,11 +23,12 @@ pub fn head(_: &State, _: &Theme) -> Vec<El> {
 }
 
 pub fn is_menu(id: &str) -> bool {
-    matches!(id, "tool-turn" | "tool-diagrams" | "tool-logs" | "tool-outlines" | "tool-commit" | "tool-template" | "tool-gradients")
+    matches!(id, "tool-turn" | "tool-diagrams" | "tool-logs" | "tool-outlines" | "tool-commit" | "tool-template" | "tool-gradients" | "web-method" | "web-as" | "play-open" | "shelf-new")
 }
 
 pub fn open_menu(s: &State, t: &Theme, id: &str) -> El {
     match id {
+        "web-method" | "web-as" | "play-open" | "shelf-new" => super::workshop::open_menu(s, t, id),
         "tool-turn" => menu(t, "tool-turn", "Turn into", Align::End, Form::ALL.into_iter().filter(|f| *f != s.bench.form).map(|f| Item::new(format!("tool-turn:{}", f.ext()), f.label(), move |s, _| s.data_turn(f))).collect()),
         "tool-diagrams" => menu(t, "tool-diagrams", "Start from", Align::End, std::iter::once(Item::head("In place of the text")).chain(DIAGRAMS.iter().map(|(name, source)| Item::new(format!("tool-diagram:{name}"), *name, move |s, _| {
             s.bench.mermaid.undo_group(|e| { e.set_selection(0, e.text.len()); e.insert(source); });
@@ -79,6 +80,7 @@ pub fn page(s: &State, t: &Theme) -> El {
         Tool::Script => script(s, t),
         Tool::Folders => folders(s, t),
         Tool::Guid => guid(s, t),
+        Tool::Terminal | Tool::Http | Tool::Play | Tool::Shelf => super::workshop::page(s, t, room),
         _ => super::crafts::page(s, t, room),
     };
     row().grow(1.0).h_full().min_w(0.0).gap(12.0)
@@ -88,7 +90,7 @@ pub fn page(s: &State, t: &Theme) -> El {
 
 // ── Parts ───────────────────────────────────────────────────────────────────────────────────
 
-type Edit = fn(&mut State) -> &mut TextEdit;
+pub(super) type Edit = fn(&mut State) -> &mut TextEdit;
 
 /// The head of a tool: what it opens and what it does, on one line or two.
 pub(super) fn bar(t: &Theme, parts: Vec<El>) -> El {
@@ -100,13 +102,13 @@ pub(super) fn sheet(t: &Theme, parts: Vec<El>) -> El {
 }
 
 /// A field for a text of many lines in a font of one width.
-fn area(s: &State, t: &Theme, key: &str, label: &str, hint: &str, edit: &TextEdit, get: Edit) -> El {
+pub(super) fn area(s: &State, t: &Theme, key: &str, label: &str, hint: &str, edit: &TextEdit, get: Edit) -> El {
     unwrapped(s, text_input(edit, t.mono_small).key(key.to_string()).label(label.to_string()).color(t.ink).placeholder(hint.to_string(), t.ink_muted)).w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(get).on_submit(move |s: &mut State, _| get(s).insert("\n"))
 }
 
 /// The scrolled place of an [`area`].
-fn place(s: &State, t: &Theme, key: &str, field: El) -> El {
+pub(super) fn place(s: &State, t: &Theme, key: &str, field: El) -> El {
     let viewport = col().key(key.to_string()).w_full().grow(1.0).min_h(0.0).child(col().w_full().px(16.0).pt(12.0).pb(30.0).child(field));
     scroll_text(s, t, viewport)
 }
@@ -117,14 +119,14 @@ pub(super) fn shown(t: &Theme, key: &str, inner: El) -> El {
 }
 
 /// A part of a tool under its caption.
-fn part(t: &Theme, name: &str, side: Vec<El>, inner: El) -> El {
+pub(super) fn part(t: &Theme, name: &str, side: Vec<El>, inner: El) -> El {
     col().w_full().grow(1.0).h(0.0).min_h(0.0)
         .child(row().w_full().min_h(36.0).px(16.0).py(4.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.edge).child(caption(t, name, t.ink_muted)).child(spacer()).children(side))
         .child(inner)
 }
 
 /// Two parts beside each other, or one over the other where they would be too narrow.
-fn two(t: &Theme, beside: bool, a: El, b: El) -> El {
+pub(super) fn two(t: &Theme, beside: bool, a: El, b: El) -> El {
     if beside {
         row().w_full().grow(1.0).min_h(0.0).child(col().w(0.0).grow(1.0).min_w(0.0).h_full().child(a)).child(col().w(0.0).grow(1.0).min_w(0.0).h_full().border_sides([0.0, 0.0, 0.0, 1.0], t.edge).child(b))
     } else {

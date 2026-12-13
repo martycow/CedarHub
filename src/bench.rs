@@ -40,16 +40,25 @@ pub enum Tool {
     Vectors,
     Sounds,
     Rename,
+    Terminal,
+    Http,
+    Play,
+    Shelf,
 }
 
 impl Tool {
-    pub const GROUPS: [(&'static str, &'static [Tool]); 5] = [
+    pub const GROUPS: [(&'static str, &'static [Tool]); 6] = [
         ("Texts", &[Tool::Data, Tool::Diff, Tool::Regex, Tool::Markdown, Tool::Mermaid]),
         ("Pictures", &[Tool::Colour, Tool::Gradient, Tool::Noise, Tool::Atlas, Tool::Sheet, Tool::Resize]),
         ("Numbers", &[Tool::Units, Tool::Vectors, Tool::Guid]),
         ("Files", &[Tool::Rename, Tool::Sounds, Tool::Folders, Tool::Script]),
         ("Look inside", &[Tool::Git, Tool::Log, Tool::Sql]),
+        ("Run", &[Tool::Terminal, Tool::Http, Tool::Play, Tool::Shelf]),
     ];
+
+    pub fn all() -> impl Iterator<Item = Tool> {
+        Tool::GROUPS.iter().flat_map(|(_, tools)| tools.iter().copied())
+    }
 
     pub fn id(self) -> &'static str {
         match self {
@@ -74,6 +83,10 @@ impl Tool {
             Tool::Vectors => "vectors",
             Tool::Sounds => "sounds",
             Tool::Rename => "rename",
+            Tool::Terminal => "terminal",
+            Tool::Http => "http",
+            Tool::Play => "play",
+            Tool::Shelf => "shelf",
         }
     }
 
@@ -100,6 +113,10 @@ impl Tool {
             Tool::Vectors => "Vectors",
             Tool::Sounds => "Convert sounds",
             Tool::Rename => "Rename files",
+            Tool::Terminal => "Terminal",
+            Tool::Http => "HTTP client",
+            Tool::Play => "Script playground",
+            Tool::Shelf => "Scripts and macros",
         }
     }
 
@@ -127,6 +144,10 @@ impl Tool {
             Tool::Vectors => "calculator distance angle dot cross coordinates quaternion",
             Tool::Sounds => "audio converter wav ogg mp3",
             Tool::Rename => "batch renamer names",
+            Tool::Terminal => "shell console command line zsh bash",
+            Tool::Http => "request api rest get post curl web",
+            Tool::Play => "javascript js rune sandbox code",
+            Tool::Shelf => "automation my own shell javascript steps",
         }
     }
 
@@ -363,12 +384,24 @@ impl Bench {
     }
 }
 
+/// Replaces the whole text of a field as one step of its Undo.
+pub(crate) fn refill(edit: &mut TextEdit, text: &str) {
+    edit.undo_group(|e| {
+        e.set_selection(0, e.text.len());
+        e.insert(text);
+        e.set_selection(0, 0);
+    });
+}
+
 impl State {
     pub fn set_tool(&mut self, tool: Tool) {
         (self.bench.tool, self.bench.copied, self.bench.shown) = (tool, "", SHOWN);
         self.menu = None;
         match tool {
             Tool::Git => self.bench_git(),
+            Tool::Http => self.web_load(),
+            Tool::Shelf => self.shelf_load(),
+            Tool::Play => if self.play.run.is_none() && self.play.live { self.play_run(); },
             Tool::Rename => { let dir = self.bench.craft.dir.clone(); self.names_in(&dir); }
             Tool::Log if self.bench.log.is_none() => if let Some((name, path)) = (self.unity_logs)().into_iter().next() { self.open_log(&name, &path) },
             _ => {}
@@ -485,6 +518,7 @@ impl State {
             Tool::Data => format!("Docs/data.{}", b.form.ext()),
             Tool::Markdown => "Docs/note.md".to_string(),
             Tool::Mermaid => "Docs/diagram.mmd".to_string(),
+            Tool::Http => match &self.web.reply { Some(r) => format!("Docs/response.{}", r.ext()), None => return },
             _ => match craft { Some(path) => path, None => return },
         };
         b.save_path = TextEdit::new(b.source().map_or(usual, |p| slashed(p)));
@@ -506,7 +540,12 @@ impl State {
             }
             return;
         }
-        let text = match tool { Tool::Data => &self.bench.data.text, Tool::Markdown => &self.bench.markdown.text, _ => &self.bench.mermaid.text }.clone();
+        let body = match tool {
+            Tool::Data => Body::Text(self.bench.data.text.clone()),
+            Tool::Markdown => Body::Text(self.bench.markdown.text.clone()),
+            Tool::Http => Body::Bytes(self.web.reply.as_ref().map(|r| r.body.clone()).unwrap_or_default()),
+            _ => Body::Text(self.bench.mermaid.text.clone()),
+        };
         let rel = match self.named(&root, &typed) {
             Ok(rel) => rel,
             Err(e) => { self.bench.save_error = e; return; }
@@ -517,9 +556,9 @@ impl State {
             if self.doc.as_ref().is_some_and(|d| d.rel == rel && d.dirty()) {
                 return self.error(format!("{} is open in Project Files with unsaved changes. Save or discard them first.", slashed(&rel)));
             }
-            return self.ask_export(format!("The text of {} into a file that is there already.", tool.label()), false, vec![(rel, Body::Text(text))]);
+            return self.ask_export(format!("The text of {} into a file that is there already.", tool.label()), false, vec![(rel, body)]);
         }
-        match crate::exports::write(&root, &rel, &Body::Text(text)) {
+        match crate::exports::write(&root, &rel, &body) {
             Ok(()) => {
                 self.rebuild_rows();
                 self.notice = Some(Notice::Info(format!("Saved {}", slashed(&rel))));
@@ -546,19 +585,10 @@ impl State {
         self.named(root, &slashed(rel))
     }
 
-    /// Replaces the whole text of a field as one step of its Undo.
-    fn refill(edit: &mut TextEdit, text: &str) {
-        edit.undo_group(|e| {
-            e.set_selection(0, e.text.len());
-            e.insert(text);
-            e.set_selection(0, 0);
-        });
-    }
-
     pub fn data_tidy(&mut self) {
         match formats::tidy(&self.bench.data.text, self.bench.form) {
             Ok((text, whole)) => {
-                Self::refill(&mut self.bench.data, &text);
+                refill(&mut self.bench.data, &text);
                 if !whole { self.notice = Some(Notice::Info("Only spaces and blank lines were tidied, so comments and the writing of values stay.".to_string())); }
             }
             Err(e) => self.error(e),
@@ -567,7 +597,7 @@ impl State {
 
     pub fn data_tight(&mut self) {
         match formats::json(&self.bench.data.text) {
-            Ok(node) => Self::refill(&mut self.bench.data, &formats::to_json(&node, true)),
+            Ok(node) => refill(&mut self.bench.data, &formats::to_json(&node, true)),
             Err(e) => self.error(e),
         }
     }
@@ -578,7 +608,7 @@ impl State {
         match made {
             Ok(text) => {
                 let lost = self.bench.form != Form::Json && self.bench.data.text.contains(if self.bench.form == Form::Xml { "<!--" } else { "#" });
-                Self::refill(&mut self.bench.data, &text);
+                refill(&mut self.bench.data, &text);
                 self.bench.form = to;
                 // It is another text now: Save does not go over the file it came from.
                 self.bench.from[0] = None;
@@ -617,7 +647,7 @@ impl State {
         let Some(doc) = self.doc.as_mut() else { return };
         let Some(form) = Form::of(&doc.name) else { return };
         match formats::tidy(&doc.edit.text, form) {
-            Ok((text, _)) => Self::refill(&mut doc.edit, &text),
+            Ok((text, _)) => refill(&mut doc.edit, &text),
             Err(e) => self.error(e),
         }
     }

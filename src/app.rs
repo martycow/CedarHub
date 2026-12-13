@@ -823,6 +823,9 @@ pub const ACTS: [(Act, &str, &str); 22] = [
 pub enum Go {
     Tab(Tab),
     Tool(crate::bench::Tool),
+    /// A script or a macro of the user's own, by its name.
+    Script(String),
+    Macro(String),
     Act(Act),
     Ref(crate::find::Ref),
     /// The board narrowed to one tag of tasks.
@@ -1059,10 +1062,12 @@ pub enum Busy {
     Update,
     /// Blender drawing the pictures of 3D models for the tiles.
     Previews,
+    /// The HTTP client waiting for an answer.
+    Web,
 }
 
 impl Busy {
-    pub const ALL: [Busy; 8] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Update, Busy::Previews];
+    pub const ALL: [Busy; 9] = [Busy::Ai, Busy::Chat, Busy::Generate, Busy::Models, Busy::Blender, Busy::Unity, Busy::Update, Busy::Previews, Busy::Web];
     /// How often the indicator steps, in milliseconds.
     pub const STEP_MS: u64 = 250;
 }
@@ -1192,7 +1197,7 @@ pub struct State {
     pub asset: Option<Asset>,
     /// Model viewer: the view when the drag that turns it began.
     pub model_grab: model::View,
-    waker: Option<Waker>,
+    pub(crate) waker: Option<Waker>,
     /// The tree row the New / Rename / Delete commands act on.
     pub selected: Option<PathBuf>,
     /// The field of the name dialog, and what is wrong with its content.
@@ -1276,6 +1281,14 @@ pub struct State {
     /// The Music section, and the sound and MIDI devices it uses.
     pub music: crate::studio::Desk,
     pub bench: crate::bench::Bench,
+    /// The tools that run something: terminals, the HTTP client, the playground, and the
+    /// user's own scripts and macros.
+    pub terms: crate::workshop::Terms,
+    pub web: crate::workshop::Web,
+    /// How a request of the HTTP client goes out; tests put a stand-in here.
+    pub web_send: crate::http::Sender,
+    pub play: crate::play::Play,
+    pub shelf: crate::workshop::Shelf,
     /// The logs Unity writes outside the project.
     pub unity_logs: fn() -> Vec<(String, PathBuf)>,
     pub rig: Box<dyn crate::audio::Rig>,
@@ -1647,6 +1660,11 @@ impl State {
             talk: Default::default(),
             music: Default::default(),
             bench: Default::default(),
+            terms: Default::default(),
+            web: Default::default(),
+            web_send: crate::http::send,
+            play: Default::default(),
+            shelf: Default::default(),
             unity_logs: crate::tools::unity_logs,
             rig: Box::new(crate::audio::Silent),
             commits: Vec::new(),
@@ -1886,6 +1904,8 @@ impl State {
                 self.focus = None;
                 (self.sheets, self.texts, self.talk, self.music) = Default::default();
                 self.bench.leave();
+                // A script read the project that was open.
+                self.play.run = None;
                 self.settings.last_root = Some(root.path().to_path_buf());
                 self.settings.remember(root.path());
                 self.menu = None;
@@ -5089,7 +5109,7 @@ impl State {
 
     /// Where the user's presets are kept: next to the settings file.
     /// The folder of the settings file, where presets, styles and the spending log live.
-    fn config_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn config_dir(&self) -> Option<PathBuf> {
         Some(self.settings_path.as_ref()?.parent()?.to_path_buf())
     }
 
@@ -6098,6 +6118,7 @@ impl State {
             return;
         }
         self.refresh_links();
+        self.shelf_load();
         self.palette_query = TextEdit::new("");
         self.palette_at = 0;
         self.palette_insert = insert;
@@ -6127,6 +6148,14 @@ impl State {
             for tool in crate::bench::Tool::GROUPS.iter().flat_map(|(_, tools)| *tools) {
                 if find::in_title(&words, &format!("tool {} {}", tool.label(), tool.words())) {
                     out.push(Found { go: Go::Tool(*tool), kind: "tool", title: tool.label().to_string(), line: String::new() });
+                }
+            }
+            if !words.is_empty() {
+                for m in self.shelf.macros.iter().filter(|m| find::in_title(&words, &format!("macro run {}", m.name))) {
+                    out.push(Found { go: Go::Macro(m.name.clone()), kind: "macro", title: format!("Run {}", m.name), line: format!("{} steps", m.steps.len()) });
+                }
+                for name in self.shelf.scripts.iter().filter(|n| find::in_title(&words, &format!("script run {n}"))) {
+                    out.push(Found { go: Go::Script(name.clone()), kind: "script", title: format!("Run {name}"), line: String::new() });
                 }
             }
         }
@@ -6225,7 +6254,12 @@ impl State {
         }
         match found.go {
             Go::Tab(tab) => self.set_tab(tab),
-            Go::Tool(tool) => self.open_tool(tool),
+            Go::Tool(tool) => {
+                self.open_tool(tool);
+                tx.scroll_into_view(format!("tool:{}", tool.id()));
+            }
+            Go::Script(name) => self.run_script(&name),
+            Go::Macro(name) => self.run_macro(&name),
             Go::Ref(to) => self.go(&to, tx),
             Go::TaskTag(tag) => {
                 self.set_tab(Tab::Tasks);
@@ -6236,41 +6270,46 @@ impl State {
                 self.set_tab(Tab::Media);
                 self.search_tag(&tag);
             }
-            Go::Act(act) => match act {
-                Act::Settings => self.open_settings(),
-                Act::Chat => self.toggle_chat(),
-                Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
-                Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
-                Act::Overview => { self.set_tab(Tab::Overview) }
-                Act::Graph => self.ask_graph(),
-                Act::Duck => self.ask_duck(),
-                Act::Focus => self.open_focus(),
-                Act::Play => {
-                    self.set_tab(Tab::Music);
-                    self.music_toggle();
-                }
-                Act::Devices => {
-                    self.set_tab(Tab::Music);
-                    self.ask_devices();
-                }
-                Act::EndDay => self.ask_day(),
-                Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
-                Act::NewProject => self.request(Intent::NewProject, tx),
-                Act::CollapseTree => { self.set_tab(Tab::Files); self.collapse_tree() }
-                Act::TagEditor => self.open_tag_editor(),
-                Act::GenImage | Act::GenModel | Act::GenSound | Act::GenMusic => {
-                    self.set_tab(Tab::Generate);
-                    self.ask_generate(match act {
-                        Act::GenImage => crate::generate::What::Image,
-                        Act::GenModel => crate::generate::What::Model,
-                        Act::GenMusic => crate::generate::What::Music,
-                        _ => crate::generate::What::Sound,
-                    });
-                }
-                Act::Save => { self.save(); }
-                Act::InsertPicture => self.ask_picture(),
-                Act::InsertLink => self.ask_palette(true),
-            },
+            Go::Act(act) => self.act(act, tx),
+        }
+    }
+
+    /// Does a command of the palette.
+    pub fn act(&mut self, act: Act, tx: &mut Tx) {
+        match act {
+            Act::Settings => self.open_settings(),
+            Act::Chat => self.toggle_chat(),
+            Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
+            Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
+            Act::Overview => { self.set_tab(Tab::Overview) }
+            Act::Graph => self.ask_graph(),
+            Act::Duck => self.ask_duck(),
+            Act::Focus => self.open_focus(),
+            Act::Play => {
+                self.set_tab(Tab::Music);
+                self.music_toggle();
+            }
+            Act::Devices => {
+                self.set_tab(Tab::Music);
+                self.ask_devices();
+            }
+            Act::EndDay => self.ask_day(),
+            Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
+            Act::NewProject => self.request(Intent::NewProject, tx),
+            Act::CollapseTree => { self.set_tab(Tab::Files); self.collapse_tree() }
+            Act::TagEditor => self.open_tag_editor(),
+            Act::GenImage | Act::GenModel | Act::GenSound | Act::GenMusic => {
+                self.set_tab(Tab::Generate);
+                self.ask_generate(match act {
+                    Act::GenImage => crate::generate::What::Image,
+                    Act::GenModel => crate::generate::What::Model,
+                    Act::GenMusic => crate::generate::What::Music,
+                    _ => crate::generate::What::Sound,
+                });
+            }
+            Act::Save => { self.save(); }
+            Act::InsertPicture => self.ask_picture(),
+            Act::InsertLink => self.ask_palette(true),
         }
     }
 
@@ -6551,6 +6590,7 @@ impl State {
         self.git_status.set_waker(waker.clone());
         self.bench.answer.set_waker(waker.clone());
         self.bench.craft.set_waker(waker.clone());
+        self.web.answer.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
         self.unity_tools_reply.set_waker(waker.clone());
@@ -6567,7 +6607,7 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
-        let mut drawn = self.previews_sync() | self.bench_poll();
+        let mut drawn = self.previews_sync() | self.bench_poll() | self.web_poll();
         if let Some(status) = self.git_status.take() {
             self.commit_desk.status = status.ok();
             drawn = true;
@@ -7633,12 +7673,13 @@ impl State {
             Busy::Unity => self.unity_editor.as_ref().is_some_and(|u| matches!(u.stage, UnityStage::Listing | UnityStage::Running)),
             Busy::Previews => !self.preview_now.is_empty(),
             Busy::Update => matches!(self.update, UpdateState::Checking | UpdateState::Installing),
+            Busy::Web => self.web.answer.is_pending(),
         }
     }
 
     /// Notes when work started or ended, and keeps a tick going while any is running so the
     /// indicator moves. Called from `poll` and by every action that starts work.
-    fn busy_sync(&mut self) {
+    pub(crate) fn busy_sync(&mut self) {
         let mut any = false;
         for (i, kind) in Busy::ALL.into_iter().enumerate() {
             let busy = self.busy_now(kind);

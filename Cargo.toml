@@ -1,6 +1,6 @@
 [package]
 name = "cedarhub"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 publish = false
 
@@ -14,6 +14,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf38850
 # Scroll bars only; no syntax lexers or Markdown renderer.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2", default-features = false }
 rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2", version = "0.0.1" }
+# Scripts of the user: JavaScript in a sandbox that can draw Rune UI.
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2", version = "0.0.1", features = ["serde"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +32,9 @@ fancy-regex = "0.21.0"
 roxmltree = "0.21.2"
 toml = { version = "1.2.3", features = ["preserve_order"] }
 vorbis_rs = "0.5.6"
+# The terminal: a shell on a pseudo terminal, and what it writes as a grid of cells.
+portable-pty = "0.9.0"
+vt100 = "0.16.2"
 
 [dev-dependencies]
 tempfile = "3"

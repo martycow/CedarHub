@@ -31,3 +31,5 @@ mod crafts;
 mod tools;
 pub mod theme;
 pub mod view;
+mod workshop;
+pub use workshop::script_look;
