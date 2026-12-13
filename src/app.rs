@@ -105,6 +105,8 @@ pub enum Tab {
     Data,
     /// The texts of the game in two languages.
     Texts,
+    /// The music of the game: written here, played on a synth, laid in layers and states.
+    Music,
 }
 
 /// The size of a board's canvas, in points, and the grid its items snap to.
@@ -276,7 +278,7 @@ pub const TIMELINE_DAYS: i64 = 126;
 impl Tab {
     /// The sections in the order of the strip (user request 2026-12-12), the first one shown
     /// when the app starts.
-    pub const ALL: [Tab; 15] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
+    pub const ALL: [Tab; 16] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
 
     /// The name on the strip.
     pub fn label(self) -> &'static str {
@@ -292,6 +294,7 @@ impl Tab {
             Tab::Dialogues => "Dialogues",
             Tab::Data => "Data Tables",
             Tab::Texts => "Localization",
+            Tab::Music => "Music",
             Tab::Media => "Media",
             Tab::Log => "Log",
             Tab::Stats => "Stats",
@@ -308,13 +311,14 @@ impl Tab {
             Tab::Maps => "Maps",
             Tab::Data => "Data",
             Tab::Texts => "Texts",
+            Tab::Music => "Music",
             other => other.label(),
         }
     }
 
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music)
     }
 
     /// The kind of boards a section shows: moodboards (`mood`) or world maps (`map`).
@@ -329,7 +333,7 @@ impl Tab {
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts => None,
+            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -580,6 +584,10 @@ pub enum Prompt {
     Column,
     /// Waits for Take or Cancel before the texts of a CSV file come into Localization.
     Texts,
+    /// The synth, the keyboard and the input of the Music section.
+    Devices,
+    /// The picker of a sound of the project for a cell of a piece, or for the start of a state.
+    Sound,
     /// Waits for Create or Cancel before the project folder becomes a git repository.
     GitInit,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
@@ -775,10 +783,12 @@ pub enum Act {
     Duck,
     Focus,
     EndDay,
+    Play,
+    Devices,
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 20] = [
+pub const ACTS: [(Act, &str, &str); 22] = [
     (Act::Save, "Save", "write store cmd+s"),
     (Act::NewFile, "New file", "create add document note"),
     (Act::NewFolder, "New folder", "create add directory"),
@@ -794,6 +804,8 @@ pub const ACTS: [(Act, &str, &str); 20] = [
     (Act::Duck, "Rubber duck: say an idea, get tasks", "voice dictation speak brain dump"),
     (Act::Focus, "Focus on one task", "timer pomodoro concentrate round"),
     (Act::EndDay, "Finish the day", "end summary dev log time spent"),
+    (Act::Play, "Play or stop the music", "piece synth sequencer tune"),
+    (Act::Devices, "Music devices", "midi synth keyboard audio input recorder"),
     (Act::TagEditor, "Edit tags", "rename delete colour"),
     (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
     (Act::Chat, "Show or hide the AI chat", "assistant panel"),
@@ -950,6 +962,8 @@ pub struct GenJob {
     pub record: (String, String),
     /// A variation: the file this generation starts from. Kept with a saved result.
     pub parent: Option<PathBuf>,
+    /// Music asked for from the Music section: the piece, the part and the state it is for.
+    pub stem: Option<(i64, u32, u32)>,
     pub stage: GenStage,
     pub results: Vec<GenResult>,
     /// The result on show, when several pictures came back.
@@ -1253,6 +1267,9 @@ pub struct State {
     pub sheets: crate::sheets::Desk,
     pub texts: crate::texts::Desk,
     pub talk: crate::dialogue::Desk,
+    /// The Music section, and the sound and MIDI devices it uses.
+    pub music: crate::studio::Desk,
+    pub rig: Box<dyn crate::audio::Rig>,
     pub picture_use: PictureUse,
     /// What the picture form takes from the project, kept while CedarHub runs, and the field
     /// that narrows the list they are picked from.
@@ -1615,6 +1632,8 @@ impl State {
             sheets: Default::default(),
             texts: Default::default(),
             talk: Default::default(),
+            music: Default::default(),
+            rig: Box::new(crate::audio::Silent),
             commits: Vec::new(),
             repo: None,
             git_reader: crate::gitlog::read,
@@ -1833,7 +1852,7 @@ impl State {
         self.notice = Some(Notice::Error(e.to_string()));
     }
 
-    fn persist_settings(&mut self) {
+    pub(crate) fn persist_settings(&mut self) {
         if let Some(path) = self.settings_path.clone()
             && let Err(e) = self.settings.save(&path)
         {
@@ -1848,7 +1867,7 @@ impl State {
         match Root::open(path) {
             Ok(root) => {
                 self.focus = None;
-                (self.sheets, self.texts, self.talk) = Default::default();
+                (self.sheets, self.texts, self.talk, self.music) = Default::default();
                 self.settings.last_root = Some(root.path().to_path_buf());
                 self.settings.remember(root.path());
                 self.menu = None;
@@ -3373,6 +3392,7 @@ impl State {
             Tab::Data => { self.cell_done(false); }
             Tab::Dialogues => self.keep_node(),
             Tab::Texts if self.texts.dirty() => { self.save_text(); }
+            Tab::Music => self.keep_music(),
             _ => {}
         }
     }
@@ -3381,11 +3401,13 @@ impl State {
     /// of a round in focus.
     pub fn settle(&mut self) {
         self.keep_typing();
+        self.music_stop();
         self.focus_end();
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.keep_typing();
+        self.music_stop();
         // A file shown in Generate stays there: it does not follow to Media, nor the other way.
         if tab != self.tab && self.media_view && (tab == Tab::Generate || self.tab == Tab::Generate) {
             self.close_asset();
@@ -3427,6 +3449,8 @@ impl State {
         match tab {
             Tab::Data => self.refresh_sheets(),
             Tab::Texts => self.refresh_texts(),
+            // The map shows what plays at a place.
+            Tab::Music | Tab::Maps => self.refresh_music(),
             Tab::Dialogues => self.refresh_talk(),
             _ => {}
         }
@@ -6180,6 +6204,14 @@ impl State {
                 Act::Graph => self.ask_graph(),
                 Act::Duck => self.ask_duck(),
                 Act::Focus => self.open_focus(),
+                Act::Play => {
+                    self.set_tab(Tab::Music);
+                    self.music_toggle();
+                }
+                Act::Devices => {
+                    self.set_tab(Tab::Music);
+                    self.ask_devices();
+                }
                 Act::EndDay => self.ask_day(),
                 Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
                 Act::NewProject => self.request(Intent::NewProject, tx),
@@ -6455,6 +6487,13 @@ impl State {
 
 /// AI: settings, API keys and requests.
 impl State {
+    /// Asks for another look at the state soon.
+    pub(crate) fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
+
     /// Background answers wake the window through `waker`.
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
@@ -6690,7 +6729,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts => None,
+            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
@@ -7111,7 +7150,7 @@ impl State {
             width: TextEdit::new(""), height: TextEdit::new(""),
             style_text: TextEdit::new(style_text), style_name: TextEdit::new(""),
             brief: TextEdit::new(""), shot: 0, refs: Vec::new(),
-            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(), parent: None,
+            cards_off: Vec::new(), cards_asked: Vec::new(), cards_written: Vec::new(), cast_text: String::new(), record: Default::default(), parent: None, stem: None,
             stage: GenStage::Edit, results: Vec::new(), shown: 0,
         });
     }
@@ -7506,6 +7545,7 @@ impl State {
         let image = what == crate::generate::What::Image;
         let stem = crate::generate::file_stem(&form.prompt.text);
         let record = form.record.clone();
+        let stem_of = form.stem.take();
         let parent = form.parent.as_deref().map(workspace::slashed).unwrap_or_default();
         let dir = self.gen_dir();
         let mut saved: Vec<PathBuf> = Vec::new();
@@ -7530,6 +7570,9 @@ impl State {
             self.rebuild_rows();
             self.refresh_media();
             self.refresh_generated();
+            if let Some(cell) = stem_of {
+                return self.stem_saved(cell, &first);
+            }
             self.open_media(&first, tx);
             self.notice = Some(Notice::Info(if saved.len() == 1 { format!("Saved {}", first.display()) } else { format!("Saved {} pictures in {}", saved.len(), workspace::slashed(&dir)) }));
         }

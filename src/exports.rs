@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 
 use crate::app::{Notice, Prompt, State};
-use crate::document::fingerprint;
+use crate::document::fingerprint_of;
 use crate::store::{Store, StoreError};
 use crate::workspace::{FsError, Root, slashed};
 
@@ -34,12 +34,50 @@ impl Fate {
     }
 }
 
+/// What a file of a plan holds.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Body {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Body::Text(text) => write!(f, "{text:?}"),
+            Body::Bytes(bytes) => write!(f, "{} bytes", bytes.len()),
+        }
+    }
+}
+
+impl Body {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Body::Text(text) => text.as_bytes(),
+            Body::Bytes(bytes) => bytes,
+        }
+    }
+}
+impl From<String> for Body {
+    fn from(text: String) -> Body {
+        Body::Text(text)
+    }
+}
+impl From<Vec<u8>> for Body {
+    fn from(bytes: Vec<u8>) -> Body {
+        Body::Bytes(bytes)
+    }
+}
+
+/// The largest file that is compared with what would be written.
+const MAX_SAME: u64 = 512 * 1024 * 1024;
+
 /// The files of one export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// What is exported, as a sentence of the confirmation.
     pub about: String,
-    pub files: Vec<(PathBuf, String, Fate)>,
+    pub files: Vec<(PathBuf, Body, Fate)>,
     /// Whether the files go into the Unity project.
     pub unity: bool,
 }
@@ -67,7 +105,7 @@ impl Store {
 }
 
 /// Makes the folder `dir` and those above it where they are missing.
-fn ensure_dir(root: &Root, dir: &Path) -> Result<(), FsError> {
+pub(crate) fn ensure_dir(root: &Root, dir: &Path) -> Result<(), FsError> {
     let mut at = PathBuf::new();
     for part in dir.components() {
         let next = at.join(part);
@@ -79,13 +117,13 @@ fn ensure_dir(root: &Root, dir: &Path) -> Result<(), FsError> {
     Ok(())
 }
 
-fn write(root: &Root, rel: &Path, text: &str) -> Result<(), FsError> {
+fn write(root: &Root, rel: &Path, body: &Body) -> Result<(), FsError> {
     let dir = rel.parent().unwrap_or(Path::new(""));
     ensure_dir(root, dir)?;
     if root.size(rel).is_none() {
         root.create_file(dir, &rel.file_name().unwrap_or_default().to_string_lossy())?;
     }
-    root.write_text(rel, text)
+    root.write_bytes(rel, body.bytes())
 }
 
 impl State {
@@ -99,21 +137,22 @@ impl State {
     }
 
     /// Shows what an export would write. Nothing is written here.
-    pub fn ask_export(&mut self, about: String, unity: bool, files: Vec<(PathBuf, String)>) {
+    pub fn ask_export(&mut self, about: String, unity: bool, files: Vec<(PathBuf, impl Into<Body>)>) {
         let Some(root) = self.root.clone() else { return };
         if self.prompt.is_some() || files.is_empty() {
             return;
         }
-        let files = files.into_iter().map(|(rel, text)| {
+        let files = files.into_iter().map(|(rel, body)| {
+            let body: Body = body.into();
             let fate = match root.size(&rel) {
                 None => Fate::New,
-                Some(_) => match root.read_text(&rel) {
-                    Ok(there) if there == text => Fate::Same,
-                    Ok(there) if self.store.as_ref().and_then(|s| s.exported_hash(&slashed(&rel)).ok().flatten()).is_some_and(|hash| hash == fingerprint(&there)) => Fate::Update,
+                Some(_) => match root.read_bytes(&rel, MAX_SAME) {
+                    Ok(there) if there == body.bytes() => Fate::Same,
+                    Ok(there) if self.store.as_ref().and_then(|s| s.exported_hash(&slashed(&rel)).ok().flatten()).is_some_and(|hash| hash == fingerprint_of(&there)) => Fate::Update,
                     _ => Fate::Foreign,
                 },
             };
-            (rel, text, fate)
+            (rel, body, fate)
         }).collect();
         self.export = Some(Plan { about, files, unity });
         self.prompt = Some(Prompt::Export);
@@ -124,15 +163,15 @@ impl State {
         let (Some(Prompt::Export), Some(plan), Some(root)) = (&self.prompt, self.export.take(), self.root.clone()) else { return };
         self.prompt = None;
         let mut written = 0;
-        for (rel, text, fate) in &plan.files {
+        for (rel, body, fate) in &plan.files {
             if *fate != Fate::Same {
-                if let Err(e) = write(&root, rel, text) {
+                if let Err(e) = write(&root, rel, body) {
                     self.error(format!("{e}. {written} of {} files were written.", plan.files.len()));
                     break;
                 }
                 written += 1;
             }
-            self.db(|store| store.set_exported_hash(&slashed(rel), &fingerprint(text)));
+            self.db(|store| store.set_exported_hash(&slashed(rel), &fingerprint_of(body.bytes())));
         }
         self.rebuild_rows();
         if written > 0 && !matches!(self.notice, Some(Notice::Error(_))) {

@@ -57,9 +57,14 @@ pub fn assemble(title: &str, sections: &[Section]) -> String {
 /// A short stable fingerprint of a text (FNV-1a, 64 bit), to tell whether an exported file
 /// still holds what was written. Not a security hash.
 pub fn fingerprint(text: &str) -> String {
+    fingerprint_of(text.as_bytes())
+}
+
+/// The same of a file that is not text.
+pub fn fingerprint_of(bytes: &[u8]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.bytes() {
-        h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    for byte in bytes {
+        h = (h ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{h:016x}")
 }

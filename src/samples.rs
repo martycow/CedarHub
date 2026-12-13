@@ -7,6 +7,38 @@ use crate::app::{State, Tab, TaskView};
 use crate::dialogue::View;
 use crate::store::{Kind, Store};
 
+/// A piece with its cells filled, played nowhere: `view` is shown.
+pub fn music(s: &mut State, view: crate::studio::View) {
+    use crate::music::{PATTERNS, Role};
+    s.set_tab(Tab::Music);
+    if s.music.list.is_empty() {
+        s.music.name = TextEdit::new("The shore at night");
+        s.add_piece();
+        let song = s.music.song.clone();
+        let named = |role: Role, n: usize| PATTERNS.iter().enumerate().filter(move |(_, p)| p.role == role).nth(n).map(|(i, _)| i);
+        for (i, state) in song.states.iter().enumerate() {
+            for part in &song.parts {
+                // Calm has no drums, and danger no melody.
+                if (i == 3 && part.role == Role::Drums) || (i == 1 && part.role == Role::Lead) { continue }
+                s.pick_cell(part.id, state.id);
+                if part.role == Role::Lead { s.clip_edit(|song, clip| clip.notes = song.idea(Role::Lead, state.id, 7 + i as u64)); } else if let Some(p) = named(part.role, i) { s.put_pattern(p); }
+            }
+        }
+        let (lead, explore) = (song.parts[3].id, song.states[0].id);
+        s.pick_cell(song.parts[1].id, explore);
+        s.part_edit(|p| p.synth = true);
+        s.pick_cell(lead, explore);
+        if s.blocks.is_empty() {
+            for title in ["Lighthouse", "Harbour", "Old chapel"] { s.create_record(Kind::Block, title); }
+        }
+        let places: Vec<String> = s.blocks.iter().filter(|b| b.category.eq_ignore_ascii_case("place")).map(|b| format!("place:{}", b.id)).collect();
+        if let Some(piece) = s.music.open {
+            for (target, state) in places.iter().zip([0, 3, 2]) { s.set_cue(target, Some((piece, song.states[state].id))); }
+        }
+    }
+    s.set_music_view(view);
+}
+
 /// A milestone with tasks under it: some done, one blocked, one late.
 pub fn milestones(s: &mut State) {
     if s.tasks.is_empty() {

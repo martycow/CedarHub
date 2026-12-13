@@ -7,6 +7,7 @@
 
 pub mod ai;
 pub mod app;
+pub mod audio;
 pub mod blender;
 pub mod board;
 pub mod dialogue;
@@ -33,6 +34,7 @@ pub mod find;
 pub mod gitlog;
 pub mod media;
 pub mod model;
+pub mod music;
 pub mod paths;
 pub mod presets;
 pub mod previews;
@@ -41,6 +43,7 @@ mod samples;
 pub mod stats;
 pub mod unity;
 pub mod store;
+pub mod studio;
 pub mod ui;
 pub mod workspace;
 
@@ -559,6 +562,13 @@ pub fn build() -> App<State> {
             ("texts", samples::texts),
             // Writes every export of the samples, to try them in Unity.
             ("exports", |s| { samples::texts(s); for ask in [State::export_texts, State::export_sheets, State::export_talk] { ask(s); s.export_write(); } }),
+            ("piece-files", |s| { samples::music(s, studio::View::Arrange); s.export_music(); s.export_write(); }),
+            ("piece", |s| samples::music(s, studio::View::Arrange)),
+            ("piece-drums", |s| { samples::music(s, studio::View::Arrange); let (p, st) = (s.music.song.parts[2].id, s.music.song.states[2].id); s.pick_cell(p, st); }),
+            ("piece-mix", |s| { samples::music(s, studio::View::Mix); s.set_intensity(0.7); }),
+            ("piece-cues", |s| samples::music(s, studio::View::Cues)),
+            ("piece-devices", |s| { samples::music(s, studio::View::Arrange); s.ask_devices(); s.music.ports = audio::Ports { midi_out: vec!["Minilogue XD".into()], midi_in: vec!["Minilogue XD".into()], audio_in: vec![("Scarlett Solo USB".into(), 2)] }; }),
+            ("piece-export", |s| { samples::music(s, studio::View::Arrange); s.export_music(); }),
             ("dialogue", |s| samples::talk(s, dialogue::View::Tree)),
             ("dialogue-graph", |s| samples::talk(s, dialogue::View::Graph)),
             ("dialogue-play", |s| samples::talk(s, dialogue::View::Play)),
@@ -791,7 +801,10 @@ pub fn build() -> App<State> {
                 }
             }),
         ],
-        setup: Some(|s, waker| s.set_waker(waker)),
+        setup: Some(|s, waker| {
+            s.set_waker(waker);
+            s.rig = Box::new(audio::Devices::default());
+        }),
         // Background answers (an AI reply, a Keychain lookup) land here.
         poll: Some(|s, _, tx| {
             let changed = s.poll();
@@ -808,11 +821,18 @@ pub fn build() -> App<State> {
             if let Some(next) = s.turn_tick() {
                 tx.wake_after(next);
             }
+            if s.tab == app::Tab::Music && std::mem::take(&mut s.music.home) {
+                ui::show_notes(s, tx);
+            }
+            let (beat, next) = s.music_tick();
+            if let Some(next) = next {
+                tx.wake_after(next);
+            }
             let (second, next) = s.focus_tick();
             if let Some(next) = next {
                 tx.wake_after(next);
             }
-            changed | pulled | second
+            changed | pulled | beat | second
         }),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };

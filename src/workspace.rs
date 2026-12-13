@@ -381,9 +381,14 @@ impl Root {
     /// Overwrites the existing file `rel` in place (keeps its inode, permissions and extended
     /// attributes). Never creates a file.
     pub fn write_text(&self, rel: &Path, text: &str) -> Result<(), FsError> {
+        self.write_bytes(rel, text.as_bytes())
+    }
+
+    /// The same for a file that is not text.
+    pub fn write_bytes(&self, rel: &Path, bytes: &[u8]) -> Result<(), FsError> {
         let full = self.resolve(rel)?;
         let mut file = fs::OpenOptions::new().write(true).truncate(true).open(&full).map_err(io_err("save", rel))?;
-        file.write_all(text.as_bytes()).map_err(io_err("save", rel))?;
+        file.write_all(bytes).map_err(io_err("save", rel))?;
         file.sync_all().map_err(io_err("save", rel))
     }
 }

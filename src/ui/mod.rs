@@ -15,6 +15,8 @@ mod generate;
 mod inbox;
 mod log;
 mod media;
+mod music;
+pub use music::show_notes;
 mod overview;
 pub mod read;
 mod record;

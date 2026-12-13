@@ -68,6 +68,8 @@ pub const H1_STEPS: Limits = Limits { min: 4, max: 10, default: 6 };
 pub const H2_STEPS: Limits = Limits { min: 3, max: 8, default: 4 };
 /// How many of the last projects are kept.
 pub const RECENT: usize = 8;
+/// The longest delay of a recording that is made up for, in milliseconds.
+pub const MAX_DELAY: u16 = 500;
 /// Project tree panel width in points.
 pub const TREE_WIDTH: Limits = Limits { min: 220, max: 560, default: 320 };
 
@@ -141,6 +143,16 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// The installed app looks for new commits when it starts.
     pub update_check: bool,
+    /// Music: the MIDI port of the synth and of the keyboard, whether the beat is sent too,
+    /// the sound input the synth is recorded from with its first channel (from 0) and whether
+    /// two channels are taken, and how late the sound comes back, in milliseconds.
+    pub midi_out: String,
+    pub midi_in: String,
+    pub midi_clock: bool,
+    pub audio_in: String,
+    pub audio_channel: u16,
+    pub audio_stereo: bool,
+    pub audio_delay: u16,
     /// The repository updates come from, when the user picked it; empty to look for it.
     pub update_repo: String,
 }
@@ -187,6 +199,13 @@ impl Default for Settings {
             mcp_off: String::new(),
             update_check: true,
             update_repo: String::new(),
+            midi_out: String::new(),
+            midi_in: String::new(),
+            midi_clock: false,
+            audio_in: String::new(),
+            audio_channel: 0,
+            audio_stereo: true,
+            audio_delay: 0,
         }
     }
 }
@@ -264,6 +283,13 @@ impl Settings {
                     s.block_order = by.to_setting(descending);
                 }
                 "block_folded" => s.block_folded = value.chars().filter(|c| !c.is_control()).take(4000).collect(),
+                "midi_out" => s.midi_out = value,
+                "midi_in" => s.midi_in = value,
+                "midi_clock" => s.midi_clock = value == "on",
+                "audio_in" => s.audio_in = value,
+                "audio_channel" => s.audio_channel = value.parse().unwrap_or(0).min(63),
+                "audio_stereo" => s.audio_stereo = value != "off",
+                "audio_delay" => s.audio_delay = value.parse().unwrap_or(0).min(MAX_DELAY),
                 "gen_dir" => s.gen_dir = value.chars().filter(|c| !c.is_control()).take(512).collect(),
                 "board_names" => s.board_names = value != "off",
                 "board_grid" => s.board_grid = value != "off",
@@ -313,7 +339,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -362,6 +388,22 @@ impl Settings {
             if !on {
                 lines.push(format!("{key} = \"off\""));
             }
+        }
+        for (key, value) in [("midi_out", &self.midi_out), ("midi_in", &self.midi_in), ("audio_in", &self.audio_in)] {
+            if !value.is_empty() {
+                lines.push(format!("{key} = {}", quote(value)));
+            }
+        }
+        for (key, value) in [("audio_channel", self.audio_channel), ("audio_delay", self.audio_delay)] {
+            if value > 0 {
+                lines.push(format!("{key} = \"{value}\""));
+            }
+        }
+        if self.midi_clock {
+            lines.push("midi_clock = \"on\"".to_string());
+        }
+        if !self.audio_stereo {
+            lines.push("audio_stereo = \"off\"".to_string());
         }
         if !self.media_tile.is_empty() {
             lines.push(format!("media_tile = {}", quote(&self.media_tile)));

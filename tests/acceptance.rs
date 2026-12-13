@@ -159,6 +159,8 @@ fn fixture() -> Fixture {
     rt.state.models_runner = |_, _, _| Err("no network in tests".to_string());
     // Nor the Blender of this computer.
     rt.state.blender = None;
+    // Nor its synth and its sound card.
+    rt.state.rig = Box::new(cedarhub::audio::Silent);
     // Nor the real Unity relay.
     rt.state.unity_lister = |_, _| Err("no Unity in tests".to_string());
     rt.state.unity_caller = |_, _, _, _| Err("no Unity in tests".to_string());
@@ -5501,7 +5503,7 @@ fn the_wizard_is_left_without_a_trace() {
 fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
     let mut f = fixture();
     let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Dialogues", "Data Tables", "Localization", "Media", "Log", "Stats", "AI Concepts"]);
+    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Dialogues", "Data Tables", "Localization", "Music", "Media", "Log", "Stats", "AI Concepts"]);
     f.click("tab:Overview");
     assert!(f.rt.state.game_shown());
     f.click("tab:Generate");
@@ -5933,4 +5935,283 @@ fn texts_are_taken_in_translated_after_a_look_and_go_old_when_the_source_changes
     f.click("texts-take");
     let text = |f: &Fixture, key: &str| f.rt.state.texts.list.iter().find(|e| e.name == key).map(|e| e.en.clone());
     assert_eq!((text(&f, "menu.start").as_deref(), text(&f, "items.key.title").as_deref()), (Some("Start"), Some("The key of {door}")));
+}
+
+/// A synth that comes back 10 ms after it was asked, and a sound card that plays when told.
+#[derive(Default)]
+struct Wired {
+    mixer: Option<std::sync::Arc<std::sync::Mutex<cedarhub::audio::Mixer>>>,
+    on: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    sender: cedarhub::audio::Sender,
+    wires: cedarhub::audio::Wires,
+    recording: bool,
+    frames: usize,
+    /// The messages sent, each with its frame since the start.
+    sent: Vec<(usize, [u8; 3])>,
+    keys: Vec<cedarhub::audio::Pressed>,
+}
+
+impl Wired {
+    fn play(&mut self, frames: usize) -> f32 {
+        let mut loud = 0f32;
+        let mixer = self.mixer.clone().expect("something plays");
+        for _ in 0..frames / 480 {
+            let mut mixer = mixer.lock().unwrap();
+            let due = self.sender.due(&mixer.loops, mixer.place, &self.on.lock().unwrap());
+            self.sent.extend(due.into_iter().map(|m| (self.frames, m)));
+            let mut out = [0f32; 960];
+            mixer.fill(&mut out, 2);
+            loud = out.iter().fold(loud, |a, v| a.max(v.abs()));
+            self.frames += 480;
+        }
+        loud
+    }
+}
+
+struct Plug(std::sync::Arc<std::sync::Mutex<Wired>>);
+
+impl cedarhub::audio::Rig for Plug {
+    fn ports(&self) -> cedarhub::audio::Ports {
+        cedarhub::audio::Ports { midi_out: vec!["Synth".into()], midi_in: vec!["Synth".into()], audio_in: vec![("Interface".into(), 2)] }
+    }
+    fn start(&mut self, mixer: std::sync::Arc<std::sync::Mutex<cedarhub::audio::Mixer>>, on: std::sync::Arc<std::sync::Mutex<Vec<bool>>>, wires: &cedarhub::audio::Wires, record: bool) -> Result<(), String> {
+        *self.0.lock().unwrap() = Wired { mixer: Some(mixer), on, wires: wires.clone(), recording: record, ..Wired::default() };
+        Ok(())
+    }
+    fn stop(&mut self) -> Option<cedarhub::audio::Take> {
+        let w = self.0.lock().unwrap();
+        w.recording.then(|| {
+            let lead = 1000;
+            let mut frames = vec![[0f32; 2]; lead + w.frames];
+            for (at, _) in w.sent.iter().filter(|(_, m)| m[0] & 0xf0 == 0x90) {
+                for (i, f) in frames.iter_mut().skip(lead + at + 480).take(2000).enumerate() { *f = [(i as f32 * 0.1).cos() * 0.5; 2]; }
+            }
+            cedarhub::audio::Take { frames, lead }
+        })
+    }
+    fn keys(&mut self) -> Vec<cedarhub::audio::Pressed> {
+        std::mem::take(&mut self.0.lock().unwrap().keys)
+    }
+}
+
+impl Fixture {
+    fn music_for(&mut self, rig: &std::sync::Arc<std::sync::Mutex<Wired>>, frames: usize) -> f32 {
+        let loud = rig.lock().unwrap().play(frames);
+        self.rt.update(|s, _| { s.music_tick(); });
+        self.rt.frame(0.1);
+        loud
+    }
+}
+
+fn the_store(f: &Fixture) -> cedarhub::store::Store {
+    cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap()
+}
+
+fn a_piece() -> (Fixture, std::sync::Arc<std::sync::Mutex<Wired>>) {
+    let mut f = fixture();
+    let rig = std::sync::Arc::new(std::sync::Mutex::new(Wired::default()));
+    f.rt.state.rig = Box::new(Plug(rig.clone()));
+    f.click("tab:Music");
+    f.click("piece-new");
+    f.enter("Night watch");
+    f.key(Key::Enter);
+    (f, rig)
+}
+
+#[test]
+fn a_piece_is_written_from_patterns_and_by_hand_and_undone() {
+    let (mut f, rig) = a_piece();
+    let notes = |f: &Fixture| f.rt.state.music.clip().map_or(0, |c| c.notes.len());
+    f.click("cell:Bass:Explore");
+    f.click("menu:music-pattern");
+    f.click("pattern:Octaves");
+    let laid = notes(&f);
+    assert!(laid > 8, "{laid}");
+    // The keyboard writes too: a note where it stands, and out again.
+    f.rt.update(|_, tx| tx.focus("music-roll", true));
+    f.rt.frame(0.1);
+    f.rt.state.music.at = (1, 30);
+    f.key(Key::Enter);
+    assert_eq!(notes(&f), laid + 1);
+    assert!(rig.lock().unwrap().play(4800) > 0.01, "a note just put is heard");
+    f.key(Key::Enter);
+    assert_eq!(notes(&f), laid);
+    f.click("music-undo");
+    f.click("music-undo");
+    f.click("music-undo");
+    assert_eq!(notes(&f), 0, "back before the pattern");
+    f.click("music-redo");
+    assert_eq!(notes(&f), laid);
+
+    // By hand: a press makes a note, a drag makes it longer, a press on it takes it out.
+    f.rt.update(|s, _| { s.clear_cell(); s.roll_down(4, 33, false, false); s.roll_move(9, 33); s.roll_up(false); });
+    let clip = f.rt.state.music.clip().unwrap().clone();
+    assert_eq!((clip.notes.len(), clip.notes[0].at, clip.notes[0].len), (1, 4, 6));
+    f.rt.update(|s, _| { s.roll_down(5, 33, false, false); s.roll_move(7, 35); s.roll_up(false); });
+    let n = f.rt.state.music.clip().unwrap().notes[0];
+    assert_eq!((n.at, n.key, n.len), (6, 35, 6));
+    f.rt.update(|s, _| { s.roll_down(6, 35, false, false); s.roll_up(false); });
+    assert_eq!(notes(&f), 0);
+    f.rt.frame(0.1);
+
+    // What is typed is kept when the hand goes elsewhere, and all of it is in the project.
+    f.rt.update(|s, _| { s.music.part_name = rune::TextEdit::new("Sub"); s.music.bpm = rune::TextEdit::new("120"); });
+    f.rt.frame(0.1);
+    f.click("tab:Tasks");
+    let store = the_store(&f);
+    let kept = store.pieces().unwrap();
+    let song = store.piece(kept[0].0).unwrap().unwrap();
+    assert_eq!((kept[0].1.as_str(), song.bpm, song.parts[1].name.as_str()), ("Night watch", 120.0, "Sub"));
+}
+
+#[test]
+fn the_music_goes_from_state_to_state_and_the_synth_is_played_and_recorded() {
+    let (mut f, rig) = a_piece();
+    f.rt.update(|s, _| { s.music.bpm = rune::TextEdit::new("240"); s.keep_music(); });
+    f.click("cell:Bass:Explore");
+    f.rt.update(|s, _| { s.section_edit(|x| x.bars = 1); s.put_idea(); });
+    f.rt.frame(0.1);
+    f.click("part-synth");
+
+    // Nothing is picked yet: Record opens Devices and starts nothing.
+    f.click("music-record");
+    assert!(f.rt.find("midi-out:Synth").is_some());
+    assert!(!f.rt.state.music.playing);
+    f.click("midi-out:Synth");
+    f.click("audio-in:Interface");
+    f.click("delay-measure");
+    f.music_for(&rig, 48_000 * 5 / 2);
+    assert_eq!(f.rt.state.settings.audio_delay, 10, "{:?}", f.rt.state.notice);
+    f.rt.update(|s, _| s.prompt_cancel());
+    f.rt.frame(0.1);
+
+    // The synth plays its part from Play, and the other state comes at the bar.
+    f.click("music-play");
+    f.music_for(&rig, 24_000);
+    assert!(rig.lock().unwrap().sent.iter().any(|(_, m)| m[0] & 0xf0 == 0x90));
+    assert_eq!(rig.lock().unwrap().wires.midi_out, "Synth");
+    f.click("music-view:mix");
+    f.click("go:Combat");
+    assert_eq!(f.rt.state.music.place.next, Some(2));
+    f.music_for(&rig, 48_000);
+    assert_eq!(f.rt.state.music.place.state, 2);
+    f.click("music-play");
+    assert!(!f.rt.state.music.playing);
+
+    // One round to bring the synth in, the second is kept as a file, moved by the delay.
+    f.click("music-view:arrange");
+    f.click("cell:Bass:Explore");
+    f.click("music-record");
+    f.music_for(&rig, 48_000 * 2);
+    assert!(f.rt.find("music-now").is_some() && f.rt.state.music.taking.is_some());
+    f.music_for(&rig, 48_000);
+    assert!(f.rt.state.music.taking.is_none(), "{:?}", f.rt.state.music.place);
+    let file = f.rt.state.music.clip().unwrap().file.clone();
+    assert_eq!(file, "Music/Night watch/takes/Explore - Bass.wav", "{:?}", f.rt.state.notice);
+    let sound = cedarhub::audio::read(fs::read(f.root().join(&file)).unwrap(), Path::new(&file)).unwrap();
+    let first = f.rt.state.music.clip().unwrap().notes[0];
+    assert_eq!((sound.len(), first.at), (48_000, 0));
+    assert!(sound[0][0].abs() > 0.4, "the loop begins with its first note: {:?}", cedarhub::music::onset(&sound));
+    // A second take gets a name of its own.
+    f.click("music-record");
+    f.music_for(&rig, 48_000 * 3);
+    assert_eq!(f.rt.state.music.clip().unwrap().file, "Music/Night watch/takes/Explore - Bass 2.wav");
+    assert!(f.root().join(&file).is_file());
+
+    // The file plays in place of the synth now, and follows a rename of its folder. With nothing
+    // in hand Space plays and stops.
+    f.rt.update(|_, tx| tx.blur());
+    f.rt.frame(0.1);
+    f.key(Key::Text(" ".to_string()));
+    assert!(f.music_for(&rig, 48_000) > 0.1);
+    assert!(rig.lock().unwrap().sent.is_empty());
+    f.click("music-play");
+    the_store(&f).rename_path(Path::new("Music"), Path::new("Tunes")).unwrap();
+    f.rt.update(|s, _| s.refresh_music());
+    assert_eq!(f.rt.state.music.clip().unwrap().file, "Tunes/Night watch/takes/Explore - Bass 2.wav");
+}
+
+#[test]
+fn keys_played_over_the_loop_become_notes() {
+    let (mut f, rig) = a_piece();
+    f.rt.update(|s, _| { s.settings.midi_in = "Synth".to_string(); s.music.bpm = rune::TextEdit::new("60"); s.keep_music(); });
+    f.rt.frame(0.1);
+    f.click("cell:Lead:Calm");
+    f.click("music-keys");
+    let press = |f: &mut Fixture, bytes: [u8; 3]| {
+        rig.lock().unwrap().keys.push((std::time::Instant::now(), bytes));
+        f.music_for(&rig, 0);
+    };
+    // Half a beat in: the third sixteenth, for a quarter note.
+    f.music_for(&rig, 24_000);
+    press(&mut f, [0x90, 72, 90]);
+    f.music_for(&rig, 48_000);
+    press(&mut f, [0x80, 72, 0]);
+    let notes = f.rt.state.music.clip().unwrap().notes.clone();
+    assert_eq!(notes.iter().map(|n| (n.at, n.key, n.len, n.vel)).collect::<Vec<_>>(), [(2, 72, 4, 90)]);
+    f.click("music-keys");
+    assert!(!f.rt.state.music.playing);
+}
+
+#[test]
+fn music_is_given_to_places_and_exported_for_fmod() {
+    use cedarhub::store::Kind;
+    let (mut f, _) = a_piece();
+    fs::create_dir_all(f.root().join("Sound")).unwrap();
+    fs::write(f.root().join("Sound/Game.fspro"), "<xml/>").unwrap();
+    f.click("cell:Drums:Combat");
+    f.click("music-idea");
+    let place = f.rt.state.create_record(Kind::Block, "Harbour").unwrap();
+    f.rt.update(|s, _| { s.open_record(Kind::Block, &place); s.block_draft.as_mut().unwrap().extra = rune::TextEdit::new("Place"); s.save_record(Kind::Block); });
+    f.rt.frame(0.1);
+    f.click("tab:Music");
+    f.click("music-view:cues");
+    f.click(&format!("menu:music-cue:place:{place}"));
+    f.click("cue:Night watch:Combat");
+    assert_eq!(f.rt.state.cue_words(&format!("place:{place}")).as_deref(), Some("Night watch, Combat"));
+
+    // The card of the place says it on the map.
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("The coast");
+    f.click("board-add");
+    f.click(&format!("board-place:{place}"));
+    let card = f.rt.state.board_items[0].id;
+    assert!(f.rt.find(&format!("board-plays:{card}")).is_some());
+    f.click("tab:Music");
+
+    f.click("music-export");
+    let files: Vec<String> = f.rt.state.export.as_ref().unwrap().files.iter().map(|(p, ..)| p.to_string_lossy().into_owned()).collect();
+    assert_eq!(files, ["Music/Night watch/fmod/Night watch - Combat - Drums.wav", "Sound/Scripts/CedarHub Night watch.js", "Music/Night watch/fmod/Night watch.mid", "Music/CedarHubMusic.cs"]);
+    assert!(!f.root().join("Music").exists(), "nothing is written before Write");
+    f.click("export-write");
+    let read = |p: &str| fs::read(f.root().join(p)).unwrap();
+    assert!(read("Music/Night watch/fmod/Night watch - Combat - Drums.wav").starts_with(b"RIFF"));
+    assert!(String::from_utf8(read("Sound/Scripts/CedarHub Night watch.js")).unwrap().contains("Night watch - Combat - Drums.wav"));
+    assert!(String::from_utf8(read("Music/CedarHubMusic.cs")).unwrap().contains("[\"Harbour\"] = new Cue { Piece = \"Night watch\", State = \"Combat\" }"));
+    // The same again changes nothing.
+    f.click("music-export");
+    assert!(!f.rt.state.export.as_ref().unwrap().changes());
+}
+
+#[test]
+fn a_stem_made_by_ai_lands_in_its_cell() {
+    use cedarhub::keys::Credentials;
+    let (mut f, _) = a_piece();
+    f.rt.state.gen_runner = |request, _| {
+        assert!(request.prompt.contains("only the bass line") && request.prompt.contains("96 BPM"), "{}", request.prompt);
+        Ok(vec![cedarhub::music::wav(&vec![[0.2; 2]; 4800], 48_000)])
+    };
+    f.rt.state.keys = Credentials::memory();
+    f.click("cell:Bass:Danger");
+    f.click("music-stem");
+    assert_eq!(f.rt.state.tab, Tab::Generate);
+    assert!(f.rt.state.gen_job.as_ref().is_some_and(|j| j.results.is_empty()), "nothing is sent yet");
+    f.click("gen-send");
+    f.settle("the music", |s| s.gen_job.as_ref().is_some_and(|j| !j.results.is_empty()));
+    f.click("gen-keep");
+    assert_eq!(f.rt.state.tab, Tab::Music);
+    let desk = &f.rt.state.music;
+    assert!(desk.clip().is_some_and(|c| c.file.starts_with("Concept/")), "{:?}", desk.clip());
+    assert_eq!((desk.song.part(desk.part).unwrap().name.as_str(), desk.song.state(desk.state).unwrap().name.as_str()), ("Bass", "Danger"));
 }

@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 14] = ["
+const MIGRATIONS: [&str; 15] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -355,6 +355,19 @@ CREATE TABLE dialogue_node (
 CREATE TABLE export (
     path TEXT PRIMARY KEY,
     hash TEXT NOT NULL
+);
+", "
+-- Music: a piece is one JSON text (see music::Song). A cue says which piece and state a place
+-- of a world map (`place:<block id>`) or a scene of the game (`scene:<name>`) asks for.
+CREATE TABLE music (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    data TEXT NOT NULL
+);
+CREATE TABLE music_cue (
+    target   TEXT PRIMARY KEY,
+    music_id INTEGER NOT NULL REFERENCES music(id) ON DELETE CASCADE,
+    state    INTEGER NOT NULL
 );
 "];
 
@@ -1798,7 +1811,7 @@ impl Store {
                 self.conn.execute("UPDATE OR IGNORE file_ref SET rel_path = ?2 WHERE id = ?1", params![id, crate::workspace::slashed(&moved)])?;
             }
         }
-        Ok(())
+        self.rename_music(old, new)
     }
 
     /// Links two entities. Links have no direction for the user: one pair is stored once.

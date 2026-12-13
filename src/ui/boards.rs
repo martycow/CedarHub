@@ -475,7 +475,8 @@ fn face(s: &State, t: &Theme, item: &BoardItem, scale: f32, ink: Color, filled: 
                 (block.title.clone(), col().w_full().gap(3.0)
                     .child(row().w_full().h(18.0).items_center().justify_between().child(caption(t, if block.category.is_empty() { "Block" } else { &block.category }, t.paper_violet)).children(mark))
                     .child(text(block.title.clone()).font(t.strong).color(t.ink).w_full().wrap_anywhere().max_lines(2))
-                    .children((!about.is_empty()).then(|| text(about).font(t.small).color(t.ink_muted).w_full().wrap_anywhere().max_lines(3))))
+                    .children((!about.is_empty()).then(|| text(about).font(t.small).color(t.ink_muted).w_full().wrap_anywhere().max_lines(3)))
+                    .children(s.cue_words(&format!("place:{}", block.id)).map(|words| text(format!("Plays {words}")).key(format!("board-plays:{id}")).font(t.small).color(t.paper_violet).w_full().wrap_anywhere().max_lines(2))))
             }
             None => ("block gone".to_string(), col().w_full().child(gone("block gone"))),
         },

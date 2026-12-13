@@ -29,6 +29,8 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Day => super::focus::day(s, t),
         Prompt::Column => super::sheets::column(s, t),
         Prompt::Texts => super::texts::incoming(s, t),
+        Prompt::Devices => super::music::devices(s, t),
+        Prompt::Sound => super::music::sounds(s, t),
         Prompt::Swatches => swatches(s, t),
         Prompt::Sources => super::generate::sources_dialog(s, t),
         Prompt::Duck => duck(s, t),
