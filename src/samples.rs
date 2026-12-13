@@ -1,0 +1,169 @@
+//! Sample records for the headless pictures of the newer sections. They are written into the
+//! folder given on the command line when it has none, so point that at a scratch folder.
+
+use rune::TextEdit;
+
+use crate::app::{State, Tab, TaskView};
+use crate::dialogue::View;
+use crate::store::{Kind, Store};
+
+/// A milestone with tasks under it: some done, one blocked, one late.
+pub fn milestones(s: &mut State) {
+    if s.tasks.is_empty() {
+        for title in ["Playable first night", "Lamp oil drains over time", "Gate collider follows the hinge", "Refill animation", "Flame shader"] {
+            s.create_record(Kind::Task, title);
+        }
+    }
+    let by = |s: &State, words: &str| s.tasks.iter().find(|t| t.title.contains(words)).map(|t| t.id.clone());
+    let goal = s.tasks.iter().find(|t| t.milestone).map(|t| t.id.clone()).or_else(|| by(s, "Playable"));
+    let Some(goal) = goal else { return };
+    if let Some(store) = &s.store {
+        let _ = store.set_milestone(&goal, true);
+        for words in ["Lamp oil", "harbour", "Gate collider", "Refill", "Flame", "first radio", "Wind", "Sound of"] {
+            if let Some(id) = by(s, words) {
+                let _ = store.set_goal(&id, Some(&goal));
+            }
+        }
+        if let Some(id) = by(s, "Refill") {
+            let _ = store.set_blocked(&id, "Waits for the skeleton of the keeper");
+        }
+    }
+    s.reload_records();
+    s.open_record(Kind::Task, &goal);
+    if let Some(d) = s.task_draft.as_mut().filter(|d| d.body.text.trim().is_empty()) {
+        d.body = TextEdit::new("The first night can be played from dusk to dawn without help, and a new player understands that the lamp needs oil.");
+    }
+    s.save_record(Kind::Task);
+    s.task_draft = None;
+    s.set_tab(Tab::Tasks);
+    s.set_task_view(TaskView::Milestones);
+}
+
+/// A task in focus, with time spent on it before.
+pub fn focus(s: &mut State) {
+    milestones(s);
+    let Some(id) = s.tasks.iter().find(|t| t.title.contains("Lamp oil")).map(|t| t.id.clone()) else { return };
+    if let Some(store) = &s.store && store.focus_on(&id).is_ok_and(|n| n == 0) && let Ok(round) = store.start_focus(&id, "Lamp oil drains over time") {
+        let _ = store.keep_focus(round, 2 * 1500 + 640);
+    }
+    s.focus_on(&id);
+    s.focus_toggle();
+    if let Some(f) = &mut s.focus {
+        f.passed = std::time::Duration::from_secs(497);
+    }
+}
+
+fn fill(store: &Store) -> Result<(), crate::store::StoreError> {
+    use crate::sheets::{PRESETS, Type};
+    for at in [0, 1] {
+        let (_, name, class, columns) = PRESETS[at];
+        store.add_sheet(name, class, columns)?;
+    }
+    let items = store.sheets()?[0].id;
+    let names = ["lamp_oil", "rusty_key", "storm_lantern", "dry_bread", "radio_valve", "signal_flare"];
+    let words = ["Масло для лампы", "Ржавый ключ", "Штормовой фонарь", "Сухой хлеб", "Радиолампа", "Сигнальная ракета"];
+    let columns = store.sheet_columns(items)?;
+    for (i, name) in names.iter().enumerate() {
+        let row = store.add_row(items, name, None)?;
+        let mut first = true;
+        for c in &columns {
+            let value = match c.kind {
+                Type::Local if first => { first = false; words[i].to_string() }
+                Type::Local => ["Хватает на одну ночь.", "От двери в радиорубку.", "Не гаснет на ветру.", "Твёрдый, но съедобный.", "", "Видна с другого берега."][i].to_string(),
+                Type::Text => String::new(),
+                Type::Int => (5 + i * 15).to_string(),
+                Type::Float => format!("{}", 0.5 + i as f64 * 0.25),
+                Type::Bool => (i % 2 == 0).to_string(),
+                Type::Choice => c.values().get([0, 1, 0, 2, 3, 0][i]).map(|v| v.to_string()).unwrap_or_default(),
+                Type::Ref => String::new(),
+                Type::File if i == 2 => "Art/shore-dusk.png".to_string(),
+                Type::File => String::new(),
+            };
+            store.set_cell(row, c.id, &value)?;
+        }
+    }
+    let talk = store.add_dialogue("The first radio call")?;
+    let node = |parent: Option<i64>, choice: bool, who: &str, text: &str, needs: &str, does: &str| -> Result<i64, crate::store::StoreError> {
+        let id = store.add_node(talk, parent, choice, who)?;
+        let mut n = store.nodes(talk)?.into_iter().find(|n| n.id == id).expect("just made");
+        (n.text, n.needs, n.does) = (text.into(), needs.into(), does.into());
+        store.save_node(&n)?;
+        Ok(id)
+    };
+    let hello = node(None, false, "Voice", "Tower, do you hear me? Your light went out.", "", "")?;
+    let ask = node(Some(hello), false, "Voice", "Who is on watch tonight?", "", "")?;
+    let honest = node(Some(ask), true, "", "The keeper. The oil ran out.", "", "trust += 1")?;
+    let thanks = node(Some(honest), false, "Voice", "Then fill it before the boat turns. I will wait.", "", "boat_waits")?;
+    node(Some(thanks), true, "", "I have {oil} cans left.", "oil >= 1", "oil -= 1")?;
+    let lie = node(Some(ask), true, "", "The light is fine. Look again.", "", "trust -= 1")?;
+    node(Some(lie), false, "Voice", "I have looked at it for twenty years.", "trust < 0", "")?;
+    let again = node(Some(lie), false, "Voice", "Say that once more.", "", "")?;
+    let silent = node(Some(ask), true, "", "Say nothing.", "", "")?;
+    for from in [again, silent] {
+        let mut n = store.nodes(talk)?.into_iter().find(|n| n.id == from).expect("just made");
+        n.jump = Some(ask);
+        store.save_node(&n)?;
+    }
+    store.add_dialogue("At the old pier")?;
+    Ok(())
+}
+
+/// Two data tables and a dialogue.
+fn tables(s: &mut State) {
+    let empty = s.store.as_ref().is_none_or(|x| x.sheets().is_ok_and(|l| l.is_empty()));
+    if empty {
+        // The database is made by the first record.
+        if s.store.is_none() {
+            s.create_record(Kind::Task, "Lamp oil drains over time");
+        }
+        if let Some(Err(e)) = s.store.as_ref().map(fill) {
+            eprintln!("samples: {e}");
+        }
+    }
+}
+
+pub fn data(s: &mut State) {
+    tables(s);
+    s.set_tab(Tab::Data);
+    if let Some(id) = s.sheets.list.first().map(|x| x.id) {
+        s.open_sheet(id);
+    }
+}
+
+pub fn talk(s: &mut State, view: View) {
+    tables(s);
+    s.set_tab(Tab::Dialogues);
+    if let Some(id) = s.talk.list.iter().find(|d| d.name.contains("radio")).map(|d| d.id) {
+        s.open_talk(id);
+    }
+    s.set_talk_view(view);
+    match view {
+        View::Tree => if let Some(id) = s.talk.nodes.iter().find(|n| n.text.starts_with("The keeper")).map(|n| n.id) { s.pick_node(id) },
+        View::Play => {
+            s.play_var("oil", 2.0);
+            if let Some(id) = s.talk.play.as_ref().and_then(|p| p.open.first()).map(|o| o.0) { s.play_choose(id) }
+        }
+        View::Graph => {}
+    }
+}
+
+/// The texts of the samples, some of them translated.
+pub fn texts(s: &mut State) {
+    tables(s);
+    s.set_tab(Tab::Texts);
+    if s.texts.list.is_empty() {
+        s.collect_texts();
+        let known = [("Масло для лампы", "Lamp oil"), ("Ржавый ключ", "Rusty key"), ("Штормовой фонарь", "Storm lantern"), ("Сухой хлеб", "Dry bread"), ("Voice", "Голос"),
+            ("Who is on watch tonight?", "Кто сегодня на вахте?"), ("Say nothing.", "Промолчать."), ("I have {oil} cans left.", "Осталось банок: {count}.")];
+        for mut e in s.texts.list.clone() {
+            for (a, b) in known {
+                if e.ru == a { e.en = b.into() } else if e.en == a { e.ru = b.into() }
+            }
+            if let Some(store) = &s.store { let _ = store.save_text(&e); }
+        }
+        s.refresh_texts();
+    }
+    if let Some(id) = s.texts.list.iter().find(|e| e.en.contains("{oil}")).map(|e| e.id) {
+        s.open_text(id);
+    }
+}

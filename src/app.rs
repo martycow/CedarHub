@@ -99,6 +99,12 @@ pub enum Tab {
     Boards,
     /// World maps: places of the game joined by paths.
     Maps,
+    /// Dialogues: lines and choices with conditions.
+    Dialogues,
+    /// Tables of items, enemies, quests and balance.
+    Data,
+    /// The texts of the game in two languages.
+    Texts,
 }
 
 /// The size of a board's canvas, in points, and the grid its items snap to.
@@ -125,6 +131,8 @@ pub struct Day {
     pub commits: Vec<crate::gitlog::Commit>,
     /// Files of the folder generated media is saved into that were written on the day.
     pub generated: Vec<PathBuf>,
+    /// The seconds spent in the focus mode.
+    pub focus: i64,
     /// The day's note, `devlog/<date>.md`, when it exists.
     pub note: Option<PathBuf>,
 }
@@ -159,6 +167,9 @@ impl Day {
             for rel in &self.generated {
                 out.push_str(&format!("- {}\n", workspace::slashed(rel)));
             }
+        }
+        if self.focus > 0 {
+            out.push_str(&format!("\n## Focus\n\n{}\n", crate::focus::spoken(self.focus)));
         }
         out.push_str("\n## Notes\n\n");
         out
@@ -211,6 +222,7 @@ pub enum TaskView {
     Board,
     List,
     Timeline,
+    Milestones,
 }
 
 /// What the board and the list of tasks are narrowed to, apart from a tag.
@@ -264,7 +276,7 @@ pub const TIMELINE_DAYS: i64 = 126;
 impl Tab {
     /// The sections in the order of the strip (user request 2026-12-12), the first one shown
     /// when the app starts.
-    pub const ALL: [Tab; 12] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
+    pub const ALL: [Tab; 15] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
 
     /// The name on the strip.
     pub fn label(self) -> &'static str {
@@ -277,6 +289,9 @@ impl Tab {
             Tab::Boards => "Boards",
             Tab::Maps => "World Maps",
             Tab::Documents => "GDD",
+            Tab::Dialogues => "Dialogues",
+            Tab::Data => "Data Tables",
+            Tab::Texts => "Localization",
             Tab::Media => "Media",
             Tab::Log => "Log",
             Tab::Stats => "Stats",
@@ -291,13 +306,15 @@ impl Tab {
             Tab::Files => "Files",
             Tab::Generate => "Generate",
             Tab::Maps => "Maps",
+            Tab::Data => "Data",
+            Tab::Texts => "Texts",
             other => other.label(),
         }
     }
 
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts)
     }
 
     /// The kind of boards a section shows: moodboards (`mood`) or world maps (`map`).
@@ -312,7 +329,7 @@ impl Tab {
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps => None,
+            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -329,7 +346,10 @@ pub struct Draft {
     pub body: TextEdit,
     /// Task: the due date (`YYYY-MM-DD` or empty). Block: the category.
     pub extra: TextEdit,
+    /// Task: what keeps it from being done.
+    pub blocked: TextEdit,
     baseline: [String; 3],
+    blocked_kept: String,
     pub links: Vec<Linked>,
 }
 
@@ -340,11 +360,16 @@ impl Draft {
             e.set_selection(0, 0);
             e
         };
-        Draft { id: id.to_string(), kind, title: edit(title), body: edit(body), extra: edit(extra), baseline: [title.to_string(), body.to_string(), extra.to_string()], links: Vec::new() }
+        Draft { id: id.to_string(), kind, title: edit(title), body: edit(body), extra: edit(extra), baseline: [title.to_string(), body.to_string(), extra.to_string()], blocked: edit(""), blocked_kept: String::new(), links: Vec::new() }
+    }
+
+    /// The same with what blocks the task.
+    fn blocked_by(self, why: &str) -> Draft {
+        Draft { blocked: TextEdit::new(why), blocked_kept: why.to_string(), ..self }
     }
 
     pub fn dirty(&self) -> bool {
-        [&self.title.text, &self.body.text, &self.extra.text] != [&self.baseline[0], &self.baseline[1], &self.baseline[2]]
+        [&self.title.text, &self.body.text, &self.extra.text] != [&self.baseline[0], &self.baseline[1], &self.baseline[2]] || self.blocked.text.trim() != self.blocked_kept
     }
 }
 
@@ -547,6 +572,14 @@ pub enum Prompt {
     Swatches,
     /// The rubber duck: an idea said or typed, to be turned into tasks.
     Duck,
+    /// The files of [`State::export`]: waits for Write or Cancel.
+    Export,
+    /// The end of the day: what goes into the dev log.
+    Day,
+    /// Makes or changes a column of the open data table, [`crate::sheets::Desk::column`].
+    Column,
+    /// Waits for Take or Cancel before the texts of a CSV file come into Localization.
+    Texts,
     /// Waits for Create or Cancel before the project folder becomes a git repository.
     GitInit,
     /// Waits for Update or Cancel before the installed app is rebuilt and replaced.
@@ -740,10 +773,12 @@ pub enum Act {
     InsertPicture,
     InsertLink,
     Duck,
+    Focus,
+    EndDay,
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 18] = [
+pub const ACTS: [(Act, &str, &str); 20] = [
     (Act::Save, "Save", "write store cmd+s"),
     (Act::NewFile, "New file", "create add document note"),
     (Act::NewFolder, "New folder", "create add directory"),
@@ -757,6 +792,8 @@ pub const ACTS: [(Act, &str, &str); 18] = [
     (Act::NewProject, "New empty project", "create wizard folder start"),
     (Act::GenMusic, "Generate: AI music", "song track score elevenlabs"),
     (Act::Duck, "Rubber duck: say an idea, get tasks", "voice dictation speak brain dump"),
+    (Act::Focus, "Focus on one task", "timer pomodoro concentrate round"),
+    (Act::EndDay, "Finish the day", "end summary dev log time spent"),
     (Act::TagEditor, "Edit tags", "rename delete colour"),
     (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
     (Act::Chat, "Show or hide the AI chat", "assistant panel"),
@@ -808,10 +845,10 @@ pub struct AiJob {
     pub preview: TextEdit,
     pub result: TextEdit,
     /// The title of the document or the id of the review the request is about.
-    target: String,
+    pub(crate) target: String,
     /// For a request from a text editor's AI buttons: the text it came from and the bytes of
     /// it that were sent, which the reply replaces.
-    span: Option<(TextPlace, std::ops::Range<usize>)>,
+    pub(crate) span: Option<(TextPlace, std::ops::Range<usize>)>,
 }
 
 /// Something the project says that a picture can be made from.
@@ -838,6 +875,8 @@ pub enum PictureUse {
     Ground,
     /// Takes it as a reference of the picture form, or drops it again.
     Reference,
+    /// Names it in the cell in hand of a data table.
+    Cell,
 }
 
 /// Where a media generation stands.
@@ -1146,7 +1185,7 @@ pub struct State {
     inline: RefCell<HashMap<PathBuf, Option<Image>>>,
     pub tab: Tab,
     /// The project database; `None` until the project has one (it is created on first write).
-    store: Option<Store>,
+    pub(crate) store: Option<Store>,
     pub tasks: Vec<Task>,
     /// The tags tasks carry, the tag the board and the list are narrowed to, the "add a tag"
     /// field of the open task, and today's date (`YYYY-MM-DD`) for overdue marks.
@@ -1198,6 +1237,22 @@ pub struct State {
     pub board_link: Option<i64>,
     /// What was said to the rubber duck.
     pub duck: TextEdit,
+    /// The task in focus, and the second its timer was drawn at last.
+    pub focus: Option<crate::focus::Focus>,
+    pub focus_drawn: u64,
+    /// The end of the day: what is written, and the user's own words.
+    pub day_text: String,
+    pub day_words: TextEdit,
+    /// The field that makes a milestone, and the one that makes a task under the named one.
+    pub goal_new: TextEdit,
+    pub goal_task: Option<(String, TextEdit)>,
+    /// The files an export would write.
+    pub export: Option<crate::exports::Plan>,
+    /// What the next press on the same button takes away; a first press only names it.
+    pub armed: String,
+    pub sheets: crate::sheets::Desk,
+    pub texts: crate::texts::Desk,
+    pub talk: crate::dialogue::Desk,
     pub picture_use: PictureUse,
     /// What the picture form takes from the project, kept while CedarHub runs, and the field
     /// that narrows the list they are picked from.
@@ -1549,6 +1604,17 @@ impl State {
             board_place: TextEdit::new(""),
             board_link: None,
             duck: TextEdit::new(""),
+            focus: None,
+            focus_drawn: 0,
+            day_text: String::new(),
+            day_words: TextEdit::new(""),
+            goal_new: TextEdit::new(""),
+            goal_task: None,
+            export: None,
+            armed: String::new(),
+            sheets: Default::default(),
+            texts: Default::default(),
+            talk: Default::default(),
             commits: Vec::new(),
             repo: None,
             git_reader: crate::gitlog::read,
@@ -1778,8 +1844,11 @@ impl State {
     /// Opens `path` as the project root, closing the current document.
     pub fn set_root(&mut self, path: &Path) {
         self.save_description();
+        self.settle();
         match Root::open(path) {
             Ok(root) => {
+                self.focus = None;
+                (self.sheets, self.texts, self.talk) = Default::default();
                 self.settings.last_root = Some(root.path().to_path_buf());
                 self.settings.remember(root.path());
                 self.menu = None;
@@ -1940,6 +2009,7 @@ impl State {
 
     /// Runs `intent`, first asking what to do with unsaved changes when there are any.
     pub fn request(&mut self, intent: Intent, tx: &mut Tx) {
+        self.keep_typing();
         if matches!(&intent, Intent::Open(rel) if self.open_rel() == Some(rel.as_path())) {
             return;
         }
@@ -1979,8 +2049,14 @@ impl State {
             }
             Intent::OpenRoot(path) => self.set_root(&path),
             Intent::NewProject => self.open_wizard(),
-            Intent::Close => tx.close_window(),
-            Intent::Quit => tx.quit(),
+            Intent::Close => {
+                self.settle();
+                tx.close_window();
+            }
+            Intent::Quit => {
+                self.settle();
+                tx.quit();
+            }
         }
     }
 
@@ -2551,7 +2627,7 @@ impl State {
         None
     }
 
-    fn load(&mut self, rel: &Path) {
+    pub(crate) fn load(&mut self, rel: &Path) {
         if self.links_stale {
             self.refresh_links();
         }
@@ -2594,7 +2670,10 @@ impl State {
     fn save_now(&mut self) -> bool {
         match self.tab.kind() {
             // A design document has nothing unsaved: every change to it is written at once.
-            None if self.tab.immediate() => true,
+            None if self.tab.immediate() => {
+                self.keep_typing();
+                true
+            }
             None if self.tab == Tab::Overview => self.save_game(),
             None => self.save_doc(),
             Some(kind) => self.save_record(kind),
@@ -2683,6 +2762,9 @@ impl State {
         if self.prompt == Some(Prompt::NewProject) {
             self.wizard = None;
         }
+        self.export = None;
+        self.sheets.column = None;
+        self.texts.incoming.clear();
         self.prompt = None;
     }
 
@@ -3176,7 +3258,7 @@ impl State {
     }
 
     /// Re-reads the task and block lists and the links of the open records.
-    fn reload_records(&mut self) {
+    pub(crate) fn reload_records(&mut self) {
         let (mut tasks, mut blocks, mut failed) = (Vec::new(), Vec::new(), None);
         if let Some(store) = &self.store {
             match (store.tasks(), store.blocks()) {
@@ -3285,7 +3367,25 @@ impl State {
         }
     }
 
+    /// Keeps what is being typed in the sections that have no Save of their own.
+    fn keep_typing(&mut self) {
+        match self.tab {
+            Tab::Data => { self.cell_done(false); }
+            Tab::Dialogues => self.keep_node(),
+            Tab::Texts if self.texts.dirty() => { self.save_text(); }
+            _ => {}
+        }
+    }
+
+    /// Before the window closes: what is typed in a cell or a line is kept, and so is the time
+    /// of a round in focus.
+    pub fn settle(&mut self) {
+        self.keep_typing();
+        self.focus_end();
+    }
+
     pub fn set_tab(&mut self, tab: Tab) {
+        self.keep_typing();
         // A file shown in Generate stays there: it does not follow to Media, nor the other way.
         if tab != self.tab && self.media_view && (tab == Tab::Generate || self.tab == Tab::Generate) {
             self.close_asset();
@@ -3302,6 +3402,10 @@ impl State {
         }
         self.tab = tab;
         self.menu = None;
+        self.armed.clear();
+        if let Some(focus) = &mut self.focus {
+            focus.shown = false;
+        }
         self.media_return = None;
         if tab == Tab::Overview {
             self.open_game_page();
@@ -3319,6 +3423,12 @@ impl State {
         }
         if tab == Tab::Generate {
             self.refresh_generated();
+        }
+        match tab {
+            Tab::Data => self.refresh_sheets(),
+            Tab::Texts => self.refresh_texts(),
+            Tab::Dialogues => self.refresh_talk(),
+            _ => {}
         }
         if tab == Tab::Tasks {
             self.refresh_commits();
@@ -3496,6 +3606,16 @@ impl State {
         }
         self.list_pictures();
         self.picture_use = PictureUse::Board;
+        self.prompt = Some(Prompt::Picture);
+    }
+
+    /// Opens the picture picker for something else than a text.
+    pub(crate) fn ask_picture_for(&mut self, to: PictureUse) {
+        if self.prompt.is_some() || self.root.is_none() {
+            return;
+        }
+        self.list_pictures();
+        self.picture_use = to;
         self.prompt = Some(Prompt::Picture);
     }
 
@@ -3971,6 +4091,12 @@ impl State {
             if let Some(date) = crate::store::local_stamp(item.modified).and_then(|stamp| stamp.split(' ').next().map(str::to_string)) && date.as_str() >= since.as_str() {
                 let at = day(&mut days, &date);
                 days[at].generated.push(item.rel);
+            }
+        }
+        if let Some(store) = &self.store {
+            for (date, seconds) in store.focus_days(&since).unwrap_or_default() {
+                let at = day(&mut days, &date);
+                days[at].focus += seconds;
             }
         }
         for d in &mut days {
@@ -5013,6 +5139,11 @@ impl State {
         open.iter().take(count).filter_map(|t| self.tasks.iter().find(|x| x.id == t.id)).collect()
     }
 
+    /// The days from today to `date`; negative when it is past.
+    pub fn days_to(&self, date: &str) -> Option<i64> {
+        self.store.as_ref().and_then(|s| s.days_between(&self.today, date).ok())
+    }
+
     // ── Style presets: one look for every concept ───────────────────────────────────────────
 
     /// Reads the styles again; a style that is gone stops being the picked one.
@@ -5305,7 +5436,7 @@ impl State {
             return;
         }
         let draft = match kind {
-            Kind::Task => self.tasks.iter().find(|t| t.id == id).map(|t| Draft::new(id, kind, &t.title, &t.notes_md, t.due_date.as_deref().unwrap_or(""))),
+            Kind::Task => self.tasks.iter().find(|t| t.id == id).map(|t| Draft::new(id, kind, &t.title, &t.notes_md, t.due_date.as_deref().unwrap_or("")).blocked_by(&t.blocked)),
             Kind::Block => self.blocks.iter().find(|b| b.id == id).map(|b| Draft::new(id, kind, &b.title, &b.body_md, &b.category)),
             Kind::File | Kind::Document => return,
         };
@@ -5322,6 +5453,7 @@ impl State {
         if !draft.dirty() {
             return true;
         }
+        let blocked = draft.blocked.text.trim().to_string();
         let (id, texts) = (draft.id.clone(), [draft.title.text.clone(), draft.body.text.clone(), draft.extra.text.clone()]);
         let [title, body, extra] = texts.clone();
         let saved = match kind {
@@ -5332,7 +5464,7 @@ impl State {
             Kind::Task => {
                 let Some(mut task) = self.tasks.iter().find(|t| t.id == id).cloned() else { return false };
                 (task.title, task.notes_md, task.due_date) = (title, body, Some(extra).filter(|d| !d.trim().is_empty()));
-                self.db(|store| store.save_task(&task)).is_some()
+                self.db(|store| store.save_task(&task).and_then(|()| store.set_blocked(&id, &blocked))).is_some()
             }
             _ => {
                 let Some(mut block) = self.blocks.iter().find(|b| b.id == id).cloned() else { return false };
@@ -5343,6 +5475,7 @@ impl State {
         if saved {
             if let Some(draft) = self.draft_slot(kind).as_mut() {
                 draft.baseline = texts;
+                draft.blocked_kept = blocked;
             }
             self.notice = Some(Notice::Info("Saved".to_string()));
             self.reload_records();
@@ -6046,6 +6179,8 @@ impl State {
                 Act::Overview => { self.set_tab(Tab::Overview) }
                 Act::Graph => self.ask_graph(),
                 Act::Duck => self.ask_duck(),
+                Act::Focus => self.open_focus(),
+                Act::EndDay => self.ask_day(),
                 Act::ChooseFolder => self.request(Intent::ChooseRoot, tx),
                 Act::NewProject => self.request(Intent::NewProject, tx),
                 Act::CollapseTree => { self.set_tab(Tab::Files); self.collapse_tree() }
@@ -6183,6 +6318,7 @@ impl State {
         match std::mem::take(&mut self.picture_use) {
             PictureUse::Board => return self.board_add_picture(rel),
             PictureUse::Ground => return self.board_add_ground(rel),
+            PictureUse::Cell => return self.cell_set(&workspace::slashed(rel)),
             _ => {}
         }
         if !self.can_insert_picture() {
@@ -6554,7 +6690,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps => None,
+            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
@@ -6714,7 +6850,7 @@ impl State {
             // The file editor's buttons go through [`State::ask_ai_edit`].
             // The duck has its own dialog ([`State::ask_duck`]).
             // The dev log starts from ticked commits ([`State::ask_devlog`]).
-            Mode::Chat | Mode::Prompt | Mode::Edit(_) | Mode::Duck | Mode::Devlog(_) => return,
+            Mode::Chat | Mode::Prompt | Mode::Edit(_) | Mode::Duck | Mode::Devlog(_) | Mode::Strings(_) => return,
             Mode::Tasks | Mode::Generate(_) if self.tab != Tab::Blocks => {
                 let Some(title) = self.open_document().map(|d| d.title.clone()) else { return };
                 (format!("the design document \"{title}\""), title, self.assembled.text.clone())
@@ -7589,6 +7725,10 @@ impl State {
                 None => self.error("The picture form is no longer open."),
             }
             return;
+        }
+        if let Mode::Strings(into) = job.ask.mode {
+            let lang = if into == ai::Edit::Russian { crate::texts::Lang::Ru } else { crate::texts::Lang::En };
+            return self.take_translation(lang, &job.ask.text, reply);
         }
         if let (Mode::Edit(_), Some((place, span))) = (job.ask.mode, job.span.clone()) {
             // The proposal replaces what was sent, in the editor only: the text is stored on

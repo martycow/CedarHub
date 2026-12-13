@@ -53,7 +53,11 @@ pub fn priority(t: &Theme, level: i64, on_paper: bool) -> Option<El> {
 pub fn toolbar(s: &State, t: &Theme) -> El {
     let part = |view: TaskView, id: &str, name: &str| segment(t, &format!("task-view:{id}"), name, s.task_view == view).on_press(move |s: &mut State| s.set_task_view(view));
     let views = segments(t, "View").key("task-views")
-        .child(part(TaskView::Board, "board", "Board")).child(part(TaskView::List, "list", "List")).child(part(TaskView::Timeline, "timeline", "Timeline"));
+        .child(part(TaskView::Board, "board", "Board")).child(part(TaskView::List, "list", "List")).child(part(TaskView::Timeline, "timeline", "Timeline")).child(part(TaskView::Milestones, "milestones", "Milestones"));
+    // A milestone shows every task it has, so nothing narrows it.
+    if s.task_view == TaskView::Milestones {
+        return row().key("task-bar").w_full().pb(10.0).child(views);
+    }
     let only = TaskOnly::ALL.iter().find(|(o, ..)| *o == s.task_only).map_or("", |(_, _, n)| n);
     let filter = menu_button(s, t, "task-filter", if s.task_only == TaskOnly::All { "Filter" } else { only }, "Which tasks are shown", false);
     let sort = menu_button(s, t, "task-sort", "Sort", "The order of the tasks", false);
@@ -83,9 +87,10 @@ pub fn new_task(s: &State, t: &Theme) -> Vec<El> {
         .on_submit(|s: &mut State, tx| s.add_record(tx));
     let duck = choice(t, "duck-open".to_string(), "Rubber duck", false).role("button").h(34.0)
         .help("Say or type an idea and get tasks from it").on_press(|s: &mut State| s.ask_duck());
+    let focus = choice(t, "focus-open".to_string(), "Focus", false).role("button").h(34.0).help("One task on the screen, with a timer").on_press(|s: &mut State| s.open_focus());
     let add = new_button(t, "record-add", "New task")
         .on_press_tx(|s: &mut State, tx: &mut Tx| if s.new_title.text.trim().is_empty() { tx.focus("record-new", true) } else { s.add_record(tx) });
-    vec![duck, in_box(t, field).w(if t.window.0 < 1100.0 { 180.0 } else { 260.0 }), add]
+    vec![focus, duck, in_box(t, field).w(if t.window.0 < 1100.0 { 180.0 } else { 260.0 }), add]
 }
 
 pub fn filter_menu(s: &State, t: &Theme) -> El {
@@ -114,6 +119,7 @@ pub fn page(s: &State, t: &Theme) -> El {
         TaskView::Board => board(s, t),
         TaskView::List => list(s, t),
         TaskView::Timeline => timeline(s, t),
+        TaskView::Milestones => super::goals::page(s, t),
     };
     col().grow(1.0).h_full().min_w(0.0).child(toolbar(s, t)).child(inner)
 }
@@ -196,6 +202,9 @@ fn card(s: &State, t: &Theme, task: &Task, left_on: bool, right_on: bool) -> El 
     if task.milestone {
         marks = marks.child(tag(t, "Milestone", t.good));
     }
+    if !task.blocked.is_empty() && !done {
+        marks = marks.child(tag(t, "Blocked", t.danger).key(format!("card-blocked:{}", task.id)).help(task.blocked.clone()));
+    }
     marks = marks.children(priority(t, task.priority, false));
     for name in &task.tags {
         marks = marks.child(tag_chip(t, name, s.tag_color(name)));
@@ -211,7 +220,7 @@ fn card(s: &State, t: &Theme, task: &Task, left_on: bool, right_on: bool) -> El 
     body = body.child(row().w_full().gap(10.0).items_start()
         .children(art(task).map(|art| sprite(art, 24.0, t.scale)))
         .child(title));
-    if task.milestone || task.priority > 0 || !task.tags.is_empty() {
+    if task.milestone || task.priority > 0 || !task.tags.is_empty() || !task.blocked.is_empty() {
         body = body.child(marks);
     }
     if !subs.is_empty() {

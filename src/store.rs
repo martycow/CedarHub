@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 13] = ["
+const MIGRATIONS: [&str; 14] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -286,6 +286,76 @@ ALTER TABLE board_item ADD COLUMN mark INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE board_edge ADD COLUMN name TEXT NOT NULL DEFAULT '';
 ALTER TABLE board_edge ADD COLUMN way INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE board_edge ADD COLUMN look INTEGER NOT NULL DEFAULT 0;
+", "
+-- The milestone a task belongs to, and what keeps the task from being done.
+ALTER TABLE task ADD COLUMN goal_id TEXT REFERENCES entity(id) ON DELETE SET NULL;
+ALTER TABLE task ADD COLUMN blocked TEXT NOT NULL DEFAULT '';
+-- Time spent on a task in the focus mode. The title stays when the task goes.
+CREATE TABLE focus (
+    id         INTEGER PRIMARY KEY,
+    task_id    TEXT REFERENCES entity(id) ON DELETE SET NULL,
+    title      TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    seconds    INTEGER NOT NULL DEFAULT 0
+);
+-- Data tables of the game: typed columns, rows with an id of their own.
+CREATE TABLE sheet (
+    id    INTEGER PRIMARY KEY,
+    name  TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    class TEXT NOT NULL
+);
+CREATE TABLE sheet_column (
+    id       INTEGER PRIMARY KEY,
+    sheet_id INTEGER NOT NULL REFERENCES sheet(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    options  TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL
+);
+CREATE TABLE sheet_row (
+    id       INTEGER PRIMARY KEY,
+    sheet_id INTEGER NOT NULL REFERENCES sheet(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+CREATE TABLE sheet_cell (
+    row_id    INTEGER NOT NULL REFERENCES sheet_row(id) ON DELETE CASCADE,
+    column_id INTEGER NOT NULL REFERENCES sheet_column(id) ON DELETE CASCADE,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (row_id, column_id)
+);
+-- The texts of the game in two languages. `stale` names the language whose text is older
+-- than the other one.
+CREATE TABLE string (
+    id    INTEGER PRIMARY KEY,
+    name  TEXT NOT NULL UNIQUE,
+    ru    TEXT NOT NULL DEFAULT '',
+    en    TEXT NOT NULL DEFAULT '',
+    note  TEXT NOT NULL DEFAULT '',
+    stale TEXT NOT NULL DEFAULT ''
+);
+-- Dialogues: a tree of lines and choices. `jump` leads to another node of the same dialogue.
+CREATE TABLE dialogue (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
+CREATE TABLE dialogue_node (
+    id          INTEGER PRIMARY KEY,
+    dialogue_id INTEGER NOT NULL REFERENCES dialogue(id) ON DELETE CASCADE,
+    parent_id   INTEGER REFERENCES dialogue_node(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    speaker     TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL DEFAULT '',
+    needs       TEXT NOT NULL DEFAULT '',
+    does        TEXT NOT NULL DEFAULT '',
+    jump        INTEGER REFERENCES dialogue_node(id) ON DELETE SET NULL
+);
+-- What CedarHub wrote as an export, to tell its own file from one changed by hand.
+CREATE TABLE export (
+    path TEXT PRIMARY KEY,
+    hash TEXT NOT NULL
+);
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -357,7 +427,7 @@ pub struct Proposal {
 }
 
 /// SQL for the current UTC time as text, e.g. `2026-12-03T09:30:00Z`.
-const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
+pub(crate) const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -547,6 +617,9 @@ pub struct FileComment {
     pub body: String,
 }
 
+/// The longest reason a task can be blocked by, in characters.
+pub const MAX_BLOCKED: usize = 200;
+
 pub const PRIORITIES: [(i64, &str); 4] = [(0, "None"), (1, "Low"), (2, "Medium"), (3, "High")];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -571,6 +644,11 @@ pub struct Task {
     pub number: i64,
     /// A milestone of the timeline. Changed with [`Store::set_milestone`].
     pub milestone: bool,
+    /// The milestone this task belongs to. Changed with [`Store::set_goal`].
+    pub goal: Option<String>,
+    /// What keeps the task from being done; empty when nothing does. Changed with
+    /// [`Store::set_blocked`].
+    pub blocked: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -745,7 +823,7 @@ fn one_of(value: &str, allowed: &[(&str, &str)]) -> Result<()> {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Store {
@@ -950,7 +1028,7 @@ impl Store {
         let mut q = self.conn.prepare(
             "SELECT t.id, t.title, t.status, t.notes_md, t.priority, t.due_date, e.created_at, t.done_at,
                     (SELECT group_concat(name, char(31)) FROM (SELECT g.name FROM task_tag x JOIN tag g ON g.name = x.tag WHERE x.task_id = t.id ORDER BY lower(g.name))),
-                    t.parent_id, coalesce(t.number, 0), t.milestone
+                    t.parent_id, coalesce(t.number, 0), t.milestone, t.goal_id, t.blocked
              FROM task t JOIN entity e ON e.id = t.id
              ORDER BY t.status = 'done', t.priority DESC, e.created_at, t.id",
         )?;
@@ -969,6 +1047,8 @@ impl Store {
                 parent: r.get(9)?,
                 number: r.get(10)?,
                 milestone: r.get::<_, i64>(11)? != 0,
+                goal: r.get(12)?,
+                blocked: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -986,7 +1066,32 @@ impl Store {
 
     /// Makes a task a milestone of the timeline, or an ordinary task again.
     pub fn set_milestone(&self, id: &str, on: bool) -> Result<()> {
-        self.conn.execute("UPDATE task SET milestone = ?2 WHERE id = ?1", params![id, on as i64])?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute("UPDATE task SET milestone = ?2, goal_id = CASE WHEN ?2 THEN NULL ELSE goal_id END WHERE id = ?1", params![id, on as i64])?;
+        if !on {
+            // Nothing belongs to a task that is no milestone any more.
+            self.conn.execute("UPDATE task SET goal_id = NULL WHERE goal_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Puts a task under a milestone, or under none. A milestone belongs to no other one.
+    pub fn set_goal(&self, id: &str, goal: Option<&str>) -> Result<()> {
+        if let Some(goal) = goal {
+            let fits: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM task WHERE id = ?1 AND milestone = 1) AND EXISTS (SELECT 1 FROM task WHERE id = ?2 AND milestone = 0)", params![goal, id], |r| r.get(0))?;
+            if !fits {
+                return Err(StoreError::Invalid("Only an ordinary task can belong to a milestone".to_string()));
+            }
+        }
+        self.conn.execute("UPDATE task SET goal_id = ?2 WHERE id = ?1", params![id, goal])?;
+        Ok(())
+    }
+
+    /// Says what keeps the task from being done; an empty text says nothing does.
+    pub fn set_blocked(&self, id: &str, why: &str) -> Result<()> {
+        let why: String = why.trim().chars().take(MAX_BLOCKED).collect();
+        self.conn.execute("UPDATE task SET blocked = ?2 WHERE id = ?1", params![id, why])?;
         Ok(())
     }
 

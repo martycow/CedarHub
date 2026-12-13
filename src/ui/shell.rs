@@ -11,7 +11,7 @@ use crate::app::{Busy, Intent, State, Tab};
 /// The groups of the sidebar.
 const GROUPS: [(&str, &[Tab]); 3] = [
     ("Workspace", &[Tab::Overview, Tab::Tasks, Tab::Inbox, Tab::Files]),
-    ("Design", &[Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Media]),
+    ("Design", &[Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Media]),
     ("Project", &[Tab::Log, Tab::Stats, Tab::Generate]),
 ];
 
@@ -34,6 +34,9 @@ pub fn glyph(tab: Tab) -> &'static str {
         Tab::Boards => "boards",
         Tab::Maps => "maps",
         Tab::Documents => "gdd",
+        Tab::Dialogues => "dialogues",
+        Tab::Data => "data",
+        Tab::Texts => "texts",
         Tab::Media => "media",
         Tab::Log => "log",
         Tab::Stats => "stats",
@@ -92,6 +95,7 @@ pub fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .child(row().w((t.window.0 * 0.32).clamp(220.0, 440.0)).child(search))
         .child(row().grow(1.0).w(0.0).gap(8.0).items_center().justify_end()
             .children(working(s, t))
+            .children(super::focus::chip(s, t))
             .children(update)
             .children(unity)
             .child(chat))

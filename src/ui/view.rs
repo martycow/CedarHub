@@ -430,6 +430,9 @@ fn status_bar(s: &State, t: &Theme) -> El {
         Tab::Inbox => Some(format!("{} waiting", count(s.proposals.len(), "proposal"))),
         Tab::Tasks => Some(format!("{}, {} open", count(s.tasks.len(), "task"), s.tasks.iter().filter(|t| t.status != "done").count())),
         Tab::Blocks => Some(count(s.blocks.len(), "block")),
+        Tab::Dialogues => Some(s.talk.dialogue().map_or(count(s.talk.list.len(), "dialogue"), |_| format!("{}, {}", count(s.talk.list.len(), "dialogue"), count(s.talk.nodes.len(), "line")))),
+        Tab::Data => Some(count(s.sheets.list.len(), "table")),
+        Tab::Texts => Some(count(s.texts.list.len(), "text")),
         _ => None,
     };
     bar = bar.children(summary.map(|line| word(line).key("record-count")));
@@ -522,7 +525,7 @@ pub(super) fn wiki_row(s: &State, t: &Theme) -> Option<El> {
 
 // ── Tasks and design blocks ─────────────────────────────────────────────────────────────────
 
-/// A text field of the open record of `kind`: 0 title, 1 body, 2 due date or category.
+/// A text field of the open record of `kind`: 0 title, 1 body, 2 due date or category, 3 what blocks a task.
 pub(super) fn draft_field(s: &mut State, kind: Kind, which: usize) -> &mut TextEdit {
     // The scratch field stands in when no record is open, so the borrow is taken in two steps.
     if s.draft(kind).is_none() {
@@ -532,6 +535,7 @@ pub(super) fn draft_field(s: &mut State, kind: Kind, which: usize) -> &mut TextE
     match which {
         0 => &mut draft.title,
         1 => &mut draft.body,
+        3 => &mut draft.blocked,
         _ => &mut draft.extra,
     }
 }
@@ -561,6 +565,9 @@ fn page_title(tab: Tab) -> &'static str {
         Tab::Log => "Dev log",
         Tab::Boards => "Boards",
         Tab::Maps => "World maps",
+        Tab::Dialogues => "Dialogues",
+        Tab::Data => "Data Tables",
+        Tab::Texts => "Localization",
         Tab::Media => "Media",
         Tab::Generate => "AI concepts",
     }
@@ -573,6 +580,9 @@ fn page_actions(s: &State, t: &Theme) -> Vec<El> {
         Tab::Blocks if s.root.is_some() => super::record::new_block(s, t),
         Tab::Boards | Tab::Maps if s.root.is_some() => super::boards::head(s, t),
         Tab::Documents if s.root.is_some() => super::documents::new_document(s, t),
+        Tab::Dialogues if s.root.is_some() => super::dialogues::head(s, t),
+        Tab::Data if s.root.is_some() => super::sheets::head(s, t),
+        Tab::Texts if s.root.is_some() => super::texts::head(s, t),
         Tab::Inbox if s.root.is_some() => super::inbox::head(t),
         Tab::Log if s.root.is_some() => super::log::head(s, t),
         Tab::Stats if s.root.is_some() => super::stats::head(s, t),
@@ -600,6 +610,14 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
         "tree-more" if s.tab == Tab::Files => Some(tree_more_menu(s, t)),
         "text-more" => Some(super::editor::more_menu(s, t)),
         "task-filter" if s.tab == Tab::Tasks => Some(super::tasks::filter_menu(s, t)),
+        "task-goal" if s.tab == Tab::Tasks && s.task_draft.is_some() => Some(super::goals::menu(s, t)),
+        "talk-more" if s.tab == Tab::Dialogues && s.talk.open.is_some() => Some(super::dialogues::more_menu(s, t)),
+        "talk-speaker" if s.tab == Tab::Dialogues && s.talk.node.is_some() => Some(super::dialogues::speaker_menu(s, t)),
+        "sheet-new" if s.tab == Tab::Data => Some(super::sheets::new_menu(s, t)),
+        "sheet-more" if s.tab == Tab::Data && s.sheets.open.is_some() => Some(super::sheets::more_menu(s, t)),
+        "cell" if s.tab == Tab::Data && s.sheets.cell.is_some() => Some(super::sheets::cell_menu(s, t)),
+        "texts-more" if s.tab == Tab::Texts => Some(super::texts::more_menu(s, t)),
+        "texts-ai" if s.tab == Tab::Texts => Some(super::texts::ai_menu(s, t)),
         "task-sort" if s.tab == Tab::Tasks => Some(super::tasks::sort_menu(s, t)),
         _ => None,
     }
@@ -615,6 +633,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Documents => (super::documents::list(s, &t), super::documents::panel(s, &t)),
         None if s.tab == Tab::Inbox => (super::inbox::list(s, &t), super::inbox::panel(s, &t)),
         None if s.tab == Tab::Overview => (el(), super::overview::overview_panel(s, &t, cx.env().scale)),
+        None if s.tab == Tab::Dialogues => (super::dialogues::list(s, &t), super::dialogues::panel(s, &t)),
+        None if s.tab == Tab::Data => (super::sheets::list(s, &t), super::sheets::panel(s, &t)),
+        None if s.tab == Tab::Texts => (el(), super::texts::page(s, &t)),
         None if s.tab == Tab::Stats => (el(), super::stats::page(s, &t)),
         None if s.tab == Tab::Log => (el(), super::log::page(s, &t)),
         None if s.tab.canvas().is_some() => (el(), super::boards::panel(s, &t, cx.env().scale)),
@@ -627,7 +648,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = row().w_full().grow(1.0).min_h(0.0).px(12.0).pb(12.0);
     // Some have no list beside them, and some give way to the text.
     let alone = match s.tab {
-        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps => true,
+        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps | Tab::Texts => true,
+        Tab::Dialogues => s.talk.list.is_empty() || super::dialogues::narrow(s, &t),
+        Tab::Data => s.sheets.list.is_empty() || super::sheets::narrow(s, &t),
         Tab::Tasks => s.task_draft.is_none() || !super::record::list_shown(s, &t, Kind::Task),
         Tab::Blocks => !super::record::list_shown(s, &t, Kind::Block),
         Tab::Files => s.wide_text && s.doc.is_some(),
@@ -645,13 +668,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let page = col().grow(1.0).min_w(0.0).h_full()
         .children((s.tab != Tab::Overview && !wide).then(|| page_head(&t, s.tab, page_title(s.tab), page_actions(s, &t))))
         .child(if s.tab == Tab::Overview || wide { body.pt(12.0) } else { body });
-    let middle = row().w_full().grow(1.0).min_h(0.0)
+    let middle = if s.focus_shown() { row().w_full().grow(1.0).min_h(0.0).child(super::focus::screen(s, &t)) } else { row().w_full().grow(1.0).min_h(0.0)
         .children((!wide).then(|| shell::sidebar(s, &t, cx.env().scale)))
         .child(page)
         .children(s.settings.chat_open.then(|| {
             let chat = super::chat::panel(s, &t);
             if shell::chat_over(s, &t) { chat.pin(None, Some(0.0), Some(0.0), Some(0.0)) } else { chat }
-        }));
+        })) };
     // The window itself takes a drag wherever no folder or column does: that is how the ghost
     // learns where the pointer is. A drop here does nothing.
     // Pixel text is sharp only at rest on whole pixels: a screen that fades or springs in is
@@ -702,6 +725,21 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.prompt.is_some() || ev.mods.alt {
         return false;
     }
+    if ev.key == Key::Escape && s.focus_shown() && !s.settings_open && s.menu.is_none() {
+        s.focus_hide();
+        return true;
+    }
+    // In a cell of a data table: Tab and the arrows go to the next cell, Esc leaves it.
+    if s.tab == Tab::Data && s.sheets.typing && tx.focused().is_some_and(|key| key.ends_with("cell-edit")) && !ev.mods.cmd {
+        match ev.key {
+            Key::Tab => s.cell_next(0, if ev.mods.shift { -1 } else { 1 }, tx),
+            Key::Up => s.cell_next(-1, 0, tx),
+            Key::Down => s.cell_next(1, 0, tx),
+            Key::Escape => { s.cell_done(true); }
+            _ => return false,
+        }
+        return true;
+    }
     if ev.is_command('k') && !s.settings_open {
         // Cmd+K finds and does; Cmd+Shift+K puts a [[...]] link into the text.
         s.ask_palette(ev.mods.shift);
@@ -734,7 +772,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps) { tx.focus(match s.tab { Tab::Documents => "document-new", Tab::Dialogues => "talk-new", Tab::Data => "sheet-name", Tab::Texts => "text-new", _ => "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

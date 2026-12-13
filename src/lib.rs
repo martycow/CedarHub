@@ -9,7 +9,13 @@ pub mod ai;
 pub mod app;
 pub mod blender;
 pub mod board;
+pub mod dialogue;
 pub mod document;
+pub mod exports;
+pub mod focus;
+pub mod goals;
+pub mod sheets;
+pub mod texts;
 pub mod cards;
 pub mod game;
 pub mod keys;
@@ -31,6 +37,7 @@ pub mod paths;
 pub mod presets;
 pub mod previews;
 pub mod project;
+mod samples;
 pub mod stats;
 pub mod unity;
 pub mod store;
@@ -542,6 +549,19 @@ pub fn build() -> App<State> {
                 s.task_draft = None;
                 s.set_task_view(app::TaskView::Timeline);
             }),
+            ("milestones", samples::milestones),
+            ("focus", samples::focus),
+            ("day", |s| { samples::focus(s); s.ask_day(); }),
+            ("data", samples::data),
+            ("data-cell", |s| { samples::data(s); if let (Some(r), Some(c)) = (s.sheets.rows.get(2).map(|r| r.id), s.sheets.columns.iter().find(|c| c.kind == sheets::Type::Choice).map(|c| c.id)) { s.sheets.cell = Some((r, c)); s.menu = Some("cell".into()); } }),
+            ("data-column", |s| { samples::data(s); let id = s.sheets.columns.iter().find(|c| c.kind == sheets::Type::Choice).map(|c| c.id); s.ask_column(id); }),
+            ("data-export", |s| { samples::data(s); s.export_sheets(); }),
+            ("texts", samples::texts),
+            // Writes every export of the samples, to try them in Unity.
+            ("exports", |s| { samples::texts(s); for ask in [State::export_texts, State::export_sheets, State::export_talk] { ask(s); s.export_write(); } }),
+            ("dialogue", |s| samples::talk(s, dialogue::View::Tree)),
+            ("dialogue-graph", |s| samples::talk(s, dialogue::View::Graph)),
+            ("dialogue-play", |s| samples::talk(s, dialogue::View::Play)),
             ("graph", |s| {
                 scene(s, false, false, false);
                 s.ask_graph();
@@ -788,7 +808,11 @@ pub fn build() -> App<State> {
             if let Some(next) = s.turn_tick() {
                 tx.wake_after(next);
             }
-            changed | pulled
+            let (second, next) = s.focus_tick();
+            if let Some(next) = next {
+                tx.wake_after(next);
+            }
+            changed | pulled | second
         }),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
@@ -805,6 +829,7 @@ pub fn build() -> App<State> {
                 s.request(Intent::Close, tx);
                 CloseResponse::Defer
             } else {
+                s.settle();
                 CloseResponse::Close
             }
         })
@@ -813,6 +838,7 @@ pub fn build() -> App<State> {
                 s.request(Intent::Quit, tx);
                 QuitResponse::Defer
             } else {
+                s.settle();
                 QuitResponse::Quit
             }
         })

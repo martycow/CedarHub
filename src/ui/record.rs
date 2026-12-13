@@ -433,6 +433,12 @@ fn inspector(s: &State, t: &Theme, d: &Draft, width: f32) -> El {
         .child(sprite("flag", 16.0, t.scale)).child(text("Milestone").font(t.body).color(t.ink)).child(spacer())
         .child(text(if task.milestone { "On" } else { "Off" }).font(t.small).color(t.ink_muted))
         .on_press(|s: &mut State| s.toggle_milestone());
+    // A milestone is under none; a subtask goes with the task above it.
+    let goal = task.goal.as_ref().and_then(|id| s.tasks.iter().find(|x| x.id == *id)).map_or("None".to_string(), |x| x.title.clone());
+    let goal = (!task.milestone && task.parent.is_none()).then(|| part("Milestone of the task", row().w_full().child(menu_button(s, t, "task-goal", &goal, "Pick the milestone this task belongs to", true).max_w(258.0))));
+    let blocked = boxed_input(t, &d.blocked, "record-blocked", "Blocked by", "What it waits for, if anything")
+        .on_edit(move |s: &mut State| draft_field(s, Kind::Task, 3))
+        .on_submit(move |s: &mut State, _| { s.save_record(Kind::Task); });
     let found = s.task_commits(task.number);
     let mut commits = col().key("task-commits").role("list").label("Commits").w_full().gap(6.0);
     for c in found.iter().take(8) {
@@ -447,7 +453,7 @@ fn inspector(s: &State, t: &Theme, d: &Draft, width: f32) -> El {
     }
     let inner = col().w_full().px(16.0).py(16.0).gap(18.0)
         .child(part("Status", status)).child(part("Priority", level)).child(part("Due", due)).child(part("Tags", tags(s, t, task)))
-        .child(milestone).child(part("Links", links(s, t, d))).child(part("Commits", commits));
+        .child(part("Blocked by", in_box(t, blocked).w_full())).children(goal).child(milestone).child(part("Links", links(s, t, d))).child(part("Commits", commits));
     col().key("task-details").w(width).h_full().border_sides([0.0, 0.0, 0.0, 1.0], t.edge)
         .child(col().key("task-details-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(inner).scroll_bar_styled(bars(t, true)))
 }

@@ -57,6 +57,18 @@ impl Fixture {
             "document-ai"
         } else if starts(&["document-rename", "document-delete"]) {
             "document-more"
+        } else if starts(&["goal-pick:"]) {
+            "task-goal"
+        } else if starts(&["sheet-preset:", "sheet-add"]) {
+            "sheet-new"
+        } else if starts(&["sheet-rename", "sheet-delete"]) {
+            "sheet-more"
+        } else if starts(&["talk-rename", "talk-delete"]) {
+            "talk-more"
+        } else if starts(&["speaker:"]) {
+            "talk-speaker"
+        } else if starts(&["texts-ai:"]) {
+            "texts-ai"
         } else if starts(&["status:"]) {
             "block-status"
         } else {
@@ -5489,7 +5501,7 @@ fn the_wizard_is_left_without_a_trace() {
 fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
     let mut f = fixture();
     let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Media", "Log", "Stats", "AI Concepts"]);
+    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Dialogues", "Data Tables", "Localization", "Media", "Log", "Stats", "AI Concepts"]);
     f.click("tab:Overview");
     assert!(f.rt.state.game_shown());
     f.click("tab:Generate");
@@ -5646,4 +5658,279 @@ fn the_brief_is_read_until_edited() {
     f.enter("A keeper and a radio.");
     f.cmd('s');
     assert!(f.disk(".cedarhub/game.json").contains("A keeper and a radio."));
+}
+
+impl Fixture {
+    fn key(&mut self, key: Key) {
+        self.rt.key(KeyEvent { key, mods: Mods::default() });
+        self.rt.frame(0.0);
+    }
+    /// The folder of a Unity project inside the project, seen by CedarHub.
+    fn with_unity(&mut self) {
+        let game = self.root().join("Game");
+        fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(game.join("Assets")).unwrap();
+        fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+        let root = self.root();
+        self.rt.update(|s, _| s.set_root(&root));
+        self.rt.frame(0.0);
+    }
+}
+
+#[test]
+fn a_milestone_shows_its_tasks_and_what_is_in_its_way_and_closes_when_they_are_done() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    f.click("task-view:milestones");
+    f.click("goal-new");
+    f.enter("Demo");
+    f.key(Key::Enter);
+    let goal = f.rt.state.tasks[0].id.clone();
+    assert!(f.rt.state.tasks[0].milestone && f.rt.find(&format!("goal-card:{goal}")).is_some());
+    f.click(&format!("goal-add:{goal}"));
+    f.click("goal-task-new");
+    f.enter("Walk");
+    f.key(Key::Enter);
+    let walk = f.rt.state.tasks.iter().find(|t| t.title == "Walk").unwrap().clone();
+    assert_eq!(walk.goal.as_deref(), Some(goal.as_str()));
+    assert!(f.rt.find(&format!("goal-close:{goal}")).is_none());
+
+    // What blocks a task is written in the task, and is named on the milestone.
+    f.click(&format!("goal-task:{}", walk.id));
+    f.click("record-blocked");
+    f.enter("No skeleton yet");
+    f.cmd('s');
+    assert!(f.rt.find("menu:task-goal").is_some());
+    f.click("task-board");
+    assert!(f.rt.find(&format!("goal-way:{}", walk.id)).is_some());
+    assert_eq!(f.rt.state.goals()[0].way[0].2, "No skeleton yet");
+    f.click("task-view:board");
+    assert!(f.rt.find(&format!("card-blocked:{}", walk.id)).is_some());
+
+    // Every task done: the milestone can be marked as reached, and only by a press.
+    f.click("task-view:milestones");
+    f.click(&format!("goal-check:{}", walk.id));
+    assert_eq!(f.rt.state.tasks.iter().find(|t| t.id == goal).unwrap().status, "todo");
+    f.click(&format!("goal-close:{goal}"));
+    assert_eq!(f.rt.state.tasks.iter().find(|t| t.id == goal).unwrap().status, "done");
+
+    // A task is put under a milestone, or taken out, in the task itself.
+    f.rt.update(|s, _| s.open_record(Kind::Task, &walk.id));
+    f.rt.frame(0.5);
+    f.click("goal-pick:none");
+    assert!(f.rt.state.tasks.iter().all(|t| t.goal.is_none()));
+}
+
+#[test]
+fn focus_shows_one_task_keeps_its_time_and_writes_the_day_into_the_dev_log() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    let walk = f.add("Walk");
+    f.click("task-board");
+    f.click("focus-open");
+    assert!(f.rt.state.focus_shown() && f.rt.find("focus-title").is_some());
+    assert!(f.rt.find("tab:Tasks").is_none(), "nothing else is on the screen");
+    f.click("focus-minutes:15");
+    f.click("focus-toggle");
+    assert_eq!(f.rt.state.tasks[0].status, "doing");
+    f.rt.update(|s, _| s.focus.as_mut().unwrap().passed = std::time::Duration::from_secs(300));
+    // Esc leaves the screen; the timer goes on in the top bar and leads back.
+    f.key(Key::Escape);
+    assert!(!f.rt.state.focus_shown());
+    f.click("focus-chip");
+    assert!(f.rt.state.focus_shown());
+    f.click("focus-toggle");
+    assert!(f.rt.state.focus.as_ref().unwrap().since.is_none());
+
+    fs::create_dir_all(f.root().join("devlog")).unwrap();
+    let note = format!("devlog/{}.md", f.rt.state.today);
+    fs::write(f.root().join(&note), "# My day\n\nMine.\n").unwrap();
+    f.click("focus-done");
+    assert_eq!(f.rt.state.tasks.iter().find(|t| t.id == walk).unwrap().status, "done");
+    f.add_day();
+    f.click("day-words");
+    f.enter("A calm one.");
+    assert_eq!(f.disk(&note), "# My day\n\nMine.\n", "nothing is written before the press");
+    f.click("day-write");
+    let text = f.disk(&note);
+    assert!(text.starts_with("# My day\n\nMine.\n\n## End of the day, "), "{text}");
+    assert!(text.contains("A calm one.") && text.contains("- Walk: 5 min") && text.contains("#1 Walk"), "{text}");
+}
+
+impl Fixture {
+    fn add_day(&mut self) {
+        self.rt.update(|s, _| s.ask_day());
+        self.rt.frame(0.5);
+    }
+}
+
+#[test]
+fn a_data_table_is_typed_like_a_sheet_and_goes_to_unity_after_a_look() {
+    let mut f = fixture();
+    f.with_unity();
+    f.click("tab:Data");
+    f.click("sheet-preset:items");
+    assert_eq!(f.rt.state.sheets.sheet().unwrap().class, "Item");
+    // A new row starts with its id; Tab goes to the next cell, a number must be one.
+    f.click("row-add");
+    f.enter("lamp oil");
+    f.key(Key::Tab);
+    assert_eq!(f.rt.state.sheets.rows[0].name, "lamp_oil");
+    f.enter("Oil");
+    f.key(Key::Enter);
+    f.click("cell:lamp_oil:Price");
+    f.enter("many");
+    f.key(Key::Enter);
+    assert!(f.error().is_some() && f.rt.state.sheets.typing);
+    f.set_field("cell-edit", "12");
+    f.key(Key::Enter);
+    f.click("cell:lamp_oil:Kind");
+    f.click("cell-pick:Tool");
+    let cell = |f: &Fixture, name: &str| { let s = &f.rt.state.sheets; s.rows[0].cell(s.columns.iter().find(|c| c.name == name).unwrap().id).to_string() };
+    assert_eq!((cell(&f, "Title").as_str(), cell(&f, "Price").as_str(), cell(&f, "Kind").as_str()), ("Oil", "12", "Tool"));
+
+    // A column of one's own.
+    f.click("column-add");
+    f.enter("Glows");
+    f.click("column-kind:bool");
+    f.click("column-save");
+    f.rt.update(|s, _| { let id = s.sheets.columns.last().unwrap().id; let row = s.sheets.rows[0].id; s.sheets.cell = Some((row, id)); s.cell_set("true"); });
+
+    // The export names its files first, then writes; what was changed by hand is said.
+    f.click("sheets-export");
+    let class = "Game/Assets/CedarHub/Data/Item.cs";
+    assert!(!f.root().join(class).exists());
+    f.click("export-write");
+    assert!(f.disk(class).contains("public bool glows;") && f.disk("Game/Assets/CedarHub/Data/Items.json").contains("items.lamp_oil.title"));
+    f.click("sheets-export");
+    assert!(f.rt.find("export-same").is_some());
+    f.click("prompt-cancel");
+    fs::write(f.root().join(class), "// mine").unwrap();
+    f.click("sheets-export");
+    assert!(f.rt.find("export-foreign").is_some());
+    f.click("prompt-cancel");
+    assert_eq!(f.disk(class), "// mine");
+
+    // A row goes on the second press.
+    f.click("cell:lamp_oil:id");
+    f.click("row-delete");
+    assert_eq!(f.rt.state.sheets.rows.len(), 1);
+    f.click("row-delete");
+    assert!(f.rt.state.sheets.rows.is_empty());
+}
+
+#[test]
+fn a_dialogue_is_built_as_a_tree_played_and_written_as_json() {
+    let mut f = fixture();
+    f.click("tab:Dialogues");
+    f.click("talk-new");
+    f.enter("Gate");
+    f.key(Key::Enter);
+    let pick = |f: &Fixture, text: &str| f.rt.state.talk.nodes.iter().find(|n| n.text == text).unwrap_or_else(|| panic!("no line {text}")).id;
+    if f.rt.state.talk.nodes.is_empty() {
+        f.click("node-first");
+    }
+    f.click("node-text");
+    f.enter("Who goes there?");
+    f.click("node-speaker");
+    f.enter("Guard");
+    f.click("node-add-choice");
+    f.click("node-text");
+    f.enter("A friend.");
+    f.click("node-add-beside");
+    f.click("node-text");
+    f.enter("I have the key.");
+    f.click("node-needs");
+    f.enter("has_key &&");
+    assert!(cedarhub::dialogue::tests_of(&f.rt.state.talk.fields[2].text).is_err());
+    f.rt.update(|s, _| s.talk.fields[2] = rune::TextEdit::new("has_key"));
+    f.click("node-add-line");
+    f.click("node-text");
+    f.enter("Come in.");
+    assert_eq!(f.rt.state.talk.fields[0].text, "Guard", "the speaker above goes on");
+
+    // An answer leads back to the question: pressed in the tree.
+    let (friend, ask) = (pick(&f, "A friend."), pick(&f, "Who goes there?"));
+    f.click(&format!("node:{friend}"));
+    f.click("node-jump");
+    f.click(&format!("node:{ask}"));
+    assert_eq!(f.rt.state.talk.nodes.iter().find(|n| n.id == friend).unwrap().jump, Some(ask));
+    f.click("talk-view:graph");
+    assert!(f.rt.find("talk-graph").is_some());
+
+    // Played: the answer with a condition is closed until its variable is set.
+    f.click("talk-view:play");
+    let key = pick(&f, "I have the key.");
+    assert_eq!(f.rt.state.talk.play.as_ref().unwrap().open, [(friend, true), (key, false)]);
+    f.click("play-more:has_key");
+    f.click(&format!("play:{key}"));
+    assert_eq!(f.rt.state.talk.play.as_ref().unwrap().said.last().unwrap().1, "Come in.");
+    assert!(f.rt.find("play-end").is_some());
+
+    // Without a Unity project the export goes into the project's own folder.
+    f.click("talk-export");
+    f.click("export-write");
+    let file = f.rt.state.root.as_ref().unwrap().path().join("exports/Dialogues/Gate.json");
+    let file = if file.exists() { file } else { find_file(&f.root(), "Gate.json").expect("the dialogue is written") };
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(json["nodes"].as_array().unwrap().len(), 4);
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|e| if e.path().is_dir() { find_file(&e.path(), name) } else { (e.file_name() == name).then(|| e.path()) })
+}
+
+#[test]
+fn texts_are_taken_in_translated_after_a_look_and_go_old_when_the_source_changes() {
+    use cedarhub::ai::Ask;
+    use cedarhub::keys::Credentials;
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        assert!(ask.text.contains("items.key.title = Ключ от {door}"), "{}", ask.text);
+        Ok("Here you are:\nitems.key.title = The key of {door}\nother.key = Nothing".to_string())
+    }
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    f.click("tab:Data");
+    f.click("sheet-preset:items");
+    f.click("row-add");
+    f.enter("key");
+    f.key(Key::Tab);
+    f.enter("Ключ от {door}");
+    // Leaving the section keeps the cell.
+    f.click("tab:Texts");
+    assert!(f.rt.find("texts-waiting").is_some());
+    f.click("texts-collect");
+    assert_eq!(f.rt.state.texts.list[0].ru, "Ключ от {door}");
+    f.click("texts-only:no-en");
+    assert!(f.rt.find("text:items.key.title").is_some());
+
+    f.click("texts-ai:en");
+    assert_eq!(f.rt.state.texts.list[0].en, "");
+    f.click("ai-send");
+    f.settle("the translation", |s| matches!(s.ai_job.as_ref().map(|j| &j.stage), Some(cedarhub::app::AiStage::Done)));
+    assert_eq!(f.rt.state.texts.list[0].en, "", "nothing is taken before it was read");
+    f.click("ai-keep");
+    assert_eq!(f.rt.state.texts.list[0].en, "The key of {door}");
+
+    // The source changes in its table: the translation is out of date until it is looked at.
+    f.click("texts-only:all");
+    f.click("text:items.key.title");
+    f.click("text-ru");
+    f.rt.update(|s, _| s.texts.fields[1] = rune::TextEdit::new("Старый ключ от {gate}"));
+    f.rt.frame(0.0);
+    assert!(f.rt.find("text-marks").is_some());
+    f.click("text-save");
+    assert_eq!(f.rt.state.texts.list[0].stale, "en");
+    f.click("text-checked");
+    assert_eq!(f.rt.state.texts.list[0].stale, "");
+
+    // A CSV file is shown as numbers first; only what is missing is taken unless asked.
+    let csv = f.tmp.path().join("in.csv");
+    fs::write(&csv, "Key,English(en),Russian(ru)\nitems.key.title,Other,Другое\nmenu.start,Start,Начать\n").unwrap();
+    f.rt.update(|s, _| s.csv_path(&csv));
+    f.rt.frame(0.5);
+    f.click("texts-take");
+    let text = |f: &Fixture, key: &str| f.rt.state.texts.list.iter().find(|e| e.name == key).map(|e| e.en.clone());
+    assert_eq!((text(&f, "menu.start").as_deref(), text(&f, "items.key.title").as_deref()), (Some("Start"), Some("The key of {door}")));
 }

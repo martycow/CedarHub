@@ -85,6 +85,7 @@ fn day(s: &State, t: &Theme, day: &Day) -> El {
         .child(text(if day.span.is_some() { day.date.clone() } else { short_date(&day.date, &s.today) }).font(t.heading).color(if t.dark_paper { t.title } else { t.ink }))
         .child(text(about).font(t.body).color(t.ink_muted))
         .children(now.map(|n| tag(t, n, t.paper_good)))
+        .children((day.focus > 0).then(|| text(format!("{} in focus", crate::focus::spoken(day.focus))).key(format!("log-focus:{}", day.date)).font(t.small).color(t.ink_muted)))
         .child(spacer())
         .children((!day.commits.is_empty() || !day.done.is_empty()).then(|| button(t, &format!("log-ai:{}", day.date), "AI dev log...", false, true).label(format!("AI dev log of the {what}"))
             .help("The AI provider writes an entry for players from the commits and the finished tasks. Shows what is sent and asks first.")
