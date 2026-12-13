@@ -207,7 +207,41 @@ pub const COMMIT_DAYS: [Option<i64>; 4] = [Some(7), Some(30), Some(90), None];
 pub enum TaskView {
     #[default]
     Board,
+    List,
     Timeline,
+}
+
+/// What the board and the list of tasks are narrowed to, apart from a tag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskOnly {
+    #[default]
+    All,
+    Overdue,
+    /// Due in the next seven days.
+    Soon,
+    High,
+}
+
+impl TaskOnly {
+    pub const ALL: [(TaskOnly, &'static str, &'static str); 4] = [
+        (TaskOnly::All, "all", "Every task"), (TaskOnly::Overdue, "overdue", "Overdue"), (TaskOnly::Soon, "soon", "Due in 7 days"), (TaskOnly::High, "high", "High priority"),
+    ];
+}
+
+/// The order of the tasks of a column and of the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskSort {
+    #[default]
+    Priority,
+    Due,
+    Newest,
+    Title,
+}
+
+impl TaskSort {
+    pub const ALL: [(TaskSort, &'static str, &'static str); 4] = [
+        (TaskSort::Priority, "priority", "Priority"), (TaskSort::Due, "due", "Due date"), (TaskSort::Newest, "newest", "Newest first"), (TaskSort::Title, "title", "Title"),
+    ];
 }
 
 /// The timeline: its first day, how many days it spans, and a row per task with a due date:
@@ -429,6 +463,8 @@ pub enum Intent {
     /// Close the open task and show the board again.
     Board,
     ChooseRoot,
+    /// Open this folder as the project: one of the last projects.
+    OpenRoot(PathBuf),
     /// Open the new project wizard; its Create changes the project.
     NewProject,
     Close,
@@ -536,7 +572,7 @@ impl Wizard {
 pub struct GamePage {
     /// One editor per entry of [`crate::game::FIELDS`].
     pub fields: Vec<TextEdit>,
-    saved: crate::game::Game,
+    pub saved: crate::game::Game,
     pub shots: Vec<PathBuf>,
     /// Moves on by one every few seconds; panel `i` shows picture `step + i`.
     pub step: usize,
@@ -1098,6 +1134,23 @@ pub struct State {
     /// field of the open task, and today's date (`YYYY-MM-DD`) for overdue marks.
     pub tags: Vec<Tag>,
     pub tag_filter: Option<String>,
+    /// Markdown is read, not edited: the Preview of every text editor.
+    /// The open design document is shown as its Markdown source, not as a page to read.
+    pub gdd_source: bool,
+    pub preview: bool,
+    /// Only the text is shown: no sidebar, no list beside it.
+    pub wide_text: bool,
+    /// The details beside an open task, block or media file are in sight.
+    pub details: bool,
+    /// What the list of files and the list of blocks are narrowed to.
+    pub file_find: TextEdit,
+    pub block_find: TextEdit,
+    pub task_only: TaskOnly,
+    pub task_sort: TaskSort,
+    /// The status the next new task gets: the column whose "+" was pressed.
+    pub new_status: Option<&'static str>,
+    /// The cards of the board that show their subtasks.
+    pub open_cards: BTreeSet<String>,
     pub tag_edit: TextEdit,
     /// The generated files made from the open file (its variations).
     pub asset_children: Vec<String>,
@@ -1114,7 +1167,6 @@ pub struct State {
     pub board_edges: Vec<(i64, i64)>,
     pub board_pick: Option<i64>,
     pub board_new: TextEdit,
-    pub board_note: TextEdit,
     pub board_armed: bool,
     /// The tools of the canvas, what is drawn on it and the drag in work.
     pub desk: crate::board::Desk,
@@ -1172,6 +1224,10 @@ pub struct State {
     pub subtask_edit: TextEdit,
     /// The calendar of the open task's due date: the year and the month (1 to 12) it shows.
     pub calendar: Option<(i32, u32)>,
+    /// The open menu of a button, by its name; it stands under the element `menu:<name>`.
+    pub menu: Option<String>,
+    /// Overview: the description is open for editing (else it is shown to be read).
+    pub brief_edit: bool,
     pub today: String,
     pub blocks: Vec<Block>,
     pub task_draft: Option<Draft>,
@@ -1429,6 +1485,16 @@ impl State {
             tasks: Vec::new(),
             tags: Vec::new(),
             tag_filter: None,
+            gdd_source: false,
+            preview: false,
+            wide_text: false,
+            details: true,
+            file_find: TextEdit::new(""),
+            block_find: TextEdit::new(""),
+            task_only: TaskOnly::default(),
+            task_sort: TaskSort::default(),
+            new_status: None,
+            open_cards: BTreeSet::new(),
             tag_edit: TextEdit::new(""),
             asset_children: Vec::new(),
             swatches: Vec::new(),
@@ -1439,7 +1505,6 @@ impl State {
             board_edges: Vec::new(),
             board_pick: None,
             board_new: TextEdit::new(""),
-            board_note: TextEdit::new(""),
             board_armed: false,
             desk: Default::default(),
             picture_use: PictureUse::Text,
@@ -1473,6 +1538,8 @@ impl State {
             tag_doomed: None,
             subtask_edit: TextEdit::new(""),
             calendar: None,
+            menu: None,
+            brief_edit: false,
             today: String::new(),
             blocks: Vec::new(),
             task_draft: None,
@@ -1670,6 +1737,8 @@ impl State {
         match Root::open(path) {
             Ok(root) => {
                 self.settings.last_root = Some(root.path().to_path_buf());
+                self.settings.remember(root.path());
+                self.menu = None;
                 self.thumbs.borrow_mut().clear();
                 self.preview_want.borrow_mut().clear();
                 self.game_dirs = crate::unity::project_dirs(&root);
@@ -1689,6 +1758,7 @@ impl State {
                 self.asset = None;
                 self.selected = None;
                 self.game_page = None;
+                self.brief_edit = false;
                 self.shots.borrow_mut().clear();
                 self.inline.borrow_mut().clear();
                 self.notice = None;
@@ -1860,6 +1930,7 @@ impl State {
                     Err(e) => s.error(format!("Cannot show the folder dialog: {e}")),
                 });
             }
+            Intent::OpenRoot(path) => self.set_root(&path),
             Intent::NewProject => self.open_wizard(),
             Intent::Close => tx.close_window(),
             Intent::Quit => tx.quit(),
@@ -2597,6 +2668,28 @@ impl State {
     }
 
     /// Whether the current section has a Markdown text that takes formatting commands.
+    /// The text of the open file, for its field.
+    pub fn doc_edit(&mut self) -> &mut TextEdit {
+        match self.doc.as_mut() {
+            Some(doc) => &mut doc.edit,
+            None => &mut self.scratch,
+        }
+    }
+
+    /// Does a command of the tree on the open file.
+    pub fn on_open_file(&mut self, act: fn(&mut State)) {
+        if let Some(rel) = self.doc.as_ref().map(|d| d.rel.clone()) {
+            self.selected = Some(rel);
+            act(self);
+        }
+    }
+
+    /// The files whose path holds every word typed into "Find file", the first 200.
+    pub fn found_files(&self) -> Vec<PathBuf> {
+        let words = crate::find::words(&self.file_find.text);
+        self.project.paths.iter().filter(|p| crate::find::in_title(&words, &workspace::slashed(p))).take(200).cloned().collect()
+    }
+
     pub fn can_format(&self) -> bool {
         match self.tab.kind() {
             None => self.tab == Tab::Files && self.doc.as_ref().is_some_and(|d| markdown::is_markdown(&d.name)),
@@ -3057,11 +3150,13 @@ impl State {
             self.board_text_done();
         }
         self.tab = tab;
+        self.menu = None;
         self.media_return = None;
         if tab == Tab::Overview {
             self.open_game_page();
         }
         self.new_title = TextEdit::new("");
+        self.new_status = None;
         if matches!(tab, Tab::Inbox | Tab::Stats | Tab::Documents) {
             self.reload_records();
         }
@@ -3200,14 +3295,14 @@ impl State {
         if let Some(id) = self.db(|store| store.add_board(kind, &title)) {
             self.board_new = TextEdit::new("");
             self.board_pick_only(None);
-            self.board = Some(id);
+            (self.board, self.desk.making) = (Some(id), false);
             self.refresh_boards();
         }
     }
 
     pub fn open_board(&mut self, id: &str) {
         self.board_pick_only(None);
-        self.desk.title = None;
+        (self.desk.title, self.desk.making) = (None, false);
         (self.board, self.board_armed, self.board_link) = (Some(id.to_string()), false, None);
         self.refresh_boards();
     }
@@ -3241,20 +3336,6 @@ impl State {
             }
         }
         (22.0, 22.0)
-    }
-
-    /// Puts what is typed on the open board as a note.
-    pub fn board_add_note(&mut self) {
-        let (Some(board), text) = (self.board.clone(), self.board_note.text.trim().to_string()) else { return };
-        if text.is_empty() {
-            return;
-        }
-        let (x, y) = self.board_free_place();
-        if let Some(id) = self.db(|store| store.add_board_item(&board, "note", "", &text, x, y)) {
-            self.board_note = TextEdit::new("");
-            self.refresh_boards();
-            self.board_pick_only(Some(id));
-        }
     }
 
     /// Opens the picture picker for the open board.
@@ -3297,7 +3378,7 @@ impl State {
     pub fn set_board_kind(&mut self, kind: &'static str) {
         if self.board_kind != kind {
             self.board_pick_only(None);
-            self.desk.title = None;
+            (self.desk.title, self.desk.making) = (None, false);
             (self.board_kind, self.board, self.board_link, self.board_armed) = (kind, None, None, false);
             if kind == "map" {
                 self.reload_records();
@@ -4644,6 +4725,9 @@ impl State {
         let title = self.new_title.text.clone();
         if let Some(id) = self.create_record(kind, &title) {
             self.new_title = TextEdit::new("");
+            if let Some(status) = self.new_status.take().filter(|_| kind == Kind::Task) {
+                self.set_status(kind, &id, status);
+            }
             self.request(Intent::Record(kind, id), tx);
         }
     }
@@ -4699,6 +4783,7 @@ impl State {
         match crate::game::save(&root, &game) {
             Ok(()) => {
                 page.saved = game;
+                self.brief_edit = false;
                 self.notice = None;
                 true
             }
@@ -4714,6 +4799,7 @@ impl State {
         if let Some(page) = self.game_page.as_mut() {
             page.fields = page.saved.values.iter().map(|v| TextEdit::new(v.clone())).collect();
         }
+        self.brief_edit = false;
     }
 
     /// Game page: the panels move on to the next pictures.
@@ -5110,9 +5196,24 @@ impl State {
     /// The cards of the board: the shown tasks that stand under no other task. With a tag
     /// picked, a task is also shown when one of its subtasks carries the tag.
     pub fn board_tasks(&self) -> impl Iterator<Item = &Task> {
-        self.tasks.iter().filter(|t| t.parent.is_none()).filter(|t| {
+        let soon = if self.today.is_empty() { String::new() } else { self.day_of(&self.today, 7).0 };
+        let fits = |t: &Task| match self.task_only {
+            TaskOnly::All => true,
+            TaskOnly::Overdue => self.overdue(t),
+            TaskOnly::Soon => t.status != "done" && t.due_date.as_deref().is_some_and(|d| d >= self.today.as_str() && d <= soon.as_str()),
+            TaskOnly::High => t.priority >= 3,
+        };
+        let mut tasks: Vec<&Task> = self.tasks.iter().filter(|t| t.parent.is_none()).filter(|t| {
             self.tag_filter.as_ref().is_none_or(|f| t.tags.contains(f) || self.subtasks(&t.id).any(|sub| sub.tags.contains(f)))
-        })
+        }).filter(|t| fits(t) || self.subtasks(&t.id).any(fits)).collect();
+        match self.task_sort {
+            // The order the tasks are read in.
+            TaskSort::Priority => {}
+            TaskSort::Due => tasks.sort_by_key(|t| (t.due_date.is_none(), t.due_date.clone())),
+            TaskSort::Newest => tasks.sort_by_key(|t| std::cmp::Reverse(t.number)),
+            TaskSort::Title => tasks.sort_by_key(|t| t.title.to_lowercase()),
+        }
+        tasks.into_iter()
     }
 
     /// Adds the title typed into the subtask field under the open task; written at once.
@@ -6236,6 +6337,22 @@ impl State {
     pub fn toggle_diagrams(&mut self) {
         self.settings.diagrams = !self.settings.diagrams;
         self.persist_settings();
+    }
+
+    /// Opens the menu `id`, or closes it when it is open.
+    pub fn toggle_menu(&mut self, id: &str) {
+        self.menu = if self.menu.as_deref() == Some(id) { None } else { Some(id.to_string()) };
+    }
+
+    /// Shows the sidebar with its names, or folds it to its pictures; the choice is kept.
+    pub fn set_sidebar(&mut self, open: bool) {
+        self.settings.sidebar = Some(open);
+        self.persist_settings();
+    }
+
+    /// The picture that stands for the project: the newest of its screenshots.
+    pub fn cover(&self) -> Option<&PathBuf> {
+        self.game_page.as_ref().and_then(|page| page.shots.first())
     }
 
     pub fn toggle_chat(&mut self) {

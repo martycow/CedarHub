@@ -20,9 +20,20 @@ pub const SPARK: &str = "M3 0h1v7h-1zM0 3h7v1h-7zM2 2h3v3h-3zM7 6h1v3h-1zM6 7h3v
 /// A closed padlock: a folder that stays.
 pub const LOCK: &str = "M2 0h3v1h-3zM1 1h1v2h-1zM5 1h1v2h-1zM0 3h7v5h-7z";
 /// A star for the rating of a file.
-pub const STAR: &str = "M3 0h1v1h-1zM2 1h3v1h-3zM0 2h7v1h-7zM1 3h5v1h-5zM1 4h5v1h-5zM1 5h2v1h-2zM4 5h2v1h-2zM0 6h2v1h-2zM5 6h2v1h-2z";
+pub const STAR: &str = "M3 0h1v2h-1zM0 2h7v1h-7zM1 3h5v1h-5zM2 4h3v1h-3zM1 5h2v1h-2zM4 5h2v1h-2zM1 6h1v1h-1zM5 6h1v1h-1z";
 /// Fold everything: a bar with an arrow pointing up at it.
 pub const COLLAPSE: &str = "M0 0h7v1h-7zM3 2h1v5h-1zM2 3h3v1h-3zM1 4h5v1h-5z";
+/// A clock: a due date.
+pub const CLOCK: &str = "M2 0h3v1h-3zM1 1h1v1h-1zM5 1h1v1h-1zM0 2h1v3h-1zM6 2h1v3h-1zM1 5h1v1h-1zM5 5h1v1h-1zM2 6h3v1h-3zM3 1h1v3h-1zM4 3h1v1h-1z";
+/// A tick in a box, and the two other ways an arrow points.
+pub const TICK: &str = "M6 0h1v1h-1zM5 1h1v1h-1zM0 2h1v1h-1zM4 2h1v1h-1zM1 3h1v1h-1zM3 3h1v1h-1zM2 4h1v1h-1z";
+pub const CHEVRON_UP: &str = "M2 0h1v1h-1zM1 1h3v1h-3zM0 2h5v1h-5z";
+pub const CHEVRON_LEFT: &str = "M2 0h1v5h-1zM1 1h1v3h-1zM0 2h1v1h-1z";
+/// A looking glass.
+pub const SEARCH: &str = "M1 0h3v1h-3zM0 1h1v3h-1zM4 1h1v3h-1zM1 4h3v1h-3zM5 5h1v1h-1zM6 6h1v1h-1zM7 7h1v1h-1z";
+/// Fold the sidebar, and show it: a bar with an arrow to it, and from it.
+pub const FOLD: &str = "M0 0h1v7h-1zM2 3h5v1h-5zM3 2h1v3h-1zM4 1h1v5h-1z";
+pub const UNFOLD: &str = "M0 0h1v7h-1zM2 3h5v1h-5zM5 2h1v3h-1zM4 1h1v5h-1z";
 pub const CHEVRON_RIGHT: &str = "M0 0h1v5h-1zM1 1h1v3h-1zM2 2h1v1h-1z";
 
 fn rects(path: &str) -> impl Iterator<Item = [f32; 4]> + '_ {
@@ -72,6 +83,55 @@ pub fn logo(px: f32, margin: f32) -> El {
     }
     el().a11y_hidden().padding(margin * px).fill(color(LOGO_PAPER)).child(sprite)
 }
+
+/// A small picture drawn as letters: `#` is ink. `px` points a pixel.
+pub fn art(rows: &[&str], px: f32, color: Color) -> El {
+    let wide = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut out = el().size(wide as f32 * px, rows.len() as f32 * px).a11y_hidden();
+    for (y, line) in rows.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut x = 0;
+        while x < bytes.len() {
+            let run = bytes[x..].iter().take_while(|b| **b == bytes[x]).count();
+            if bytes[x] == b'#' {
+                out = out.child(el().absolute(x as f32 * px, y as f32 * px).size(run as f32 * px, px).fill(color));
+            }
+            x += run;
+        }
+    }
+    out
+}
+
+/// The tools of a board.
+pub const CURSOR: &[&str] = &["#.......", "##......", "###.....", "####....", "#####...", "######..", "####....", "#..##...", "...##...", "....##.."];
+pub const HAND: &[&str] = &["...#.#...", "..#.#.#..", "..#.#.##.", "..#.#.#.#", "#.#.....#", "##......#", ".#......#", "..#.....#", "...#...#.", "...#####."];
+pub const LETTER: &[&str] = &["#########", "#...#...#", "....#....", "....#....", "....#....", "....#....", "....#....", "....#....", "..#####.."];
+pub const NOTE: &[&str] = &["#########", "#.......#", "#.####..#", "#.......#", "#.###...#", "#....####", "#....#.#.", "#....##..", "######..."];
+pub const CONTAINER: &[&str] = &["##.....##", "#########", ".#.....#.", ".#.....#.", ".#.....#.", ".#.....#.", ".#.....#.", "#########", "##.....##"];
+pub const SHAPES: &[&str] = &["#####.....", "#...#.....", "#...#.....", "#...#####.", "#####....#", "...#.....#", "...#.....#", "...#.....#", "....#####."];
+pub const ARROW: &[&str] = &["......#..", "......##.", "########.", "......##.", "......#.."];
+pub const STROKE: &[&str] = &[".......##", "......##.", ".....##..", "....##...", "...##....", "..##.....", ".##......", "##......."];
+pub const BRUSH: &[&str] = &[".......##", "......###", ".....###.", "....###..", "..####...", ".####....", ".###.....", "###......", "#........"];
+pub const ERASER: &[&str] = &[".....###.", "....#...#", "...#.#..#", "..#...#.#", ".#.....#.", "#.#...#..", "#..#.#...", ".#..#....", "..##.####"];
+pub const PATH: &[&str] = &["##.......", "##.......", "...#.....", "....#....", ".....#...", "......#..", ".......##", ".......##"];
+pub const UNDO: &[&str] = &["..#.....", ".##.....", "######..", ".##...#.", "..#....#", ".......#", "......#.", "..####.."];
+pub const REDO: &[&str] = &[".....#..", ".....##.", "..######", ".#...##.", "#....#..", "#.......", ".#......", "..####.."];
+pub const LINK: &[&str] = &["....###.", "...#...#", "..#.#..#", ".#.#..#.", "#.#..#..", "#..##...", "#..#....", ".##....."];
+pub const LIST: &[&str] = &["##.#####", "##......", "........", "##.#####", "##......", "........", "##.#####", "##......"];
+pub const NUMBERS: &[&str] = &["#..#####", "#.......", "#.......", "...#####", "##......", "#.......", "##.#####", "........"];
+pub const TODO: &[&str] = &["########", "#......#", "#.....##", "#....#.#", "#.#.#..#", "#..#...#", "#......#", "########"];
+pub const QUOTE: &[&str] = &[".##..##.", "#...#...", "###.###.", "###.###.", "###.###.", "........"];
+pub const TABLE: &[&str] = &["#########", "#########", "#...#...#", "#...#...#", "#########", "#...#...#", "#...#...#", "#########"];
+pub const PICTURE: &[&str] = &["##########", "#........#", "#.....##.#", "#..#..##.#", "#.###....#", "#####.#..#", "##########"];
+/// The whole window for the text, and back.
+pub const WIDE: &[&str] = &["###..###", "#......#", "#......#", "........", "........", "#......#", "#......#", "###..###"];
+pub const CROSS: &[&str] = &["#...#", ".#.#.", "..#..", ".#.#.", "#...#"];
+pub const DOTS: &[&str] = &["##..##..##", "##..##..##"];
+pub const PANEL: &[&str] = &["#########", "#.....#.#", "#.....#.#", "#.....#.#", "#.....#.#", "#.....#.#", "#########"];
+pub const PLUS_ART: &[&str] = &["..#..", "..#..", "#####", "..#..", "..#.."];
+pub const MINUS: &[&str] = &[".....", ".....", "#####", ".....", "....."];
+pub const ARROW_OUT: &[&str] = &[".#####", "....##", "...#.#", "..#..#", ".#...#", "#....."];
+pub const HISTORY: &[&str] = &["#..###..", "#.#...#.", "###..#.#", "...#.#.#", "#..##..#", ".#....#.", "..####.."];
 
 pub fn icon(path: &str, grid: (f32, f32), px: f32, color: Color) -> El {
     layered(&[(path, color)], grid, px)

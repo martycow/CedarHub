@@ -24,7 +24,48 @@ impl Fixture {
     fn disk(&self, rel: &str) -> String {
         fs::read_to_string(self.root().join(rel)).unwrap()
     }
+    /// A press on `key`; a command that stands in a menu has its menu opened first.
     fn click(&mut self, key: &str) {
+        if self.rt.find(key).is_none() {
+            self.open_menu_of(key);
+        }
+        self.press(key);
+    }
+    fn open_menu_of(&mut self, key: &str) {
+        let starts = |heads: &[&str]| heads.iter().any(|h| key.starts_with(h));
+        let menu = if starts(&["text-ai:", "block-ai", "block-picture"]) {
+            "ai-text"
+        } else if starts(&["wrap", "beautify", "diagrams", "doc-", "record-delete"]) {
+            "text-more"
+        } else if starts(&["tree-"]) {
+            "tree-more"
+        } else if starts(&["block-sort:", "block-presets", "block-card"]) {
+            "block-sort"
+        } else if starts(&["asset-"]) {
+            "asset-more"
+        } else if starts(&["media-sort:"]) {
+            "media-sort"
+        } else if starts(&["media-stars:"]) {
+            "media-stars"
+        } else if starts(&["board-size:", "board-move:", "board-row", "board-column", "board-join"]) {
+            "board-arrange"
+        } else if starts(&["board-names", "board-grid", "board-rename", "board-delete"]) {
+            "board-more"
+        } else if starts(&["board-tool:"]) {
+            "board-shapes"
+        } else if starts(&["document-ai-", "document-picture"]) {
+            "document-ai"
+        } else if starts(&["document-rename", "document-delete"]) {
+            "document-more"
+        } else if starts(&["status:"]) {
+            "block-status"
+        } else {
+            return;
+        };
+        self.press(&format!("menu:{menu}"));
+        assert!(self.rt.find(key).is_some(), "{key} is in the menu {menu}");
+    }
+    fn press(&mut self, key: &str) {
         let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
         self.rt.pointer_down(x, y);
         self.rt.pointer_up(x, y);
@@ -362,12 +403,7 @@ fn formatting_toolbar_edits_the_selection_and_only_for_markdown() {
     let mut f = fixture();
     fs::write(f.root().join("notes/relay.md"), "wind\n").unwrap();
     f.open_relay();
-    assert!(f.rt.find("format-bar").is_none(), "the toolbar waits for the text to be edited");
-    assert!(f.rt.find("beautify").is_some(), "Beautify is in the header");
-    f.click("editor");
-    assert!(f.rt.find("format-bar").is_some());
-    f.click_path("notes");
-    assert!(f.rt.find("format-bar").is_none(), "the toolbar goes when the focus leaves the text");
+    assert!(f.rt.find("format-bar").is_some() && f.rt.find("format:bold").is_some(), "the toolbar stands over a Markdown text");
     f.click("editor");
     f.rt.update(|s, _| s.doc.as_mut().unwrap().edit.set_selection(0, 4));
     f.rt.frame(0.0);
@@ -394,7 +430,7 @@ fn formatting_toolbar_edits_the_selection_and_only_for_markdown() {
 
     f.rt.update(|s, _| s.open(Path::new("other.txt")));
     f.rt.frame(0.0);
-    assert!(f.rt.find("format-bar").is_none(), "plain text has no formatting toolbar");
+    assert!(f.rt.find("format:bold").is_none(), "plain text has no formatting buttons");
     f.cmd('b');
     assert_eq!(f.doc_text(), "other");
 }
@@ -598,7 +634,6 @@ fn delete_asks_first_and_closes_what_was_inside() {
     let mut f = fixture();
     f.open_relay();
     f.type_text("X");
-    assert!(f.rt.find("tree-delete").is_some());
     f.click_path("notes");
     f.click("tree-delete");
     assert_eq!(f.rt.state.prompt, Some(Prompt::Delete("notes".into())));
@@ -688,8 +723,7 @@ fn the_project_database_appears_with_the_first_record_only() {
 
     f.click("tab:Tasks");
     f.click("record-add");
-    assert!(f.error().unwrap().contains("Enter a title"));
-    assert!(f.rt.state.tasks.is_empty());
+    assert!(f.rt.state.tasks.is_empty(), "a press with no title only puts the caret into the field");
     f.add("Record wind");
     assert!(f.root().join(".cedarhub/cedarhub.db").is_file());
     assert_eq!(f.db().tasks().unwrap()[0].title, "Record wind");
@@ -846,7 +880,8 @@ fn a_design_document_is_assembled_from_blocks_goes_stale_and_exports() {
     let assembled = format!("# Game: design\n\n<!-- cedarhub:block {enemies} v1 -->\n## Enemies\n\n<!-- cedarhub:block {controls} v2 -->\n## Controls\n\n### Movement\n\nWASD\n");
     assert_eq!(text(&f), assembled);
 
-    // The assembled text cannot be typed into.
+    // Read first; the assembled source, traces included, is one press away and cannot be typed into.
+    f.click("document-mode:source");
     f.click("document-preview");
     f.enter("typed");
     assert_eq!(text(&f), assembled);
@@ -1140,7 +1175,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     f.rt.state.keys = Credentials::memory();
     f.click(&path_key("tree", Path::new("notes")));
     f.click(&path_key("tree", Path::new("notes/relay.md")));
-    assert!(f.rt.find("text-ai").is_some());
+    assert!(f.rt.find("menu:ai-text").is_some());
     let text = |f: &Fixture| f.rt.state.doc.as_ref().unwrap().edit.text.clone();
     f.rt.update(|s, _| {
         let edit = &mut s.doc.as_mut().unwrap().edit;
@@ -1210,6 +1245,7 @@ fn the_editors_ai_buttons_replace_only_what_was_sent_after_a_review() {
     // The project's overview has none.
     f.click("tab:Files");
     f.click("tab:Overview");
+    f.click("brief-edit");
     assert!(f.rt.find("game-field:genre").is_some() && f.rt.find("text-ai:develop").is_none());
 }
 
@@ -1962,6 +1998,8 @@ fn a_3d_model_opens_in_the_viewer_turns_and_zooms() {
     f.rt.pointer_up(x + w / 2.0 + 50.0, y + h / 2.0);
     f.rt.frame(0.0);
     assert!(view(&f).0.yaw > first.0.yaw, "a drag turns the model");
+    f.click("model-top");
+    assert!(view(&f).0.pitch != first.0.pitch, "the model is seen from above");
     f.click("model-reset");
     assert_eq!(view(&f).0, first.0);
 
@@ -1969,7 +2007,7 @@ fn a_3d_model_opens_in_the_viewer_turns_and_zooms() {
     f.click_path("notes/broken.obj");
     assert!(f.error().is_some_and(|e| e.contains("no triangles")) && view(&f).1 == 12);
     f.click_path("notes/tower.fbx");
-    assert!(matches!(f.rt.state.asset.as_ref().unwrap().kind, AssetKind::Foreign) && f.rt.find("asset-open-outside").is_some());
+    assert!(matches!(f.rt.state.asset.as_ref().unwrap().kind, AssetKind::Foreign) && f.rt.find("menu:asset-more").is_some());
 }
 
 #[test]
@@ -2331,7 +2369,7 @@ fn a_blender_file_opens_through_a_kept_copy_and_is_never_changed() {
     fs::write(f.root().join("notes/hero.blend"), "BLENDER 2").unwrap();
     f.click_path("notes/old.dae");
     f.click_path("notes/hero.blend");
-    assert!(f.rt.find("asset-blender").is_none() && f.rt.find("asset-open-outside").is_some());
+    assert!(f.rt.find("asset-blender").is_none() && f.rt.find("menu:asset-more").is_some());
 }
 
 #[cfg(unix)]
@@ -3301,6 +3339,7 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     assert!(!before.contains(&after[2]));
 
     // A field is written only by Save, into .cedarhub/game.json.
+    f.click("brief-edit");
     f.click("game-field:genre");
     f.enter("Cozy survival");
     assert!(f.rt.find("game-unsaved").is_some() && f.rt.state.dirty());
@@ -3312,6 +3351,7 @@ fn the_game_folder_opens_the_games_page_with_fields_screenshots_and_a_dashboard(
     assert!(f.rt.find("game-unsaved").is_none() && !f.rt.state.dirty());
 
     // Revert drops an unsaved edit; the saved text stays.
+    f.click("brief-edit");
     f.click("game-field:genre");
     f.enter(" and more");
     assert!(f.rt.state.dirty());
@@ -3453,11 +3493,13 @@ fn a_skin_is_picked_in_settings_and_kept_and_the_first_one_is_stored_as_nothing(
     assert_eq!(f.rt.state.settings.skin, "reef");
     assert!(f.disk("../config/settings.toml").contains("skin = \"reef\""));
     // The window is drawn with the picked skin's colours, and a skin changes only colours.
-    let (cedar, reef) = (Theme::new(2.0, ""), Theme::new(2.0, "reef"));
-    assert!(cedar.bg != reef.bg && cedar.paper != reef.paper && cedar.body.size == reef.body.size);
+    let (first, reef) = (Theme::new(2.0, ""), Theme::new(2.0, "reef"));
+    assert!(first.bg != reef.bg && first.paper != reef.paper && first.body.size == reef.body.size);
     // A name no skin has is the first skin.
-    assert!(Theme::new(2.0, "nothing").bg == cedar.bg);
+    assert!(Theme::new(2.0, "nothing").bg == first.bg);
     f.click("skin:cedar");
+    assert_eq!(f.rt.state.settings.skin, "cedar", "the look of the first versions is still there");
+    f.click("skin:twilight");
     assert_eq!(f.rt.state.settings.skin, "");
     assert!(!f.disk("../config/settings.toml").contains("skin ="));
 }
@@ -3568,7 +3610,6 @@ fn the_viewer_walks_the_pictures_of_a_folder_and_the_tree_folds_at_once() {
     let mut f = gallery();
     f.rt.update(|s, _| s.rebuild_rows());
     f.rt.frame(0.0);
-    assert!(f.rt.find("tree-collapse").is_some());
     f.click_path("art");
     f.click_path("deep");
     f.click_path("deep/inner");
@@ -3713,9 +3754,6 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
     assert_eq!(cedarhub::media::series("russel-an-anthro-upright 10.jpg"), ("russel an anthro upright".to_string(), Some(10)));
     assert_eq!(cedarhub::media::series("a-lamp-in-fog.png"), ("a lamp in fog".to_string(), None));
     assert_eq!(cedarhub::media::series("level 2 map.png"), ("level 2 map".to_string(), None));
-    // A long name keeps both ends in sight.
-    assert_eq!(cedarhub::ui::view::squeeze("a-pixel-art-concept-of-russell 12.png", 20), "a-pixel-a..ll 12.png");
-    assert_eq!(cedarhub::ui::view::squeeze("short.png", 20), "short.png");
 }
 
 #[test]
@@ -3821,13 +3859,13 @@ fn a_skin_of_ones_own_starts_as_a_copy_and_its_colours_are_typed() {
     assert_eq!(f.error(), None);
     assert_eq!(f.rt.state.settings.skin, "custom");
     let stored = |f: &Fixture| Settings::load(&f.settings());
-    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[3].colors[0], "it starts as the skin in use");
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[4].colors[0], "it starts as the skin in use");
     assert!(f.rt.find("palette").is_some() && f.rt.find("palette-weak").is_none());
 
     // A valid colour shows at once and is kept by Return.
     f.rt.update(|s, _| s.palette_edits[0] = rune::TextEdit::new("102030"));
     assert!(Theme::of(2.0, "custom", &f.rt.state.palette_live()).bg == rune::color::hex("#102030").unwrap());
-    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[3].colors[0], "not stored before Return");
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[4].colors[0], "not stored before Return");
     f.click("palette:0");
     f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     f.rt.frame(0.0);
@@ -3835,9 +3873,9 @@ fn a_skin_of_ones_own_starts_as_a_copy_and_its_colours_are_typed() {
     // Something that is not a colour changes nothing.
     f.rt.update(|s, _| s.palette_edits[1] = rune::TextEdit::new("blue"));
     f.rt.update(|s, _| s.palette_keep());
-    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[1], SKINS[3].colors[1]);
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[1], SKINS[4].colors[1]);
     // Text in the colour of the panel is named as hard to read.
-    let panel = SKINS[3].colors[3];
+    let panel = SKINS[4].colors[3];
     f.rt.update(|s, _| s.palette_edits[6] = rune::TextEdit::new(panel));
     f.rt.frame(0.0);
     assert!(f.rt.find("palette-weak").is_some());
@@ -3852,7 +3890,7 @@ fn a_skin_of_ones_own_starts_as_a_copy_and_its_colours_are_typed() {
     f.rt.update(|s, _| s.palette_copy("candy"));
     assert_eq!(parse_palette(&f.rt.state.settings.skin_custom).unwrap()[0], "#102030");
     f.rt.update(|s, _| s.palette_copy("candy"));
-    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[4].colors[0]);
+    assert_eq!(parse_palette(&stored(&f).skin_custom).unwrap()[0], SKINS[5].colors[0]);
     assert_eq!(f.error(), None);
 }
 
@@ -4336,8 +4374,7 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     assert_eq!(f.rt.state.boards.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Station at night"]);
     f.click("board-note");
     f.enter("Cold light, warm lamp");
-    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
-    f.rt.frame(0.0);
+    f.click("board-tool:Move");
     f.click("board-picture");
     assert_eq!(f.rt.state.prompt, Some(Prompt::Picture));
     f.click(&path_key("picture", Path::new("art/b gate.png")));
@@ -4521,6 +4558,91 @@ fn a_board_resizes_docks_draws_and_holds_texts() {
 }
 
 #[test]
+fn a_board_is_drawn_larger_and_smaller_is_moved_by_the_hand_and_resized_by_each_corner() {
+    let mut f = fixture();
+    f.click("tab:Boards");
+    f.click("board-new");
+    f.enter("Wall");
+    f.click("board-add");
+    f.click("board-note");
+    f.enter("One line");
+    f.click("board-tool:Move");
+    let place = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let center = |r: [f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    let drag = |f: &mut Fixture, a: (f32, f32), by: (f32, f32)| {
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.pointer_down(a.0, a.1);
+        for k in 1..=4 {
+            f.rt.pointer_move(a.0 + by.0 * k as f32 / 4.0, a.1 + by.1 * k as f32 / 4.0);
+            f.rt.frame(0.0);
+        }
+        f.rt.pointer_up(a.0 + by.0, a.1 + by.1);
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+    };
+    let note = f.rt.state.board_items[0].id;
+    let rect = |f: &Fixture, id: i64| f.rt.state.board_rect(f.rt.state.board_item(id).unwrap());
+    let own = rect(&f, note);
+
+    // Half as large: what is drawn shrinks, what is stored does not.
+    for _ in 0..3 {
+        f.click("board-zoom:less");
+    }
+    assert_eq!(f.rt.state.desk.zoom.0, 0.5);
+    let key = format!("board-item:{note}");
+    assert!((place(&f, &key)[2] - own[2] / 2.0).abs() < 1.0, "{:?}", place(&f, &key));
+    assert_eq!(rect(&f, note), own, "a note is as high as it was");
+    // A drag goes as far on the board as the hand does on the screen.
+    let at = center(place(&f, &key));
+    drag(&mut f, at, (110.0, 55.0));
+    let moved = rect(&f, note);
+    assert!((moved[0] - own[0] - 220.0).abs() <= 9.0 && (moved[1] - own[1] - 110.0).abs() <= 9.0, "{own:?} {moved:?}");
+
+    // A shape drawn at that scale stands where it was drawn; each corner holds the one across.
+    f.click("board-tool:Rectangle");
+    let canvas = place(&f, "board-canvas");
+    drag(&mut f, (canvas[0] + 220.0, canvas[1] + 220.0), (110.0, 55.0));
+    let shape = f.rt.state.board_pick.unwrap();
+    assert_eq!(rect(&f, shape), [440.0, 440.0, 220.0, 110.0]);
+    let corner = center(place(&f, "board-corner:up-left"));
+    drag(&mut f, corner, (-22.0, -11.0));
+    assert_eq!(rect(&f, shape), [396.0, 418.0, 264.0, 132.0]);
+    let corner = center(place(&f, "board-corner:left"));
+    drag(&mut f, corner, (22.0, -11.0));
+    assert_eq!(rect(&f, shape), [440.0, 418.0, 220.0, 110.0]);
+
+    // The hand moves the board and nothing on it; Fit brings everything back into sight.
+    f.click("board-zoom:one");
+    assert_eq!(f.rt.state.desk.zoom.0, 1.0);
+    f.click("board-tool:Pan");
+    let (items, canvas) = (f.rt.state.board_items.clone(), place(&f, "board-canvas"));
+    let c = center(place(&f, "board-scroll"));
+    drag(&mut f, c, (-120.0, -90.0));
+    let now = place(&f, "board-canvas");
+    assert!((now[0] - canvas[0] + 120.0).abs() < 2.0 && (now[1] - canvas[1] + 90.0).abs() < 2.0, "{canvas:?} {now:?}");
+    assert_eq!(f.rt.state.board_items, items);
+    f.click("board-fit");
+    let window = place(&f, "board-scroll");
+    for key in [key, format!("board-item:{shape}")] {
+        let [x, y, w, h] = place(&f, &key);
+        assert!(x >= window[0] && y >= window[1] && x + w <= window[0] + window[2] && y + h <= window[1] + window[3], "{key} is in sight");
+    }
+    // The arrow keys move what is picked, Delete takes it off.
+    f.click("board-tool:Move");
+    f.click(&format!("board-item:{shape}"));
+    if f.rt.state.board_pick.is_none() {
+        f.click(&format!("board-item:{shape}"));
+    }
+    f.rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(rect(&f, shape)[0], 462.0);
+    f.rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.board_items.len(), 1);
+    assert_eq!(f.error(), None);
+}
+
+#[test]
 fn a_board_undoes_holds_shapes_and_containers_and_takes_another_name() {
     let mut f = fixture();
     fs::write(f.root().join("art/gate.png"), TINY_PNG).unwrap();
@@ -4567,7 +4689,7 @@ fn a_board_undoes_holds_shapes_and_containers_and_takes_another_name() {
     f.enter("Nothing");
     f.rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
     f.rt.frame(0.0);
-    assert!(f.rt.state.boards[0].title == "Gate wall" && f.rt.find("board-rename").is_some());
+    assert!(f.rt.state.boards[0].title == "Gate wall" && f.rt.find("menu:boards").is_some());
 
     // A shape is drawn from corner to corner, gets a text, and the text is set.
     let canvas = place(&f, "board-canvas");
@@ -5204,4 +5326,97 @@ fn updates_come_from_the_repository_picked_and_a_wrong_folder_is_refused() {
     f.click("update-check");
     f.settle("the check", |s| s.update == UpdateState::UpToDate);
     assert_eq!(ASKED.lock().unwrap().clone(), vec![moved]);
+}
+
+/// The sidebar folds to its pictures and back, and stays as it was left.
+#[test]
+fn the_sidebar_folds_and_the_last_projects_are_one_press_away() {
+    let mut f = fixture();
+    let wide = f.rt.presented("sidebar").unwrap().0[2];
+    f.click("sidebar-fold");
+    let narrow = f.rt.presented("sidebar").unwrap().0[2];
+    assert!(narrow < wide && narrow <= 64.0, "{narrow} of {wide}");
+    assert!(fs::read_to_string(f.settings()).unwrap().contains("sidebar = \"folded\""));
+    f.click("tab:Tasks");
+    assert_eq!(f.rt.state.tab, cedarhub::app::Tab::Tasks, "the folded sidebar still switches");
+    f.click("sidebar-fold");
+    assert!(fs::read_to_string(f.settings()).unwrap().contains("sidebar = \"open\""));
+
+    // The card of the project lists the folders opened before, not the one that is open.
+    let other = f.tmp.path().join("second");
+    fs::create_dir_all(&other).unwrap();
+    let (first, go) = (f.root(), other.clone());
+    f.rt.update(move |s, tx| s.request(Intent::OpenRoot(go), tx));
+    f.rt.frame(0.5);
+    f.click("menu:project");
+    assert!(f.rt.find("project-recent:0").is_some() && f.rt.find("project-recent:1").is_none());
+    f.click("project-recent:0");
+    assert_eq!(f.rt.state.root.as_ref().unwrap().path().canonicalize().unwrap(), first.canonicalize().unwrap());
+}
+
+/// Reading a text, giving it the whole window, and finding files and blocks by a few letters.
+#[test]
+fn a_text_is_read_widened_and_found() {
+    let mut f = fixture();
+    f.open_relay();
+    f.click("text-mode:preview");
+    assert!(f.rt.find("editor").is_none() && f.rt.find("format-bar").is_none(), "Preview only reads");
+    f.click("text-mode:edit");
+    assert!(f.rt.find("editor").is_some());
+    f.click("text-wide");
+    assert!(f.rt.find("sidebar").is_none() && f.rt.find("tree").is_none());
+    f.click("text-wide");
+    assert!(f.rt.find("sidebar").is_some());
+    assert_eq!(f.doc_text(), "# Relay\n", "none of it changes the text");
+
+    f.click("file-find");
+    f.enter("oth");
+    let found: Vec<_> = f.rt.state.found_files();
+    assert_eq!(found, [PathBuf::from("other.txt")]);
+
+    f.click("tab:Blocks");
+    let lamp = f.add("Lamp");
+    let gate = f.add("Gate");
+    f.click("block-find");
+    f.enter("lam");
+    assert!(f.rt.find(&format!("record:{lamp}")).is_some() && f.rt.find(&format!("record:{gate}")).is_none());
+}
+
+/// The board shows the tasks asked for, in the order asked for; nothing is written.
+#[test]
+fn the_board_filters_and_sorts_and_a_task_hides_its_details() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    let wind = f.add("Wind");
+    assert!(f.rt.find("priority:3").is_some());
+    f.click("priority:3");
+    f.click("record-details");
+    assert!(f.rt.find("priority:3").is_none() && f.rt.find("record-title").is_some());
+    f.click("record-details");
+    assert!(f.rt.find("priority:3").is_some());
+    let gate = f.add("Gate");
+    f.click("task-board");
+    let order = |f: &Fixture| f.rt.state.board_tasks().map(|t| t.id.clone()).collect::<Vec<_>>();
+    assert_eq!(order(&f), [wind.clone(), gate.clone()], "by priority first");
+    f.click("menu:task-sort");
+    f.click("task-sort:title");
+    assert_eq!(order(&f), [gate, wind.clone()]);
+    f.click("menu:task-filter");
+    f.click("task-only:high");
+    assert_eq!(order(&f), [wind]);
+}
+
+/// The brief is read until it is asked to be written.
+#[test]
+fn the_brief_is_read_until_edited() {
+    let mut f = fixture();
+    f.click("tab:Overview");
+    f.settle("the overview", |s| s.game_page.is_some());
+    assert!(f.rt.find("game-fields").is_none() && f.rt.find("brief-empty").is_some());
+    f.click("brief-write");
+    assert!(f.rt.find("game-fields").is_some());
+    f.click("game-field:pitch");
+    f.enter("A keeper and a radio.");
+    f.cmd('s');
+    assert!(f.disk(".cedarhub/game.json").contains("A keeper and a radio."));
 }

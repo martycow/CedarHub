@@ -1,11 +1,12 @@
 //! Boards: the geometry of the canvas (docking, sizes, strokes, arrows) and what the hand does
 //! on it. The boards themselves are rows of the project database (`store.rs`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use rune::{Image, TextEdit};
+use rune::{Image, TextEdit, Tx};
 
 use crate::app::{BOARD_GRID, BOARD_ITEM, BOARD_SIZE, State};
 use crate::store::{BoardItem, BoardLine, MAX_BOARD_TEXT, MAX_LINE_POINTS};
@@ -39,6 +40,7 @@ pub const COLORS: i64 = 7;
 pub enum Tool {
     #[default]
     Move,
+    Pan,
     Brush,
     Arrow,
     Line,
@@ -50,7 +52,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [Tool::Move, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond];
+    pub const ALL: [Tool; 10] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond];
 
     /// The shape the tool puts on the board, as it is stored.
     pub fn shape(self) -> Option<&'static str> {
@@ -66,6 +68,7 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Tool::Move => "Move",
+            Tool::Pan => "Pan",
             Tool::Brush => "Brush",
             Tool::Arrow => "Arrow",
             Tool::Line => "Line",
@@ -80,6 +83,7 @@ impl Tool {
     pub fn about(self) -> &'static str {
         match self {
             Tool::Move => "Pick, move and resize things; a drag on the empty canvas picks what it touches",
+            Tool::Pan => "Drag the board itself under the window",
             Tool::Brush => "Draw by hand over the board",
             Tool::Arrow => "Drag from one place or thing to another to draw an arrow; an end on a thing follows it",
             Tool::Line => "Drag from one place or thing to another to draw a line; an end on a thing follows it",
@@ -98,7 +102,7 @@ pub enum Hand {
     /// Things on the way: each with the place it came from.
     Move(Vec<(i64, f32, f32)>),
     /// A thing that changes its size, and the size it had.
-    Size(i64, f32, f32),
+    Size(i64, Rect),
     /// The rectangle that picks things, from and to, and what was picked before.
     Pick([f32; 2], [f32; 2], BTreeSet<i64>),
     /// A brush stroke, or the two ends of a line or an arrow.
@@ -155,7 +159,31 @@ pub struct Desk {
     pub ratios: RefCell<HashMap<String, Option<f32>>>,
     /// Pictures decoded for the canvas, by path and the side they were decoded for.
     pub pictures: RefCell<HashMap<(PathBuf, u32), Option<Image>>>,
+    pub zoom: Zoom,
+    /// How far the canvas is scrolled and how large its window is, as drawn last.
+    pub seen: Rc<Cell<([f32; 2], [f32; 2])>>,
+    /// Where the canvas was scrolled to when the hand took it.
+    pub pan_from: [f32; 2],
+    /// The field for a new board is open.
+    pub making: bool,
 }
+
+/// How large the canvas is drawn: 1 is its own size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zoom(pub f32);
+
+impl Default for Zoom {
+    fn default() -> Zoom {
+        Zoom(1.0)
+    }
+}
+
+/// The scales the zoom buttons stop at.
+pub const ZOOMS: [f32; 9] = [0.25, 0.33, 0.5, 0.67, 0.85, 1.0, 1.25, 1.5, 2.0];
+
+/// The room around the canvas (left and right, above, below), so that the tools that float over
+/// its window do not lie on its things.
+pub const MARGIN: (f32, f32, f32) = (14.0, 66.0, 76.0);
 
 type Rect = [f32; 4];
 
@@ -359,7 +387,7 @@ impl State {
             store.save_board_items(&[BoardItem { id, kind: kind.to_string(), target: target.to_string(), body: String::new(), x, y, w, h, color, text_size: 1, align, look, ink: 0 }])?;
             Ok(id)
         })?;
-        if kind == "text" {
+        if matches!(kind, "text" | "note") {
             self.desk.text = Some((id, TextEdit::new("")));
         }
         self.refresh_boards();
@@ -573,25 +601,74 @@ impl State {
         }
     }
 
-    /// The corner of the thing `id` was dragged `dx`, `dy` points from where it was.
-    pub fn board_stretch(&mut self, id: i64, dx: f32, dy: f32) {
+    /// The corner of the thing `id` was dragged `dx`, `dy` points from where it was: the right
+    /// or the left one, the lower or the upper one. The corner across from it stays.
+    pub fn board_stretch(&mut self, id: i64, corner: (bool, bool), dx: f32, dy: f32) {
         let Some(item) = self.board_item(id) else { return };
-        let (r, picture) = (self.board_rect(item), item.kind == "image");
-        let (w, h) = match self.desk.hand {
-            Some(Hand::Size(_, w, h)) => (w, h),
-            _ => (r[2], r[3]),
+        let picture = item.kind == "image";
+        let from = match self.desk.hand {
+            Some(Hand::Size(_, from)) => from,
+            _ => self.board_rect(item),
         };
-        self.desk.hand = Some(Hand::Size(id, w, h));
+        self.desk.hand = Some(Hand::Size(id, from));
+        // A left or an upper corner is a right or a lower one in the mirror.
+        let (right, low) = corner;
+        let mirror = |r: Rect| [if right { r[0] } else { BOARD_SIZE.0 - r[0] - r[2] }, if low { r[1] } else { BOARD_SIZE.1 - r[1] - r[3] }, r[2], r[3]];
+        let (dx, dy) = (if right { dx } else { -dx }, if low { dy } else { -dy });
+        let [x, y, w, h] = mirror(from);
         // A picture follows the hand along the side it went further on.
         let ratio = picture.then_some(w / h);
         let to = match ratio {
             Some(ratio) => w + if dx.abs() >= (dy * ratio).abs() { dx } else { dy * ratio },
             None => w + dx,
         };
-        let [w, h] = resize([r[0], r[1], to, ratio.map_or(h + dy, |ratio| to / ratio)], ratio, &self.board_others(&[id]));
+        let others: Vec<Rect> = self.board_others(&[id]).into_iter().map(mirror).collect();
+        let [w, h] = resize([x, y, to, ratio.map_or(h + dy, |ratio| to / ratio)], ratio, &others);
+        let [x, y, w, h] = mirror([x, y, w, h]);
         if let Some(item) = self.board_items.iter_mut().find(|i| i.id == id) {
-            (item.w, item.h) = (w as f64, h as f64);
+            (item.x, item.y, item.w, item.h) = (x as f64, y as f64, w as f64, h as f64);
         }
+    }
+
+    /// Draws the canvas at `zoom`; the point of it under `at` (points of its window, the middle
+    /// when none is given) stays where it is.
+    pub fn board_zoom(&mut self, zoom: f32, at: Option<[f32; 2]>, tx: &mut Tx) {
+        let (zoom, was) = (zoom.clamp(ZOOMS[0], ZOOMS[ZOOMS.len() - 1]), self.desk.zoom.0);
+        let (offset, window) = self.desk.seen.get();
+        let at = at.unwrap_or([window[0] / 2.0, window[1] / 2.0]);
+        let margin = [MARGIN.0, MARGIN.1];
+        self.desk.zoom = Zoom(zoom);
+        let to = [0, 1].map(|k| ((offset[k] + at[k] - margin[k]) / was * zoom + margin[k] - at[k]).max(0.0));
+        self.desk.seen.set((to, window));
+        tx.scroll_to_instant("board-scroll", to[0], to[1]);
+    }
+
+    /// The next larger or smaller scale.
+    pub fn board_zoom_step(&mut self, larger: bool, tx: &mut Tx) {
+        let now = self.desk.zoom.0;
+        let next = if larger { ZOOMS.into_iter().find(|z| *z > now + 0.01) } else { ZOOMS.into_iter().rev().find(|z| *z < now - 0.01) };
+        if let Some(next) = next {
+            self.board_zoom(next, None, tx);
+        }
+    }
+
+    /// Shows everything that is on the board, at most at its own size.
+    pub fn board_fit(&mut self, tx: &mut Tx) {
+        let mut boxes: Vec<Rect> = self.board_items.iter().map(|i| self.board_rect(i)).collect();
+        boxes.extend(self.desk.lines.iter().flat_map(|l| self.board_route(l)).map(|p| [p[0], p[1], 0.0, 0.0]));
+        let (_, window) = self.desk.seen.get();
+        if boxes.is_empty() || window[0] < 1.0 {
+            self.desk.zoom = Zoom(1.0);
+            return tx.scroll_to_instant("board-scroll", 0.0, 0.0);
+        }
+        let low = [0, 1].map(|k| boxes.iter().map(|b| b[k]).fold(f32::MAX, f32::min));
+        let high = [0, 1].map(|k| boxes.iter().map(|b| b[k] + b[k + 2]).fold(0.0, f32::max));
+        let room = [window[0] - 2.0 * MARGIN.0, window[1] - MARGIN.1 - MARGIN.2];
+        let zoom = (room[0] / (high[0] - low[0]).max(1.0)).min(room[1] / (high[1] - low[1]).max(1.0)).clamp(ZOOMS[0], 1.0);
+        self.desk.zoom = Zoom(zoom);
+        let to = [0, 1].map(|k| (low[k] * zoom - (room[k] - (high[k] - low[k]) * zoom).max(0.0) / 2.0).max(0.0));
+        self.desk.seen.set((to, window));
+        tx.scroll_to_instant("board-scroll", to[0], to[1]);
     }
 
     /// The hand let go: what it moved or resized is written, what it drew is kept. Cancelled,
@@ -807,12 +884,23 @@ impl State {
 
     /// Puts an empty text on the board and opens it for typing.
     pub fn board_add_text(&mut self) {
+        self.board_add_writing("text");
+    }
+
+    /// The same for a note. It comes in the colour of a note, whatever is drawn with.
+    pub fn board_add_note(&mut self) {
+        let color = std::mem::take(&mut self.desk.color);
+        self.board_add_writing("note");
+        self.desk.color = color;
+    }
+
+    fn board_add_writing(&mut self, kind: &str) {
         if self.board.is_none() {
             return;
         }
         self.set_board_tool(Tool::Move);
         let (x, y) = self.board_free_place();
-        self.board_put("text", "", [x as f32, y as f32, 0.0, 0.0], 0, 0);
+        self.board_put(kind, "", [x as f32, y as f32, 0.0, 0.0], 0, 0);
     }
 
     /// Opens a note, a text or a shape for typing in place.

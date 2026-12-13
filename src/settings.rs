@@ -66,6 +66,8 @@ impl Limits {
 pub const H1_STEPS: Limits = Limits { min: 4, max: 10, default: 6 };
 /// Heading 2 size in [`SIZE_STEP`]s: 16.5 to 44 pt, 22 pt by default.
 pub const H2_STEPS: Limits = Limits { min: 3, max: 8, default: 4 };
+/// How many of the last projects are kept.
+pub const RECENT: usize = 8;
 /// Project tree panel width in points.
 pub const TREE_WIDTH: Limits = Limits { min: 220, max: 560, default: 320 };
 
@@ -130,6 +132,11 @@ pub struct Settings {
     /// The colours of the skin the user made: 22 `#RRGGBB` joined by commas, in the order of
     /// `ui::theme::NAMES`; empty when there is none.
     pub skin_custom: String,
+    /// The sidebar shows its names (`sidebar = "open"`) or only its pictures (`"folded"`);
+    /// `None` until the user picks: then the width of the window decides.
+    pub sidebar: Option<bool>,
+    /// The projects opened last, the newest first (`recent`, joined by `|`).
+    pub recent: Vec<PathBuf>,
     /// The installed app looks for new commits when it starts.
     pub update_check: bool,
     /// The repository updates come from, when the user picked it; empty to look for it.
@@ -161,6 +168,8 @@ impl Default for Settings {
             image_via: String::new(),
             leonardo_model: String::new(),
             gen_style: String::new(),
+            sidebar: None,
+            recent: Vec::new(),
             skin: String::new(),
             skin_custom: String::new(),
             block_order: String::new(),
@@ -259,6 +268,8 @@ impl Settings {
                 "media_tile" => s.media_tile = if matches!(value.as_str(), "s" | "l") { value.to_string() } else { String::new() },
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
                 "skin" => s.skin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect(),
+                "sidebar" => s.sidebar = match value.as_str() { "open" => Some(true), "folded" => Some(false), _ => None },
+                "recent" => s.recent = value.split('|').filter(|p| !p.trim().is_empty()).map(PathBuf::from).take(RECENT).collect(),
                 "update_check" => s.update_check = value != "off",
                 "update_repo" => s.update_repo = value.chars().filter(|c| !c.is_control()).take(1024).collect(),
                 "mcp" => s.mcp = value != "off",
@@ -276,6 +287,13 @@ impl Settings {
         s
     }
 
+    /// Puts `root` at the head of the last projects.
+    pub fn remember(&mut self, root: &Path) {
+        self.recent.retain(|p| p != root);
+        self.recent.insert(0, root.to_path_buf());
+        self.recent.truncate(RECENT);
+    }
+
     /// The MCP tools the user switched off.
     pub fn mcp_hidden(&self) -> Vec<String> {
         self.mcp_off.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect()
@@ -291,7 +309,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "mcp" | "mcp_proposals" | "mcp_off")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "mcp" | "mcp_proposals" | "mcp_off")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -352,6 +370,12 @@ impl Settings {
         }
         if !self.skin_custom.is_empty() {
             lines.push(format!("skin_custom = {}", quote(&self.skin_custom)));
+        }
+        if let Some(open) = self.sidebar {
+            lines.push(format!("sidebar = {}", quote(if open { "open" } else { "folded" })));
+        }
+        if !self.recent.is_empty() {
+            lines.push(format!("recent = {}", quote(&self.recent.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("|"))));
         }
         if !self.skin.is_empty() {
             lines.push(format!("skin = {}", quote(&self.skin)));

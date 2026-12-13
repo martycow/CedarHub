@@ -1,11 +1,23 @@
-//! Theme tokens: palette, pixel-grid text styles and the double-line frame.
-//! Values follow the "Rune theme tokens" style guide of the design reference.
+//! Theme tokens: palettes, text styles and the frames with pixel-cut corners.
+//!
+//! Two typefaces share the work: Inter for what is read (labels, texts, fields, buttons) and
+//! Departure Mono, the pixel font, for titles, counters, keys, code and Markdown tables.
 
-use rune::{Color, El, Family, ScrollSpec, TextStyle, col, el};
+use rune::{Color, El, Family, ScrollSpec, Shape, TextStyle, col, el};
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
 pub const FONT: &[u8] = include_bytes!("../../assets/fonts/DepartureMono-Regular.otf");
 pub const FAMILY: &str = "Departure Mono";
+/// The typeface of everything that is read (SIL Open Font License, see `assets/fonts`).
+pub const READ_FONTS: [&[u8]; 3] = [
+    include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+];
+pub const READ_FAMILY: &str = "Inter";
+/// The typeface of titles: Departure Mono made heavier and set on its own widths by
+/// `scripts/make-display-font.py`.
+pub const DISPLAY_FONT: &[u8] = include_bytes!("../../assets/fonts/CedarDisplay.ttf");
 
 /// Departure Mono's native size: 550 units per em and 50 units per font pixel.
 const GRID_PX: f32 = 11.0;
@@ -33,9 +45,13 @@ pub struct Skin {
     pub colors: [&'static str; 22],
 }
 
-/// The skins, the default first. Each is a dark frame around light paper with one hot accent,
-/// in the manner of 16-bit console games; the palettes are CedarHub's own.
-pub const SKINS: [Skin; 6] = [
+/// The skins, the default first. Twilight is dark all over, with mint for what is active. The
+/// others are a dark frame around light paper with one hot accent, in the manner of 16-bit
+/// console games. The palettes are CedarHub's own.
+pub const SKINS: [Skin; 7] = [
+    Skin { id: "twilight", label: "Twilight", colors: [
+        "#0F112B", "#12142F", "#343A66", "#181B3A", "#5A619A", "#4A5088", "#F8F5E8", "#ABB0DA", "#F8EFD2", "#181B3A", "#F8F5E8",
+        "#ABB0DA", "#252A52", "#11132E", "#93EFC1", "#A6F5CE", "#93EFC1", "#29474A", "#F2BE5C", "#B9822F", "#2C3168", "#20244F"] },
     Skin { id: "cedar", label: "Cedar", colors: [
         "#16292A", "#122222", "#2C4C48", "#1D3838", "#7FA595", "#4A6E66", "#F2E9D4", "#9CC2B2", "#B8E3B4", "#F2E9D4", "#1A1F1E",
         "#5E6B66", "#E8DCC0", "#F7F0DF", "#B5461C", "#E2662A", "#E8B84A", "#24443F", "#E8C060", "#B8913A", "#3E6E62", "#2F5A52"] },
@@ -151,17 +167,46 @@ pub struct Theme {
     pub selected: Color,
     pub folder: Color,
     pub folder_shade: Color,
+    /// Lines on paper: boxes, dividers.
+    pub edge: Color,
     pub ridge: [Color; 2],
+    /// The same as `0xRRGGBB`, for pictures drawn pixel by pixel.
+    pub ridge_rgb: [u32; 2],
     /// The fills of tag chips, by the tag's colour number. Paper-coloured text reads on each.
     pub tags: [Color; 8],
-    /// 11 pt: tags and hints.
+    /// What the text on a tag chip is drawn in, in every skin.
+    pub on_tag: Color,
+    /// The working surfaces are dark too (Twilight, or a skin of one's own).
+    pub dark_paper: bool,
+    /// Meanings that keep their colour in every skin: errors and overdue things, warnings,
+    /// information, what is done, and a second, quiet accent. Readable on the dark frame.
+    pub danger: Color,
+    pub warn: Color,
+    pub info: Color,
+    pub good: Color,
+    pub violet: Color,
+    /// The same for text on paper, which may be light.
+    pub paper_danger: Color,
+    pub paper_warn: Color,
+    pub paper_good: Color,
+    pub paper_violet: Color,
+    /// Inter 12.5 pt: hints and metadata.
     pub small: TextStyle,
-    /// 16.5 pt: body and labels.
+    /// Inter 15 pt: body and labels.
     pub body: TextStyle,
-    /// 22 pt: titles.
+    /// Inter 15 pt, half bold: names of things, the word on a button.
+    pub strong: TextStyle,
+    /// Inter 12.5 pt, half bold and spaced out: the caption of a group, in capitals.
+    pub caption: TextStyle,
+    /// Cedar Display 22 pt: titles of panels and cards.
     pub heading: TextStyle,
-    /// 33 pt: page title.
+    /// Cedar Display 16.5 pt: titles of cards.
+    pub card: TextStyle,
+    /// Cedar Display 33 pt: the name of the project.
     pub display: TextStyle,
+    /// Departure Mono 16.5 pt and 11 pt: counters, code, hashes, keys.
+    pub mono: TextStyle,
+    pub mono_small: TextStyle,
     /// The window's size in points; dialogs are kept inside it.
     pub window: (f32, f32),
 }
@@ -187,7 +232,12 @@ impl Theme {
             let size = snap_size(pt, scale);
             TextStyle::new(size, 400.0).family(Family::Named(FAMILY)).lh(lh.max(size.ceil()))
         };
+        let read = |size: f32, weight: f32, lh: f32| TextStyle::new(size, weight).family(Family::Named(READ_FAMILY)).lh(lh);
+        let title = |pt: f32, lh: f32| TextStyle { weight: 700.0, ..style(pt, lh) };
         let c = |i: usize| hex(p[i]);
+        // Paper darker than its ink: the colours with a meaning are the bright ones there too.
+        let dark_paper = luminance(p[9]) < luminance(p[10]);
+        let on_paper = |bright: &str, deep: &str| hex(if dark_paper { bright } else { deep });
         Theme {
             scale,
             bg: c(0),
@@ -210,21 +260,45 @@ impl Theme {
             selected: c(17),
             folder: c(18),
             folder_shade: c(19),
+            edge: if dark_paper { c(5) } else { c(11).alpha(0.6) },
             ridge: [c(20), c(21)],
+            ridge_rgb: [20, 21].map(|i: usize| u32::from_str_radix(p[i].trim_start_matches('#'), 16).unwrap_or(0)),
             tags: [hex("#B5461C"), hex("#2F6E62"), hex("#7A5AA8"), hex("#8A6A1E"), hex("#3D6FA8"), hex("#A83D5E"), hex("#5E7A2F"), hex("#5E6B66")],
-            small: style(11.0, 11.0),
-            body: style(16.5, 22.0),
-            heading: style(22.0, 33.0),
-            display: style(33.0, 44.0),
+            on_tag: hex("#FFF8EA"),
+            dark_paper,
+            danger: hex("#FF8A9B"),
+            warn: hex("#FFD979"),
+            info: hex("#83B9F5"),
+            good: hex("#87E6AD"),
+            violet: hex("#C0B0F8"),
+            paper_danger: on_paper("#FF8A9B", "#A62639"),
+            paper_warn: on_paper("#FFD979", "#7A5200"),
+            paper_good: on_paper("#87E6AD", "#1F6B42"),
+            paper_violet: on_paper("#C0B0F8", "#5A3FA8"),
+            small: read(12.5, 400.0, 16.0),
+            body: read(15.0, 400.0, 22.0),
+            strong: read(15.0, 600.0, 22.0),
+            caption: read(12.5, 600.0, 16.0).tracking(1.2),
+            mono: style(16.5, 22.0),
+            mono_small: style(11.0, 16.0),
+            card: title(16.5, 22.0),
+            heading: title(22.0, 33.0),
+            display: title(33.0, 44.0),
             window: (1440.0, 900.0),
         }
     }
 
-    /// Double-line frame with square corners: 2 pt line, 2 pt gap, 2 pt line around `inner`.
-    /// Fills its parent; see [`Theme::frame_fit`] for one sized by its content.
+    /// One pixel of the pixel art: 1.5 points on a Retina screen, always whole device pixels.
+    pub fn dot(&self) -> f32 {
+        dot(self.scale)
+    }
+
+    /// A panel: one line with pixel-cut corners around `inner`. Fills its parent; see
+    /// [`Theme::frame_fit`] for one sized by its content.
     pub fn frame(&self, line: Color, fill: Color, inner: El) -> El {
-        el().border(2.0, line).padding(4.0).fill(self.bg).grow(1.0).min_h(0.0).h_full()
-            .child(col().border(2.0, line).fill(fill).grow(1.0).w_full().min_h(0.0).child(inner))
+        let d = self.dot();
+        el().cut(fill, line).padding(d).grow(1.0).min_h(0.0).h_full()
+            .child(col().grow(1.0).w_full().min_h(0.0).child(inner))
     }
 
     /// [`Theme::frame`] as tall as `inner`, for dialogs and menus. It never grows past the
@@ -233,9 +307,62 @@ impl Theme {
     pub fn frame_fit(&self, line: Color, fill: Color, inner: El) -> El {
         let room = (self.window.1 - 66.0).max(220.0);
         let bar = ScrollBarStyle::native(self.line_dim, self.muted).inside().webkit_parts(10.0, 2.0, 4.0).min_thumb(33.0);
-        col().w_full().border(2.0, line).padding(4.0).fill(self.bg)
-            .child(col().w_full().border(2.0, line).fill(fill)
-                .child(col().key("dialog-scroll").w_full().max_h(room).scroll(ScrollSpec { stick_bottom: false }).child(inner).scroll_bar_styled(bar)))
+        col().w_full().cut(fill, line).padding(self.dot())
+            .child(col().key("dialog-scroll").w_full().max_h(room).scroll(ScrollSpec { stick_bottom: false }).child(inner).scroll_bar_styled(bar))
+    }
+}
+
+/// How bright a `#RRGGBB` colour is, roughly (0 to 1).
+fn luminance(hex: &str) -> f32 {
+    (contrast(hex, "#000000") * 0.05 - 0.05).clamp(0.0, 1.0)
+}
+
+/// One pixel of the pixel art in points: 1.5, snapped to whole device pixels.
+pub fn dot(scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (1.5 * scale).round().max(1.0) / scale
+}
+
+/// Boxes with pixel-cut corners.
+pub trait Cut {
+    /// Fills the box with `fill` inside a line of `line`, with corners cut in two steps of a
+    /// pixel. Painted under the content; a clear colour paints nothing.
+    fn cut(self, fill: Color, line: Color) -> El;
+    /// [`Cut::cut`] that lights up under the pointer and dims while pressed.
+    fn hot(self, t: &Theme) -> El;
+}
+
+impl Cut for El {
+    fn cut(self, fill: Color, line: Color) -> El {
+        self.shape_with(move |[w, h], scale| {
+            let d = dot(scale);
+            let mut s = Shape::new();
+            if w < d * 5.0 || h < d * 5.0 {
+                return s.rect([0.0, 0.0, w, h], fill);
+            }
+            if fill.a > 0.0 {
+                s = s.rect([d * 2.0, 0.0, w - d * 4.0, d], fill)
+                    .rect([d, d, w - d * 2.0, d], fill)
+                    .rect([0.0, d * 2.0, w, h - d * 4.0], fill)
+                    .rect([d, h - d * 2.0, w - d * 2.0, d], fill)
+                    .rect([d * 2.0, h - d, w - d * 4.0, d], fill);
+            }
+            if line.a > 0.0 {
+                s = s.rect([d * 2.0, 0.0, w - d * 4.0, d], line)
+                    .rect([d * 2.0, h - d, w - d * 4.0, d], line)
+                    .rect([0.0, d * 2.0, d, h - d * 4.0], line)
+                    .rect([w - d, d * 2.0, d, h - d * 4.0], line);
+                for (x, y) in [(d, d), (w - d * 2.0, d), (d, h - d * 2.0), (w - d * 2.0, h - d * 2.0)] {
+                    s = s.rect([x, y, d, d], line);
+                }
+            }
+            s
+        })
+    }
+
+    fn hot(self, t: &Theme) -> El {
+        let _ = t;
+        self.hover_brightness(1.22).press_brightness(0.86)
     }
 }
 
@@ -256,9 +383,9 @@ mod tests {
 
     #[test]
     fn a_palette_of_ones_own_is_read_and_checked() {
-        let text = SKINS[1].colors.join(",");
+        let text = SKINS[2].colors.join(",");
         let own = parse_palette(&text).unwrap();
-        assert_eq!(own[0], SKINS[1].colors[0]);
+        assert_eq!(own[0], SKINS[2].colors[0]);
         assert!(Theme::of(2.0, CUSTOM, &text).bg == Theme::new(2.0, "starport").bg);
         // Not a whole palette, or another skin picked: the built-in colours.
         assert!(Theme::of(2.0, CUSTOM, "#112233,#445566").bg == Theme::new(2.0, "").bg);

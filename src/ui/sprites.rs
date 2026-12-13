@@ -1,0 +1,314 @@
+//! Pixel art drawn as small pictures: the icons of the sidebar and of cards, the sleeping
+//! opossum, and the twilight forest of the banner. The sprites are text files with a letter per
+//! pixel (`assets/pixel/`); the forest is drawn by rules from a seed, so it has any width. All of
+//! it is CedarHub's own and has nothing to do with the assets of the game.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use rune::{El, ImageFilter, Pixels, SurfaceFit, el};
+
+const ICONS: &str = include_str!("../../assets/pixel/icons.txt");
+const OPOSSUM: &str = include_str!("../../assets/pixel/opossum.txt");
+
+/// The colours of the letters. The same in every skin: the sprites carry their own light.
+const COLORS: [(char, u32); 26] = [
+    ('K', 0x1A1230), ('W', 0xF8F5E8), ('w', 0xCFCBEA), ('g', 0x9A93B8), ('G', 0x5E5880), ('R', 0xD9574E), ('r', 0x9A3440),
+    ('O', 0xF08A6A), ('Y', 0xFFD070), ('y', 0xD99A3C), ('b', 0x8A5236), ('B', 0x5A3430), ('P', 0x9A7BEA), ('p', 0xC4B0FA),
+    ('D', 0x5F48A8), ('M', 0x93EFC1), ('m', 0x4FA37C), ('N', 0x245848), ('S', 0x6FB6F0), ('s', 0x3E6FB8), ('I', 0xF5A6A8),
+    ('i', 0xC86E7C), ('a', 0x2C2F63), ('A', 0x22254F), ('e', 0xFF5A4E), ('c', 0xFFB35C),
+];
+
+fn rgb(letter: char) -> Option<[u8; 3]> {
+    COLORS.iter().find(|(c, _)| *c == letter).map(|(_, v)| [(v >> 16) as u8, (v >> 8) as u8, *v as u8])
+}
+
+/// The rows of the sprite `name` of the icon file.
+fn rows(name: &str) -> Vec<&'static str> {
+    ICONS.split("# ").find(|part| part.lines().next() == Some(name)).map(|part| part.lines().skip(1).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+}
+
+fn picture(rows: &[&str]) -> Pixels {
+    let (w, h) = (rows.first().map_or(1, |r| r.chars().count()), rows.len().max(1));
+    let mut rgba = vec![0; w * h * 4];
+    for (y, row) in rows.iter().enumerate() {
+        for (x, letter) in row.chars().enumerate() {
+            if let Some([r, g, b]) = rgb(letter) {
+                rgba[(y * w + x) * 4..][..4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    Pixels::from_rgba(w as u32, h as u32, rgba)
+}
+
+thread_local! {
+    /// Each picture is made once.
+    static MADE: RefCell<HashMap<String, Pixels>> = RefCell::new(HashMap::new());
+}
+
+fn made(key: &str, make: impl FnOnce() -> Pixels) -> Pixels {
+    if let Some(found) = MADE.with(|m| m.borrow().get(key).cloned()) {
+        return found;
+    }
+    let pixels = make();
+    MADE.with(|m| m.borrow_mut().insert(key.to_string(), pixels.clone()));
+    pixels
+}
+
+fn shown(pixels: &Pixels, w: f32, h: f32) -> El {
+    el().size(w, h).a11y_hidden().pixels_fit(pixels, SurfaceFit::Fill).image_filter(ImageFilter::Nearest)
+}
+
+/// The 16 x 16 sprite `name`, about `pt` points wide: a pixel of it covers whole device pixels.
+pub fn sprite(name: &str, pt: f32, scale: f32) -> El {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let side = (pt * scale / 16.0).round().max(1.0) * 16.0 / scale;
+    shown(&made(name, || picture(&rows(name))), side, side)
+}
+
+/// The sleeping opossum of empty places, `px` points a pixel.
+pub fn opossum(px: f32) -> El {
+    let rows: Vec<&str> = OPOSSUM.lines().filter(|l| !l.is_empty()).collect();
+    let (w, h) = (rows[0].len() as f32 * px, rows.len() as f32 * px);
+    shown(&made(":opossum", || picture(&rows)), w, h)
+}
+
+/// A small generator of even numbers: the forest is the same at every start.
+struct Dice(u32);
+
+impl Dice {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+    fn upto(&mut self, n: u32) -> i32 {
+        (self.next() % n.max(1)) as i32
+    }
+}
+
+/// A canvas of colours with a clear ground.
+struct Canvas {
+    w: i32,
+    h: i32,
+    px: Vec<[u8; 4]>,
+}
+
+impl Canvas {
+    fn new(w: i32, h: i32) -> Canvas {
+        Canvas { w, h, px: vec![[0; 4]; (w * h) as usize] }
+    }
+    fn dot(&mut self, x: i32, y: i32, c: u32) {
+        if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+            self.px[(y * self.w + x) as usize] = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+        }
+    }
+    fn bar(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.dot(xx, yy, c);
+            }
+        }
+    }
+    /// A pine with its foot at (`x`, `y`): tiers that widen downwards, lit from the left.
+    fn pine(&mut self, x: i32, y: i32, tall: i32, dark: u32, light: u32, dice: &mut Dice) {
+        let crown = tall - tall / 10 - 1;
+        self.bar(x, y - tall, 1, tall, dark);
+        for i in 0..crown {
+            let tier = 5 + tall / 12;
+            let wide = (i * tall / 3 / crown.max(1)) * 2 / 3 + (i % tier) * tall / 9 / tier + i32::from(i > 2);
+            let (l, r) = (wide - dice.upto(2), wide - dice.upto(2));
+            let yy = y - tall + i;
+            self.bar(x - l.max(0), yy, l.max(0) + r.max(0) + 1, 1, dark);
+            if i % tier < tier - 1 && wide > 1 {
+                for k in 0..wide / 2 {
+                    if dice.upto(3) > 0 {
+                        self.dot(x - wide + 1 + k, yy, light);
+                    }
+                }
+            }
+        }
+    }
+    /// A far ridge of hills with `top(x)` as its line.
+    fn ridge(&mut self, top: impl Fn(i32) -> i32, c: u32) {
+        for x in 0..self.w {
+            let from = top(x);
+            self.bar(x, from, 1, self.h - from, c);
+        }
+    }
+    /// The radio tower: two legs that close in, cross bars, and the red light.
+    fn tower(&mut self, x: i32, foot: i32, tall: i32, c: u32) {
+        let half = (tall / 9).max(2);
+        for i in 0..tall {
+            let at = half * (tall - i) / tall;
+            let y = foot - i;
+            self.dot(x - at, y, c);
+            self.dot(x + at, y, c);
+            let step = 6;
+            if i % step == 0 {
+                self.bar(x - at, y, at * 2 + 1, 1, c);
+            } else if at > 0 {
+                // The braces go to and fro between the bars.
+                let k = (i % step) * at * 2 / step;
+                self.dot(if (i / step) % 2 == 0 { x - at + k } else { x + at - k }, y, c);
+            }
+        }
+        self.bar(x, foot - tall - 5, 1, 6, c);
+    }
+    fn light(&mut self, x: i32, y: i32) {
+        for (dx, dy, c) in [(-1, -1, 0x8A3350), (0, -2, 0xB83E54), (1, -1, 0x8A3350), (-2, 0, 0xB83E54), (2, 0, 0xB83E54), (0, 2, 0xB83E54), (-1, 1, 0x8A3350), (1, 1, 0x8A3350)] {
+            self.dot(x + dx, y + dy, c);
+        }
+        for (dx, dy) in [(-1, 0), (0, -1), (1, 0), (0, 1)] {
+            self.dot(x + dx, y + dy, 0xFF5A4E);
+        }
+        self.dot(x, y, 0xFFF0D8);
+    }
+    /// The station: a low house with two warm windows.
+    fn house(&mut self, x: i32, y: i32, wall: u32, roof: u32) {
+        self.bar(x, y - 8, 19, 8, wall);
+        for i in 0..4 {
+            self.bar(x - 2 + i, y - 9 - i, 23 - i * 2, 1, roof);
+        }
+        self.bar(x + 15, y - 15, 2, 4, roof);
+        for at in [3, 10] {
+            self.bar(x + at, y - 6, 5, 4, 0xFFC868);
+            self.bar(x + at, y - 3, 5, 1, 0xE8923E);
+            self.bar(x + at + 2, y - 6, 1, 4, 0x7A4030);
+        }
+    }
+    fn pixels(self) -> Pixels {
+        Pixels::from_rgba(self.w as u32, self.h as u32, self.px.concat())
+    }
+}
+
+/// A wavy line from a few sines, between 0 and 1.
+fn wave(x: i32, seed: f32) -> f32 {
+    let x = x as f32;
+    ((x * 0.021 + seed).sin() + (x * 0.047 + seed * 2.3).sin() * 0.6 + (x * 0.11 + seed * 4.1).sin() * 0.25) / 3.7 + 0.5
+}
+
+/// The banner: a twilight sky over mountains, mist and pines, with the radio tower at the right.
+fn twilight(w: i32, h: i32) -> Pixels {
+    let mut c = Canvas::new(w, h);
+    let mut dice = Dice(0x2C1B_77A5);
+    // The sky in bands, with the next band strewn in as dots where they meet.
+    let sky = [0x1B1F4B, 0x22265A, 0x2E2C69, 0x403476, 0x593F82, 0x77498A, 0x9C578C, 0xC56C87, 0xE98A82, 0xF7AC86];
+    let horizon = h * 68 / 100;
+    for y in 0..h {
+        let at = (y * sky.len() as i32 * 8 / horizon.max(1)).min(sky.len() as i32 * 8 - 1);
+        let (band, part) = ((at / 8) as usize, at % 8);
+        for x in 0..w {
+            let weave = [[0, 4, 1, 5], [6, 2, 7, 3]][(y % 2) as usize][(x % 4) as usize];
+            let band = if part > weave { band + 1 } else { band };
+            c.dot(x, y, sky[band.min(sky.len() - 1)]);
+        }
+    }
+    for _ in 0..w / 9 {
+        let (x, y) = (dice.upto(w as u32), dice.upto((h * 2 / 5) as u32));
+        c.dot(x, y, if dice.upto(3) == 0 { 0xF8F5E8 } else { 0x8C8CC8 });
+    }
+    // Long thin clouds that catch the light from below.
+    for _ in 0..w / 34 {
+        let (x, y, long) = (dice.upto(w as u32), h * 22 / 100 + dice.upto((h * 30 / 100) as u32), 12 + dice.upto(34));
+        c.bar(x + 4, y - 1, long - 9, 1, 0x8A5A98);
+        c.bar(x, y, long, 1, 0xA8649A);
+        c.bar(x + 3, y + 1, long - 5, 1, 0xF09A94);
+    }
+    // The mountain, its lit side and its snow.
+    let (peak, top) = (w * 56 / 100, h * 36 / 100);
+    let side = |x: i32, seed: f32| top + ((x - peak).abs() as f32 * 0.42) as i32 + ((x as f32 * 0.7 + seed).sin() * 1.6) as i32;
+    c.ridge(|x| side(x, 0.0).min(h * 58 / 100 + (wave(x, 5.0) * 8.0) as i32), 0x4A4585);
+    for y in top..top + h * 16 / 100 {
+        for x in peak - w / 6..peak + w / 6 {
+            if y >= side(x, 0.0) && (x + y) % 5 != 0 && y - side(x, 0.0) < 5 - (x - peak).abs() / 9 {
+                c.dot(x, y, if x < peak { 0xE8B4C4 } else { 0x9C86C0 });
+            }
+        }
+    }
+    c.ridge(|x| h * 60 / 100 - (wave(x, 1.0) * h as f32 * 0.14) as i32, 0x3C3A78);
+    // Mist between the ridges.
+    for (i, color) in [0x5A5596, 0x6A62A2, 0x5A5596].into_iter().enumerate() {
+        c.ridge(|x| h * 62 / 100 + i as i32 * 2 - (wave(x, 7.0 + i as f32) * 5.0) as i32, color);
+    }
+    c.ridge(|x| h * 70 / 100 - (wave(x, 3.0) * h as f32 * 0.12) as i32, 0x2C3068);
+    for x in (0..w).step_by(3) {
+        let foot = h * 72 / 100 - (wave(x, 3.0) * h as f32 * 0.12) as i32;
+        let tall = 5 + dice.upto(8);
+        c.pine(x, foot + 2, tall, 0x2C3068, 0x363B78, &mut dice);
+    }
+    c.ridge(|x| h * 82 / 100 - (wave(x, 9.0) * h as f32 * 0.10) as i32, 0x1C2150);
+    for x in (0..w).step_by(7) {
+        let tall = h / 8 + dice.upto((h / 6) as u32);
+        c.pine(x + dice.upto(5), h * 86 / 100 - (wave(x, 9.0) * h as f32 * 0.08) as i32 + 2, tall, 0x1A1F4C, 0x2A3166, &mut dice);
+    }
+    // The hill at the right with the tower and the station.
+    let (mast, hill) = (w * 85 / 100, h * 74 / 100);
+    c.tower(mast, hill + 1, h * 58 / 100, 0x141638);
+    c.light(mast, hill - h * 58 / 100 - 5);
+    c.ridge(|x| hill + (((x - mast).abs() as f32 / w as f32).powi(2) * 9.0 * h as f32) as i32 + (wave(x * 3, 2.0) * 3.0) as i32, 0x141638);
+    c.house(mast - 29, hill + 3, 0x3A2A4C, 0x1E1A3C);
+    // The near pines stand at both edges and leave the middle open.
+    for _ in 0..w / 9 {
+        let x = dice.upto(w as u32);
+        let edge = (x - w / 2).abs() as f32 / (w as f32 / 2.0);
+        if (x - mast).abs() < 34 || edge < 0.35 {
+            continue;
+        }
+        let tall = (h as f32 * (0.18 + edge * edge * 0.62)) as i32 + dice.upto((h / 8) as u32);
+        c.pine(x, h + 3, tall, 0x0C0F28, 0x1B2348, &mut dice);
+    }
+    c.ridge(|x| h - 4 - (wave(x * 2, 4.0) * 5.0) as i32, 0x0C0F28);
+    c.pixels()
+}
+
+/// The banner's picture for a box of `w` x `h` points, two points a pixel.
+pub fn banner(w: f32, h: f32) -> El {
+    // Steps of 32 points: a window that is being resized does not draw it anew at every width.
+    let (gw, gh) = ((w / 64.0).ceil().clamp(4.0, 60.0) as i32 * 32, (h / 2.0).ceil().clamp(20.0, 260.0) as i32);
+    shown(&made(&format!(":banner {gw} {gh}"), || twilight(gw, gh)), gw as f32 * 2.0, gh as f32 * 2.0)
+}
+
+/// A low strip of forest in two colours of the skin, for the foot of a calm screen.
+pub fn treeline(w: f32, far: u32, near: u32) -> El {
+    let gw = (w / 64.0).ceil().clamp(4.0, 60.0) as i32 * 32;
+    let gh = 30;
+    let pixels = made(&format!(":trees {gw} {far} {near}"), || {
+        let mut c = Canvas::new(gw, gh);
+        let mut dice = Dice(0x51A7_0D13);
+        c.ridge(|x| gh - 5 - (wave(x, 2.0) * 8.0) as i32, far);
+        for x in (0..gw).step_by(11) {
+            let tall = 6 + dice.upto(17);
+            c.pine(x + dice.upto(7), gh, tall, if tall > 13 { near } else { far }, if tall > 13 { near } else { far }, &mut dice);
+        }
+        c.pixels()
+    });
+    shown(&pixels, gw as f32 * 2.0, gh as f32 * 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sprite_is_square_and_of_known_letters() {
+        let names: Vec<&str> = ICONS.lines().filter_map(|l| l.strip_prefix("# ")).collect();
+        assert!(names.len() >= 14);
+        for name in names {
+            let rows = rows(name);
+            assert_eq!(rows.len(), 16, "{name}");
+            assert!(rows.iter().all(|r| r.chars().count() == 16 && r.chars().all(|c| c == '.' || rgb(c).is_some())), "{name}");
+        }
+        let body: Vec<&str> = OPOSSUM.lines().filter(|l| !l.is_empty()).collect();
+        assert!(body.iter().all(|r| r.len() == body[0].len() && r.chars().all(|c| c == '.' || rgb(c).is_some())));
+    }
+
+    #[test]
+    fn the_forest_is_drawn_at_any_size_and_always_the_same() {
+        for (w, h) in [(128, 20), (480, 70), (1920, 260)] {
+            assert_eq!(twilight(w, h).size(), (w as u32, h as u32));
+        }
+        assert_eq!(twilight(320, 70).to_rgba(), twilight(320, 70).to_rgba());
+    }
+}

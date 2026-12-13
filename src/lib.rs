@@ -97,6 +97,14 @@ fn init() -> State {
     state.delete = workspace::Delete::Trash;
     // The project's overview is the first thing seen.
     state.set_tab(app::Tab::Overview);
+    // A headless picture draws one frame: the small pictures every screen shows are ready for it.
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--snap") {
+        let shown: Vec<_> = state.cover().cloned().into_iter().chain(state.game_page.iter().flat_map(|p| p.shots.iter().take(6).cloned())).collect();
+        for image in shown.iter().filter_map(|rel| state.thumb(rel, 2.0)) {
+            let _ = image.wait();
+        }
+    }
     state
 }
 
@@ -110,7 +118,8 @@ fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
     while let Some(dir) = s.rows.iter().find(|r| r.is_dir && !r.open).map(|r| r.rel.clone()) {
         s.set_dir_open(&dir, true);
     }
-    let Some(file) = s.rows.iter().find(|r| !r.is_dir && !app::is_image(&r.name)).map(|r| r.rel.clone()) else { return };
+    let files = || s.rows.iter().filter(|r| !r.is_dir && !app::is_image(&r.name));
+    let Some(file) = files().find(|r| markdown::is_markdown(&r.name)).or_else(|| files().next()).map(|r| r.rel.clone()) else { return };
     s.open(&file);
     if let (true, Some(doc)) = (edit, s.doc.as_mut()) {
         doc.edit.insert("Also the gate. ");
@@ -194,6 +203,14 @@ fn sources_scene(s: &mut State) {
     }
 }
 
+/// A headless picture is drawn once: the thumbnails in view are decoded before it.
+fn pictures_ready(s: &mut app::State) {
+    let shown: Vec<_> = s.pictures.iter().take(24).chain(s.shown_media()).chain(&s.generated).filter(|i| app::is_image(&i.name)).map(|i| i.rel.clone()).chain(s.cover().cloned()).collect();
+    for image in shown.iter().filter_map(|rel| s.thumb(rel, 2.0)) {
+        let _ = image.wait();
+    }
+}
+
 fn sample_commits() -> Vec<gitlog::Commit> {
     gitlog::parse("a41c9e2\u{1f}2026-12-09 18:40\u{1f}Dana\u{1f}Gate collider follows the hinge #1\u{1f}\u{1e}7be0d15\u{1f}2026-12-09 15:12\u{1f}Dana\u{1f}Relay tower: first blockout #2\u{1f}\u{1e}c03f7aa\u{1f}2026-12-09 11:05\u{1f}Dana\u{1f}Lamp oil drains while the keeper walks\u{1f}\u{1e}")
 }
@@ -201,11 +218,16 @@ fn sample_commits() -> Vec<gitlog::Commit> {
 /// The app without its state: tests give it a state with [`App::init`].
 pub fn build() -> App<State> {
     let spec = AppSpec::<State> {
-        fonts: &[ui::theme::FONT],
-        families: (ui::theme::FAMILY, ui::theme::FAMILY),
+        fonts: &[ui::theme::FONT, ui::theme::READ_FONTS[0], ui::theme::READ_FONTS[1], ui::theme::READ_FONTS[2], ui::theme::DISPLAY_FONT],
+        // A text field takes only these two: its titles are the bold face of the second one.
+        families: (ui::theme::READ_FAMILY, ui::theme::FAMILY),
         min_size: Some((960.0, 600.0)),
         scenes: &[
             ("doc", |s| scene(s, false, false, false)),
+            // The same text as it reads, and with nothing beside it.
+            ("preview", |s| { scene(s, false, false, false); s.settings.diagrams = false; s.preview = true }),
+            ("wide", |s| { scene(s, false, false, false); s.settings.diagrams = false; s.wide_text = true }),
+            ("ai-tools", |s| { scene(s, false, false, false); s.toggle_menu("ai-text") }),
             ("dirty", |s| scene(s, true, false, false)),
             ("prompt", |s| scene(s, true, true, false)),
             ("settings", |s| scene(s, false, false, true)),
@@ -318,10 +340,29 @@ pub fn build() -> App<State> {
                     s.open(&file);
                 }
             }),
-            ("media", |s| s.set_tab(app::Tab::Media)),
+            ("media", |s| { s.set_tab(app::Tab::Media); pictures_ready(s); }),
+            ("media-model", |s| {
+                s.set_tab(app::Tab::Media);
+                let mut dirs = vec![s.media_dir.clone()];
+                dirs.extend(s.media_folders.iter().map(|f| f.rel.clone()));
+                let mut found = None;
+                for dir in dirs {
+                    s.open_media_dir(&dir);
+                    found = found.or_else(|| s.shown_media().find(|i| model::is_model(&i.name)).map(|i| i.rel.clone()));
+                }
+                if let Some(rel) = found {
+                    s.open(&rel);
+                    (s.media_view, s.tab) = (true, app::Tab::Media);
+                }
+            }),
+            ("media-picked", |s| { s.set_tab(app::Tab::Media); s.pick_all() }),
             // The gallery once Blender has drawn its models, and the first model Blender converts.
             ("models", |s| {
                 s.set_tab(app::Tab::Media);
+                let dir = s.media_folders.iter().map(|f| f.rel.clone()).find(|d| d.ends_with("Models"));
+                if let Some(dir) = dir {
+                    s.open_media_dir(&dir);
+                }
                 previews_scene(s);
             }),
             ("foreign", |s| {
@@ -335,6 +376,7 @@ pub fn build() -> App<State> {
             ("confirm", |s| s.prompt = Some(app::Prompt::ToBlender(std::path::PathBuf::from("art/characters/russell/exports/a_very_long_folder_name_without_any_spaces/Russell_v0004_final_final_for_review_really.glb")))),
             ("generate", |s| {
                 s.set_tab(app::Tab::Generate);
+                pictures_ready(s);
                 s.ask_generate(generate::What::Image);
                 s.gen_via(generate::Via::Leonardo);
                 s.gen_set(|job| {
@@ -346,6 +388,7 @@ pub fn build() -> App<State> {
             // A saved picture looked at inside Generate, next to the list (needs pictures in the save folder).
             ("generated", |s| {
                 s.set_tab(app::Tab::Generate);
+                pictures_ready(s);
                 if let Some(file) = s.generated.iter().find(|i| i.kind == media::Kind::Image).map(|i| i.rel.clone()) {
                     s.media_view = true;
                     s.open(&file);
@@ -370,7 +413,7 @@ pub fn build() -> App<State> {
             // The picture form with parts of the project and reference pictures, and the two pickers.
             ("sources", |s| sources_scene(s)),
             ("sources-pick", |s| { sources_scene(s); s.ask_sources(); }),
-            ("refs-pick", |s| { sources_scene(s); s.gen_pick_refs(); }),
+            ("refs-pick", |s| { sources_scene(s); s.gen_pick_refs(); pictures_ready(s); }),
             // A generation in work, with the indicator and what the provider last reported.
             ("waiting", |s| {
                 s.set_tab(app::Tab::Generate);
@@ -410,6 +453,7 @@ pub fn build() -> App<State> {
             ("picture", |s| {
                 scene(s, false, false, false);
                 s.ask_picture();
+                pictures_ready(s);
             }),
             // The palette with a few words typed, and the link graph.
             ("palette", |s| {
@@ -526,12 +570,16 @@ pub fn build() -> App<State> {
                     for (i, rel) in pictures.iter().enumerate() {
                         s.board_add_picture(rel);
                         if i == 1 {
-                            s.board_note = rune::TextEdit::new("Cold light outside, one warm lamp inside");
                             s.board_add_note();
+                            s.desk.text = s.board_pick.map(|id| (id, rune::TextEdit::new("Cold light outside, one warm lamp inside")));
+                            s.board_typed();
+                            s.board_text_done();
                         }
                     }
-                    s.board_note = rune::TextEdit::new("Fog hides the far end of the platform");
                     s.board_add_note();
+                    s.desk.text = s.board_pick.map(|id| (id, rune::TextEdit::new("Fog hides the far end of the platform")));
+                    s.board_typed();
+                    s.board_text_done();
                     if let Some(id) = s.board_pick {
                         s.board_move(id, 660.0, 242.0);
                     }
@@ -590,6 +638,12 @@ pub fn build() -> App<State> {
                         s.board_set_text(|i| i.look = 0);
                     }
                 }
+                for item in s.board_items.clone().iter().filter(|i| i.kind == "image") {
+                    let [_, _, w, h] = s.board_rect(item);
+                    if let Some(image) = s.board_image(std::path::Path::new(&item.target), w.max(h), 2.0) {
+                        let _ = image.wait();
+                    }
+                }
             }),
             // A world map of five places joined by paths (written into `<folder>` when it has no map).
             ("map", |s| {
@@ -615,8 +669,10 @@ pub fn build() -> App<State> {
                             s.board_pick(*b);
                         }
                     }
-                    s.board_note = rune::TextEdit::new("The trail floods in spring");
                     s.board_add_note();
+                    s.desk.text = s.board_pick.map(|id| (id, rune::TextEdit::new("The trail floods in spring")));
+                    s.board_typed();
+                    s.board_text_done();
                     if let Some(id) = s.board_pick {
                         s.board_move(id, 902.0, 330.0);
                     }

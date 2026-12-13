@@ -27,6 +27,10 @@ pub enum Kind {
     Code,
     /// A whole line of a fenced code block, fences included.
     CodeLine,
+    /// A whole line of a pipe table.
+    TableLine,
+    /// A cell of a table's first row.
+    TableHead,
     /// A whole block quote line.
     Quote,
     /// Link text.
@@ -65,9 +69,10 @@ pub fn decorate(text: &str) -> Vec<Decoration> {
     out
 }
 
-/// A table line: the pipes are markers, the delimiter row is one marker and header cells are
-/// strong.
+/// A table line: the pipes are markers, the delimiter row is one marker and header cells have
+/// a mark of their own.
 fn table_line(line: &str, at: usize, part: TablePart, out: &mut Vec<Decoration>) {
+    push(out, at..at + line.len(), Kind::TableLine);
     if part == TablePart::Delimiter {
         push(out, at..at + line.len(), Kind::Marker);
         return;
@@ -79,7 +84,7 @@ fn table_line(line: &str, at: usize, part: TablePart, out: &mut Vec<Decoration>)
         let a = from.min(p) + (cell.len() - cell.trim_start().len());
         let b = a + cell.trim().len();
         if part == TablePart::Header {
-            push(out, at + a..at + b, Kind::Strong);
+            push(out, at + a..at + b, Kind::TableHead);
         } else {
             inline(&line[a..b], at + a, out);
         }
@@ -301,26 +306,36 @@ fn inline(s: &str, at: usize, out: &mut Vec<Decoration>) {
 pub enum Format {
     H1,
     H2,
+    H3,
     Bold,
     Italic,
     Code,
-    Bullet,
-    Quote,
     Link,
+    Bullet,
+    Number,
+    Check,
+    Quote,
+    Table,
 }
 
 impl Format {
-    pub const ALL: [Format; 8] =
-        [Format::H1, Format::H2, Format::Bold, Format::Italic, Format::Code, Format::Bullet, Format::Quote, Format::Link];
+    pub const ALL: [Format; 12] = [
+        Format::H1, Format::H2, Format::H3, Format::Bold, Format::Italic, Format::Code, Format::Link,
+        Format::Bullet, Format::Number, Format::Check, Format::Quote, Format::Table,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Format::H1 => "h1",
             Format::H2 => "h2",
+            Format::H3 => "h3",
             Format::Bold => "bold",
             Format::Italic => "italic",
             Format::Code => "code",
             Format::Bullet => "bullet",
+            Format::Number => "number",
+            Format::Check => "check",
+            Format::Table => "table",
             Format::Quote => "quote",
             Format::Link => "link",
         }
@@ -331,10 +346,14 @@ impl Format {
         match self {
             Format::H1 => "Heading 1",
             Format::H2 => "Heading 2",
+            Format::H3 => "Heading 3",
             Format::Bold => "Bold (Cmd+B)",
             Format::Italic => "Italic (Cmd+I)",
             Format::Code => "Inline code",
             Format::Bullet => "Bullet list",
+            Format::Number => "Numbered list",
+            Format::Check => "List of checkboxes",
+            Format::Table => "Table",
             Format::Quote => "Quote",
             Format::Link => "Link",
         }
@@ -357,10 +376,21 @@ pub fn format(text: &str, sel: Range<usize>, format: Format) -> Change {
     match format {
         Format::H1 => lines(text, sel, |all| heading(all, 1)),
         Format::H2 => lines(text, sel, |all| heading(all, 2)),
+        Format::H3 => lines(text, sel, |all| heading(all, 3)),
         Format::Bold => wrap(text, sel, b'*', 2),
         Format::Italic => wrap(text, sel, b'*', 1),
         Format::Code => wrap(text, sel, b'`', 1),
         Format::Bullet => lines(text, sel, |all| prefix(all, "- ")),
+        Format::Check => lines(text, sel, |all| prefix(all, "- [ ] ")),
+        Format::Number => lines(text, sel, number),
+        Format::Table => {
+            // A table stands on lines of its own, after the line of the caret.
+            let at = text[sel.end..].find('\n').map_or(text.len(), |i| sel.end + i);
+            let lead = if at == 0 || text[..at].ends_with('\n') { "" } else { "\n\n" };
+            let table = format!("{lead}| Name | Value |\n| ---- | ----- |\n|      |       |\n");
+            let name = at + lead.len() + 2;
+            Change { range: at..at, text: table, select: name..name + 4 }
+        }
         Format::Quote => lines(text, sel, |all| prefix(all, "> ")),
         Format::Link => {
             let label = if sel.is_empty() { "text" } else { &text[sel.clone()] };
@@ -451,6 +481,205 @@ fn prefix(all: &[&str], prefix: &str) -> Vec<String> {
             (true, false) => format!("{prefix}{l}"),
         })
         .collect()
+}
+
+/// The text of `line` after its number (`12. `), when it has one.
+fn numbered(line: &str) -> Option<&str> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=4).contains(&digits).then(|| line[digits..].strip_prefix(". ")).flatten()
+}
+
+fn number(all: &[&str]) -> Vec<String> {
+    let on = all.iter().filter(|l| applies(all, l)).all(|l| numbered(l).is_some());
+    let mut n = 0;
+    all.iter()
+        .map(|l| {
+            if !applies(all, l) {
+                return l.to_string();
+            }
+            n += 1;
+            let body = numbered(l).unwrap_or(l);
+            if on { body.to_string() } else { format!("{n}. {body}") }
+        })
+        .collect()
+}
+
+// ── The text as it reads ───────────────────────────────────────────────────────────────────
+
+/// How a range of a [`Line`] looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Strong,
+    Emphasis,
+    Code,
+    Link,
+}
+
+/// A run of text without its Markdown marks, and how its parts look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    pub text: String,
+    pub looks: Vec<(Range<usize>, Look)>,
+}
+
+/// A part of a text as a reader sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    Heading(u8, Line),
+    Para(Line),
+    /// A list item: how deep it stands, what stands before it, and a checkbox's state.
+    Item { depth: usize, number: Option<String>, done: Option<bool>, line: Line },
+    Quote(Line),
+    /// A fenced block: its language and its text.
+    Code(String, String),
+    Table { head: Vec<Line>, rows: Vec<Vec<Line>> },
+    Image { alt: String, src: String },
+    Rule,
+}
+
+/// `src` without its inline marks.
+pub fn plain(src: &str) -> Line {
+    let mut marks = Vec::new();
+    inline(src, 0, &mut marks);
+    // `[[name]]` and `[[name|words]]` read as their words.
+    let mut at = 0;
+    while let Some(a) = src[at..].find("[[").map(|i| at + i) {
+        let Some(b) = src[a..].find("]]").map(|i| a + i) else { break };
+        if !src[a..b].contains('\n') && b > a + 2 {
+            let from = src[a..b].find('|').map_or(a + 2, |i| a + i + 1);
+            marks.retain(|m| m.range.end <= a || m.range.start >= b + 2);
+            push(&mut marks, a..from, Kind::Marker);
+            push(&mut marks, from..b, Kind::Link);
+            push(&mut marks, b..b + 2, Kind::Marker);
+        }
+        at = b + 2;
+    }
+    let mut cut: Vec<Range<usize>> = marks.iter().filter(|m| m.kind == Kind::Marker).map(|m| m.range.clone()).collect();
+    cut.sort_by_key(|r| r.start);
+    let mut text = String::new();
+    let mut from = 0;
+    for c in &cut {
+        if c.start >= from {
+            text.push_str(&src[from..c.start]);
+            from = c.end;
+        }
+    }
+    text.push_str(&src[from..]);
+    // Where a byte of the source stands in the text.
+    let moved = |at: usize| at - cut.iter().map(|c| c.end.min(at).saturating_sub(c.start)).sum::<usize>();
+    let mut looks: Vec<_> = marks.iter().filter_map(|m| {
+        let look = match m.kind {
+            Kind::Strong => Look::Strong,
+            Kind::Emphasis => Look::Emphasis,
+            Kind::Code => Look::Code,
+            Kind::Link => Look::Link,
+            _ => return None,
+        };
+        let range = moved(m.range.start)..moved(m.range.end);
+        (range.start < range.end).then_some((range, look))
+    }).collect();
+    looks.sort_by_key(|(r, _)| r.start);
+    Line { text, looks }
+}
+
+/// The parts of `text`, top to bottom.
+pub fn read(text: &str) -> Vec<Block> {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let tables = table_lines(&lines);
+    let mut out: Vec<Block> = Vec::new();
+    let mut para: Vec<&str> = Vec::new();
+    let mut quote: Vec<&str> = Vec::new();
+    let mut i = 0;
+    let flush = |out: &mut Vec<Block>, para: &mut Vec<&str>, quote: &mut Vec<&str>| {
+        if !para.is_empty() {
+            out.push(Block::Para(plain(&para.join("\n"))));
+            para.clear();
+        }
+        if !quote.is_empty() {
+            out.push(Block::Quote(plain(&quote.join("\n"))));
+            quote.clear();
+        }
+    };
+    while i < lines.len() {
+        let line = lines[i];
+        let body = line.trim_start();
+        if tables[i] == Some(TablePart::Header) {
+            flush(&mut out, &mut para, &mut quote);
+            let row = |l: &str| cells(l).unwrap_or_default().into_iter().map(plain).collect::<Vec<_>>();
+            let head = row(line);
+            let mut rows = Vec::new();
+            i += 2;
+            while i < lines.len() && tables[i] == Some(TablePart::Row) {
+                rows.push(row(lines[i]));
+                i += 1;
+            }
+            out.push(Block::Table { head, rows });
+            continue;
+        }
+        i += 1;
+        if let Some((c, n)) = fence_of(body) {
+            flush(&mut out, &mut para, &mut quote);
+            let lang = body.trim_start_matches(c as char).trim().to_string();
+            let mut code = Vec::new();
+            while i < lines.len() {
+                let l = lines[i].trim_start();
+                i += 1;
+                if fence_of(l).is_some_and(|(fc, fn_)| fc == c && fn_ >= n) && l.trim_matches(c as char).trim().is_empty() {
+                    break;
+                }
+                code.push(lines[i - 1]);
+            }
+            out.push(Block::Code(lang, code.join("\n")));
+            continue;
+        }
+        if body.starts_with("<!--") && body.trim_end().ends_with("-->") {
+            continue;
+        }
+        if body.is_empty() {
+            flush(&mut out, &mut para, &mut quote);
+            continue;
+        }
+        if let Some(q) = body.strip_prefix('>') {
+            if !para.is_empty() {
+                flush(&mut out, &mut para, &mut quote);
+            }
+            quote.push(q.trim_start());
+            continue;
+        }
+        let (level, title) = heading_of(body);
+        if level > 0 {
+            flush(&mut out, &mut para, &mut quote);
+            out.push(Block::Heading(level as u8, plain(title.trim_end_matches(['#', ' ']))));
+            continue;
+        }
+        let bare: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        if bare.len() >= 3 && (bare.chars().all(|c| c == '-') || bare.chars().all(|c| c == '*') || bare.chars().all(|c| c == '_')) {
+            flush(&mut out, &mut para, &mut quote);
+            out.push(Block::Rule);
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("![") && let Some((alt, target)) = rest.split_once("](") && let Some(src) = target.trim_end().strip_suffix(')') {
+            flush(&mut out, &mut para, &mut quote);
+            let src = src.split_once(" \"").map_or(src, |(path, _)| path);
+            out.push(Block::Image { alt: alt.to_string(), src: src.to_string() });
+            continue;
+        }
+        let bullet = ["- ", "* ", "+ "].iter().find_map(|m| body.strip_prefix(m));
+        if let Some(rest) = bullet.or_else(|| numbered(body)) {
+            flush(&mut out, &mut para, &mut quote);
+            let done = if rest.starts_with("[ ] ") { Some(false) } else if rest.starts_with("[x] ") || rest.starts_with("[X] ") { Some(true) } else { None };
+            let words = if done.is_some() { &rest[4..] } else { rest };
+            let number = bullet.is_none().then(|| body[..body.find('.').unwrap_or(0) + 1].to_string());
+            out.push(Block::Item { depth: ((line.len() - body.len()) / 2).min(6), number, done, line: plain(words) });
+            continue;
+        }
+        if !quote.is_empty() {
+            flush(&mut out, &mut para, &mut quote);
+        }
+        para.push(line.trim());
+    }
+    flush(&mut out, &mut para, &mut quote);
+    out
 }
 
 // ── Tables and Beautify ────────────────────────────────────────────────────────────────────
@@ -786,7 +1015,7 @@ mod tests {
     fn tables_are_decorated() {
         let d = decorate("| a | b |\n|---|---|\n| *x* | y |");
         let has = |range: Range<usize>, kind: Kind| d.contains(&Decoration { range, kind });
-        assert!(has(0..1, Kind::Marker) && has(2..3, Kind::Strong) && has(6..7, Kind::Strong));
+        assert!(has(0..1, Kind::Marker) && has(2..3, Kind::TableHead) && has(6..7, Kind::TableHead));
         assert!(has(10..19, Kind::Marker), "the delimiter row is one marker");
         assert!(has(23..24, Kind::Emphasis), "cells keep inline styles: {d:?}");
     }
@@ -865,6 +1094,37 @@ mod tests {
         ]);
         let image = "![tower](art/tower.png)";
         assert_eq!(decorate(image)[1], Decoration { range: 0..image.len(), kind: Kind::Image { alt: 2..7 } });
+    }
+
+    #[test]
+    fn a_text_reads_as_blocks_without_its_marks() {
+        let blocks = read("# Night **watch**\n\nHold `E` to [climb](x.md), see [[Ladder|the ladder]].\nStill one.\n\n- [x] done\n2. two\n> said\n\n| Key | Act |\n| --- | --- |\n| A / D | Move |\n\n```mermaid\nflowchart LR\n```\n---\n![map](art/map.png)\n<!-- trace -->\n");
+        assert_eq!(blocks[0], Block::Heading(1, Line { text: "Night watch".into(), looks: vec![(6..11, Look::Strong)] }));
+        let Block::Para(line) = &blocks[1] else { panic!("{blocks:?}") };
+        assert_eq!(line.text, "Hold E to climb, see the ladder.\nStill one.");
+        assert_eq!(line.looks, [(5..6, Look::Code), (10..15, Look::Link), (21..31, Look::Link)]);
+        assert!(matches!(&blocks[2], Block::Item { done: Some(true), line, .. } if line.text == "done"));
+        assert!(matches!(&blocks[3], Block::Item { number: Some(n), .. } if n == "2."));
+        assert!(matches!(&blocks[4], Block::Quote(l) if l.text == "said"));
+        assert!(matches!(&blocks[5], Block::Table { head, rows } if head.len() == 2 && rows[0][0].text == "A / D"));
+        assert_eq!(blocks[6], Block::Code("mermaid".into(), "flowchart LR".into()));
+        assert_eq!(blocks[7], Block::Rule);
+        assert_eq!(blocks[8], Block::Image { alt: "map".into(), src: "art/map.png".into() });
+        assert_eq!(blocks.len(), 9);
+    }
+
+    #[test]
+    fn the_new_commands_number_tick_and_start_a_table() {
+        let apply = |text: &str, sel: Range<usize>, f: Format| {
+            let c = format(text, sel, f);
+            format!("{}{}{}", &text[..c.range.start], c.text, &text[c.range.end..])
+        };
+        assert_eq!(apply("a\nb", 0..3, Format::Number), "1. a\n2. b");
+        assert_eq!(apply("1. a\n2. b", 0..9, Format::Number), "a\nb");
+        assert_eq!(apply("a", 0..0, Format::Check), "- [ ] a");
+        assert_eq!(apply("### a", 0..0, Format::H3), "a");
+        let table = apply("a\nb", 0..0, Format::Table);
+        assert!(table.starts_with("a\n\n| Name | Value |\n") && table.ends_with("\nb"), "{table}");
     }
 
     #[test]

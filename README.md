@@ -12,7 +12,7 @@ version of the game. The purpose of AI art generators are only for CONCEPTING an
 
 A desktop tool for people who make video games. It keeps the project's files, design texts, tasks and generated media in one window, drawn in the manner of a 16-bit console game.
 
-![A Markdown file with its picture and diagram drawn live, and the AI buttons (skin Cedar)](docs/screenshots/editor.png)
+![The overview of a project: what to do next, the brief, the progress (skin Twilight)](docs/screenshots/overview.png)
 
 ## What it does
 
@@ -31,13 +31,13 @@ A desktop tool for people who make video games. It keeps the project's files, de
 
 ## Screenshots
 
-Each picture uses another of the built-in skins. The pixel art in them is drawn by a script for the demo.
+CedarHub has seven skins; these show the default, Twilight, and five others. The project and its pixel art are a demo made by a script. Every screen: [docs/ui-redesign](docs/ui-redesign).
 
 | | |
 |---|---|
-| ![The task board with tags and priorities (skin Starport)](docs/screenshots/tasks.png) | ![A design document assembled from blocks (skin Sunset)](docs/screenshots/gdd.png) |
-| ![A generated picture with stars, tags and comments (skin Reef)](docs/screenshots/generate.png) | ![A world map: places joined by paths (skin Lava)](docs/screenshots/map.png) |
-| ![A moodboard of pictures and notes (skin Candy)](docs/screenshots/moodboard.png) | |
+| ![The task board with tags and priorities (skin Cedar)](docs/screenshots/tasks.png) | ![A design document assembled from blocks (skin Sunset)](docs/screenshots/gdd.png) |
+| ![A saved concept picture with stars, tags and comments (skin Reef)](docs/screenshots/generate.png) | ![A world map: places joined by paths (skin Lava)](docs/screenshots/map.png) |
+| ![A moodboard of pictures and notes (skin Candy)](docs/screenshots/moodboard.png) | ![A Markdown file with its picture and diagram drawn live (skin Twilight)](docs/screenshots/editor.png) |
 
 ## Safety rules it keeps
 
@@ -55,7 +55,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (228 pass, 3 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (237 pass, 3 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |
@@ -79,4 +79,4 @@ The installed app can also check for new commits and update itself from Settings
 - [docs/PLAN.md](docs/PLAN.md): the plan by stages and the open questions.
 - [AGENTS.md](AGENTS.md): rules for AI agents that work on this repository.
 
-Built with Rust and [Rune](https://github.com/anomalyco/rune); the font is Departure Mono (MIT).
+Built with Rust and [Rune](https://github.com/anomalyco/rune); the fonts are Departure Mono (MIT) and Inter (SIL OFL).
