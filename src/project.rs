@@ -50,7 +50,8 @@ mod tests {
         let root = create(tmp.path(), " Night Line ").unwrap();
         assert_eq!(root.name(), "Night Line");
         let names: Vec<String> = root.list(Path::new("")).unwrap().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, REQUIRED_DIRS);
+        assert_eq!(names, ["Art", "Docs", "Game", "PreProduction", "Screenshots"]);
+        assert!(REQUIRED_DIRS.iter().all(|dir| root.path().join(dir).is_dir()));
         assert!(create(tmp.path(), "Night Line").is_err());
     }
 }

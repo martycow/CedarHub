@@ -57,6 +57,8 @@ impl Fixture {
             "document-ai"
         } else if starts(&["document-rename", "document-delete"]) {
             "document-more"
+        } else if starts(&["project-new", "project-open"]) {
+            "project"
         } else if starts(&["goal-pick:"]) {
             "task-goal"
         } else if starts(&["sheet-preset:", "sheet-add"]) {
@@ -157,7 +159,7 @@ impl Fixture {
     }
     /// Nothing generated was saved: the usual folder is empty.
     fn saved_none(&self) -> bool {
-        fs::read_dir(self.root().join("Concept")).unwrap().next().is_none()
+        fs::read_dir(self.root().join("PreProduction/Concept")).unwrap().next().is_none()
     }
     fn error(&self) -> Option<String> {
         match &self.rt.state.notice {
@@ -183,7 +185,7 @@ fn fixture() -> Fixture {
         .init(move || State::new(Settings::default(), Some(settings), Some(project)))
         .headless_runtime(cedarhub::WINDOW_SIZE, Env::new(true, 2.0));
     // No test reaches a real provider: a model list comes from a stand-in or not at all.
-    rt.state.models_runner = |_, _, _| Err("no network in tests".to_string());
+    rt.state.models_runner = |_, _| Err("no network in tests".to_string());
     // Nor the Blender of this computer.
     rt.state.blender = None;
     // Nor its synth and its sound card.
@@ -203,7 +205,7 @@ fn fixture() -> Fixture {
 fn tree_shows_the_chosen_root_and_expands_folders() {
     let mut f = fixture();
     let names: Vec<_> = f.rt.state.rows.iter().map(|r| r.name.clone()).collect();
-    assert_eq!(names, ["art", "Concept", "Docs", "notes", "References", "Screenshots", "blob.bin", "other.txt", "win.txt"]);
+    assert_eq!(names, ["art", "Docs", "Game", "notes", "PreProduction", "Screenshots", "blob.bin", "other.txt", "win.txt"]);
     assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_none());
     f.click_path("notes");
     assert!(f.rt.find(&path_key("tree", Path::new("notes/relay.md"))).is_some());
@@ -1060,7 +1062,7 @@ fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
         CALLS.fetch_add(1, Ordering::SeqCst);
-        assert_eq!((ask.provider, ask.model.as_str()), (Provider::LmStudio, ""));
+        assert_eq!((ask.provider, ask.model.as_str()), (Provider::Hermes, ""));
         Ok(format!("{} reply to {} bytes\n", if ask.mode == Mode::Format { "FORMAT" } else { "IDEAS" }, ask.text.len()))
     }
     let mut f = fixture();
@@ -1104,7 +1106,7 @@ fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
     f.click("ai-keep");
     assert!(f.rt.state.prompt.is_none() && f.error().is_none());
     let saved = f.disk("documents/Game (AI format).md");
-    assert_eq!(saved, format!("<!-- cedarhub:ai format, source-only; LM Studio, the first model the server lists -->\n\n{reply}\n"));
+    assert_eq!(saved, format!("<!-- cedarhub:ai format, source-only; Hermes, the first model the server lists -->\n\n{reply}\n"));
 
     // Suggestions are labelled as such, go to their own file, and a taken name is not replaced.
     for name in ["Game (AI ideas).md", "Game (AI ideas 2).md"] {
@@ -1112,7 +1114,7 @@ fn ai_formats_a_document_only_after_confirmation_and_never_touches_blocks() {
         f.click("ai-send");
         f.settle("the reply", |s| stage(s) == Some(AiStage::Done));
         f.click("ai-keep");
-        assert!(f.disk(&format!("documents/{name}")).starts_with("> AI suggestions (LM Studio"), "{name}");
+        assert!(f.disk(&format!("documents/{name}")).starts_with("> AI suggestions (Hermes"), "{name}");
     }
     // A discarded reply leaves nothing behind.
     f.click("document-ai-ideas");
@@ -1132,7 +1134,7 @@ fn an_ai_error_is_shown_and_try_again_repeats_the_request() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
         assert_eq!(ask.mode, Mode::Revise);
-        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { Err("Cannot reach LM Studio: refused".to_string()) } else { Ok("The lamp burns oil all night. (AI)".to_string()) }
+        if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { Err("Cannot reach Hermes: refused".to_string()) } else { Ok("The lamp burns oil all night. (AI)".to_string()) }
     }
     let mut f = fixture();
     f.rt.state.ai_runner = fake;
@@ -1147,7 +1149,7 @@ fn an_ai_error_is_shown_and_try_again_repeats_the_request() {
     f.click("block-ai");
     f.click("ai-send");
     f.settle("the error", |s| matches!(stage(s), Some(AiStage::Failed(_))));
-    assert_eq!(stage(&f.rt.state), Some(AiStage::Failed("Cannot reach LM Studio: refused".to_string())));
+    assert_eq!(stage(&f.rt.state), Some(AiStage::Failed("Cannot reach Hermes: refused".to_string())));
     assert!(f.rt.find("ai-error").is_some());
     assert_eq!(body(&f), "The lamp burns oil.");
     // "Try again" sends the same request once more.
@@ -1164,8 +1166,8 @@ fn api_keys_go_to_the_credential_store_and_never_to_a_file() {
     f.rt.state.keys = keys.clone();
     f.click("settings");
     f.click("settings-page:ai");
-    assert_eq!(f.rt.state.settings.ai_provider, Provider::LmStudio);
-    assert!(f.rt.find("ai-key").is_none() && f.rt.find("ai-url").is_some());
+    assert_eq!(f.rt.state.settings.ai_provider, Provider::Hermes);
+    assert!(f.rt.find("ai-key").is_none() && f.rt.find("ai-models-load").is_some());
     f.click("provider:claude");
     f.settle("the key lookup", |s| s.key_state == KeyState::Missing);
     f.click("ai-key");
@@ -1567,7 +1569,7 @@ fn statistics_count_the_tracker_and_the_files_and_open_the_heaviest() {
         assert!(f.rt.find(key).is_some(), "{key} is shown");
     }
     let files = f.rt.state.files.clone().expect("the files are counted");
-    assert_eq!((files.files, files.folders), (5, 6), "the required folders count, the hidden database folder does not");
+    assert_eq!((files.files, files.folders), (5, 8), "the required folders count, the hidden database folder does not");
     assert_eq!(files.heaviest[0], (PathBuf::from("notes/big.png"), 5000));
     assert_eq!(files.largest_folder.as_ref().map(|(p, _)| p.clone()), Some(PathBuf::from("notes")));
     let k = cedarhub::stats::tracker(&f.rt.state.tasks, &f.rt.state.tags, &f.rt.state.today);
@@ -1587,7 +1589,7 @@ fn statistics_count_the_tracker_and_the_files_and_open_the_heaviest() {
 #[test]
 fn settings_show_sections_and_a_stored_key_loads_the_model_list() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn listed(provider: Provider, _: &str, keys: &Credentials) -> Result<Vec<String>, String> {
+    fn listed(provider: Provider, keys: &Credentials) -> Result<Vec<String>, String> {
         CALLS.fetch_add(1, Ordering::SeqCst);
         assert!(keys.read(provider.service().unwrap()).unwrap().is_some(), "asked only with a key in place");
         Ok(vec!["claude-a".to_string(), "claude-b".to_string()])
@@ -1720,7 +1722,7 @@ fn ai_task_suggestions_wait_in_the_inbox_until_applied() {
     assert!(f.rt.state.tasks.is_empty(), "a suggestion is not a task yet");
     let waiting: Vec<_> = f.rt.state.proposals.iter().map(|p| (p.title.clone(), p.body_md.clone())).collect();
     assert_eq!(waiting, [("Record wind".to_string(), "Needed for the tower.".to_string()), ("Sketch the gate".to_string(), String::new())]);
-    assert!(f.rt.state.proposals[0].source.starts_with("CedarHub AI (LM Studio"));
+    assert!(f.rt.state.proposals[0].source.starts_with("CedarHub AI (Hermes"));
     assert!(f.rt.state.proposals[0].note.contains("the design block \"Night watch\""));
 
     f.click("tab:Inbox");
@@ -1737,7 +1739,7 @@ fn the_ai_chat_hides_sends_only_on_send_and_changes_nothing() {
         assert_eq!(ask.mode, Mode::Chat);
         let mut seen = SEEN.lock().unwrap();
         seen.push(ask.text.clone());
-        if seen.len() == 3 { Err("Cannot reach LM Studio: refused".to_string()) } else { Ok(format!("reply {}", seen.len())) }
+        if seen.len() == 3 { Err("Cannot reach Hermes: refused".to_string()) } else { Ok(format!("reply {}", seen.len())) }
     }
     let seen = || SEEN.lock().unwrap().clone();
     let mut f = fixture();
@@ -2238,7 +2240,7 @@ fn the_unity_project_folder_is_marked_and_only_read() {
     fs::write(game.join("Assets/Art/lamp.png"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
     fs::write(game.join("Assets/notes.txt"), "from Unity").unwrap();
     fs::write(f.root().join("lamp.png"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
-    let root = f.root().to_path_buf();
+    let root = f.root();
     f.rt.update(move |s, _| s.set_root(&root));
     f.rt.frame(0.0);
     assert_eq!(f.rt.state.game_dirs, [PathBuf::from("Game")]);
@@ -2535,7 +2537,7 @@ fn ai_generated_material_waits_in_the_inbox_as_a_block_proposal() {
     assert_eq!(f.rt.state.blocks.len(), 1, "nothing is a block yet");
     let p = f.rt.state.proposals[0].clone();
     assert_eq!(p.title, "Names: Night watch");
-    assert!(p.body_md.starts_with("> Generated by AI (LM Studio") && p.body_md.ends_with("- **Lamp**: Emberglass, Oilwick\n"));
+    assert!(p.body_md.starts_with("> Generated by AI (Hermes") && p.body_md.ends_with("- **Lamp**: Emberglass, Oilwick\n"));
     assert_eq!(f.rt.state.blocks[0].body_md, "The lamp burns oil.", "the source block is not touched");
 
     f.click("tab:Inbox");
@@ -2624,7 +2626,7 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
 
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("Concept/a-lamp-in-fog.png").is_file());
+    assert!(f.root().join("PreProduction/Concept/a-lamp-in-fog.png").is_file());
     assert_eq!(f.rt.state.tab, Tab::Generate);
     assert!(f.rt.find("asset-image").is_some(), "the saved picture is open, in Generate");
 
@@ -2632,14 +2634,14 @@ fn a_generated_picture_is_sent_only_on_send_and_saved_only_on_save() {
     // The form kept the prompt and the size, and the saved file is listed in the tab.
     f.click("asset-close");
     f.click("tab:Generate");
-    assert!(f.rt.find(&path_key("generated", Path::new("Concept/a-lamp-in-fog.png"))).is_some());
+    assert!(f.rt.find(&path_key("generated", Path::new("PreProduction/Concept/a-lamp-in-fog.png"))).is_some());
     f.click("gen-send");
     f.settle("the second picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     // Another kind cannot take the form's place while a result waits.
     f.click("gen-start:sound");
     assert!(f.error().is_some() && f.rt.state.gen_job.as_ref().unwrap().what == What::Image);
     f.click("gen-cancel");
-    assert_eq!(fs::read_dir(f.root().join("Concept")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(f.root().join("PreProduction/Concept")).unwrap().count(), 1);
     let job = f.rt.state.gen_job.as_ref().unwrap();
     assert!(job.stage == GenStage::Edit && job.results.is_empty() && job.prompt.text == "A lamp in fog");
     // Close puts the form away.
@@ -2792,7 +2794,7 @@ fn a_game_style_is_saved_once_and_goes_with_every_picture_until_none_is_picked()
     assert!(file.is_file(), "the first press only asks");
     f.form_click("gen-style-delete");
     assert!(!file.exists() && f.rt.find("gen-game-style:Cedar").is_none());
-    assert!(f.root().join("Concept").read_dir().map_or(true, |mut d| d.next().is_none()), "nothing was saved into the project");
+    assert!(f.root().join("PreProduction/Concept").read_dir().map_or(true, |mut d| d.next().is_none()), "nothing was saved into the project");
 }
 
 #[test]
@@ -2999,8 +3001,8 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     assert_eq!(f.rt.state.gen_job.as_ref().unwrap().shown, 1);
     f.click("gen-keep-all");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("Concept/the-gate-of-the-station-at.png").is_file());
-    assert!(f.root().join("Concept/the-gate-of-the-station-at 2.png").is_file());
+    assert!(f.root().join("PreProduction/Concept/the-gate-of-the-station-at.png").is_file());
+    assert!(f.root().join("PreProduction/Concept/the-gate-of-the-station-at 2.png").is_file());
 
     // The dialog opens on Leonardo and that model the next time, and "Save this one" keeps one.
     assert_eq!((f.rt.state.settings.image_via.as_str(), f.rt.state.settings.leonardo_model.as_str()), ("leonardo", "openai/gpt-image-2.6-flare"));
@@ -3015,8 +3017,8 @@ fn concept_art_from_leonardo_takes_a_model_and_settings_and_keeps_the_pictures_p
     f.click("gen-send");
     f.settle("the second pair", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     f.click("gen-keep");
-    assert!(f.root().join("Concept/fog.png").is_file());
-    assert_eq!(fs::read_dir(f.root().join("Concept")).unwrap().count(), 3);
+    assert!(f.root().join("PreProduction/Concept/fog.png").is_file());
+    assert_eq!(fs::read_dir(f.root().join("PreProduction/Concept")).unwrap().count(), 3);
 }
 
 #[test]
@@ -3064,7 +3066,7 @@ fn the_prompt_writer_asks_ai_for_a_prompt_for_the_picked_model_and_only_fills_th
     assert_eq!(f.rt.state.prompt, Some(Prompt::Ai));
     assert!(ASKS.lock().unwrap().is_empty(), "nothing is sent before Send");
     let ask = f.rt.state.ai_job.as_ref().unwrap().ask.clone();
-    assert_eq!((ask.mode, ask.provider, ask.images.len()), (Mode::Prompt, Provider::LmStudio, 1));
+    assert_eq!((ask.mode, ask.provider, ask.images.len()), (Mode::Prompt, Provider::Hermes, 1));
     assert!(ask.text.contains("Target model: Leonardo Nano Banana 3 (google/gemini-nano-banana-3)") && ask.text.contains("Brief:\nthe gate at night"));
     assert!(ask.text.contains("no separate negative prompt") && ask.text.contains("1 attached (ref.png)"));
     assert!(f.rt.state.ai_job.as_ref().unwrap().subject.contains("1 reference picture(s) (ref.png)"));
@@ -3246,7 +3248,7 @@ fn a_generated_sound_needs_its_own_key_and_opens_in_the_player() {
     f.settle("the sound", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     assert!(f.rt.find("gen-sound").is_some());
     f.click("gen-keep");
-    assert_eq!(fs::read(f.root().join("Concept/wind-in-the-wires.mp3")).unwrap(), b"ID3 not really a sound");
+    assert_eq!(fs::read(f.root().join("PreProduction/Concept/wind-in-the-wires.mp3")).unwrap(), b"ID3 not really a sound");
     assert!(f.rt.find("player-play").is_some(), "the saved sound is in the player");
 }
 
@@ -3302,7 +3304,7 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     f.settle("the model", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    assert!(f.root().join("Concept/a-rusty-lamp.glb").is_file());
+    assert!(f.root().join("PreProduction/Concept/a-rusty-lamp.glb").is_file());
     assert!(f.rt.find("model-view").is_some(), "the saved model is in the viewer");
 
     f.click("asset-to-blender");
@@ -3311,7 +3313,7 @@ fn a_model_is_generated_and_sent_to_blender_only_on_explicit_presses() {
     f.settle("the import", |s| s.to_blender_busy.is_none());
     let imports = IMPORTS.lock().unwrap().clone();
     assert_eq!(imports.len(), 1);
-    assert!(imports[0].0 == "uvx mcp-for-blender" && imports[0].1.ends_with("Concept/a-rusty-lamp.glb"));
+    assert!(imports[0].0 == "uvx mcp-for-blender" && imports[0].1.ends_with("PreProduction/Concept/a-rusty-lamp.glb"));
     assert_eq!(f.error(), None);
 }
 
@@ -3339,7 +3341,7 @@ fn a_unity_editor_tool_runs_only_after_connect_and_a_confirmation() {
     let game = f.root().join("Game");
     fs::create_dir_all(game.join("ProjectSettings")).unwrap();
     fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
-    let root = f.root().to_path_buf();
+    let root = f.root();
     f.rt.update(move |s, _| s.set_root(&root));
     f.rt.state.unity_lister = list;
     f.rt.state.unity_caller = call;
@@ -3788,9 +3790,9 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
     f.rt.state.gen_runner = fake;
     f.rt.state.keys = Credentials::memory();
     f.click("tab:Generate");
-    assert_eq!(f.rt.state.gen_dir(), Path::new("Concept"));
+    assert_eq!(f.rt.state.gen_dir(), Path::new("PreProduction/Concept"));
     f.click("generated-folder");
-    assert!(f.rt.find(&path_key("save-into", Path::new("Concept"))).is_some(), "the usual folder is offered");
+    assert!(f.rt.find(&path_key("save-into", Path::new("PreProduction/Concept"))).is_some(), "the usual folder is offered");
     f.click(&path_key("save-into", Path::new("art")));
     assert_eq!(f.error(), None);
     assert!(f.rt.state.prompt.is_none());
@@ -3840,7 +3842,7 @@ fn generated_files_go_into_the_picked_folder_and_back_returns_to_generate() {
 
     // A picked folder that is gone falls back to the usual one.
     f.rt.update(|s, _| s.settings.gen_dir = "no/such".to_string());
-    assert_eq!(f.rt.state.gen_dir(), Path::new("Concept"));
+    assert_eq!(f.rt.state.gen_dir(), Path::new("PreProduction/Concept"));
     // Files of one prompt are one series; the number of a taken name tells them apart.
     assert_eq!(cedarhub::media::series("russel-an-anthro-upright 10.jpg"), ("russel an anthro upright".to_string(), Some(10)));
     assert_eq!(cedarhub::media::series("a-lamp-in-fog.png"), ("a lamp in fog".to_string(), None));
@@ -4133,7 +4135,7 @@ fn a_generated_picture_keeps_its_prompt_and_settings() {
     assert!(f.rt.state.asset_meta.settings.contains("OpenAI"), "{}", f.rt.state.asset_meta.settings);
     // It stays with the file when the file is renamed.
     let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
-    store.rename_path(Path::new("Concept/a-lamp-in-fog.png"), Path::new("art/lamp.png")).unwrap();
+    store.rename_path(Path::new("PreProduction/Concept/a-lamp-in-fog.png"), Path::new("art/lamp.png")).unwrap();
     assert_eq!(store.file_meta(Path::new("art/lamp.png")).unwrap().prompt, "A lamp in fog");
 }
 
@@ -4420,7 +4422,7 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     f.settle("the picture", |s| s.gen_job.as_ref().is_some_and(|j| j.stage == GenStage::Done));
     f.click("gen-keep");
     assert_eq!(f.error(), None);
-    let first = PathBuf::from("Concept/a-lamp-in-fog.png");
+    let first = PathBuf::from("PreProduction/Concept/a-lamp-in-fog.png");
     assert_eq!(f.rt.state.asset.as_ref().map(|a| a.rel.clone()), Some(first.clone()));
     f.click("asset-vary");
     assert_eq!(f.error(), None);
@@ -4436,7 +4438,7 @@ fn a_picture_gives_its_colours_a_variation_names_its_source_and_a_board_lays_thi
     // The new picture names its source, and the source lists the variation.
     let second = f.rt.state.asset.as_ref().map(|a| a.rel.clone()).unwrap();
     assert_ne!(second, first);
-    assert_eq!(f.rt.state.asset_meta.parent, "Concept/a-lamp-in-fog.png");
+    assert_eq!(f.rt.state.asset_meta.parent, "PreProduction/Concept/a-lamp-in-fog.png");
     f.click("asset-parent");
     assert_eq!(f.rt.state.asset.as_ref().map(|a| a.rel.clone()), Some(first.clone()));
     assert_eq!(f.rt.state.asset_children, [cedarhub::workspace::slashed(&second)]);
@@ -5453,43 +5455,80 @@ fn a_picture_path_from_the_project_top_shows_and_the_picker_and_calendar_behave(
 fn every_project_has_its_folders_and_they_stay_while_their_contents_are_free() {
     use cedarhub::workspace::REQUIRED_DIRS;
     let mut f = fixture();
-    assert_eq!(REQUIRED_DIRS, ["Art", "Concept", "Docs", "References", "Screenshots"]);
+    assert_eq!(REQUIRED_DIRS, ["Art", "Docs", "Game", "PreProduction/Concept", "PreProduction/References", "Screenshots"]);
     for dir in REQUIRED_DIRS {
         assert!(f.root().join(dir).is_dir(), "{dir} is made when the project opens");
     }
-    assert!(matches!(&f.rt.state.notice, Some(Notice::Info(n)) if n.contains("Concept") && !n.contains("Art")), "what was added is said; `art` was there: {:?}", f.rt.state.notice);
+    assert!(matches!(&f.rt.state.notice, Some(Notice::Info(n)) if n.contains("PreProduction/Concept") && !n.contains("Art")), "what was added is said; `art` was there: {:?}", f.rt.state.notice);
 
     // Neither Delete nor Rename opens its dialog, for the project's own spelling too.
-    for dir in ["art", "Concept"] {
-        f.click_path(dir);
+    f.click_path("PreProduction");
+    for dir in ["art", "PreProduction", "PreProduction/Concept"] {
+        assert!(f.rt.find(&path_key("tree-required", Path::new(dir))).is_some(), "{dir} has an icon of its own");
+        f.rt.update(|s, _| s.selected = Some(PathBuf::from(dir)));
         f.rt.update(|s, _| s.ask_delete());
         assert!(f.rt.state.prompt.is_none() && f.error().is_some_and(|e| e.contains("every project has")), "{dir}");
         f.rt.update(|s, _| s.ask_rename());
         assert!(f.rt.state.prompt.is_none(), "{dir}");
     }
     // Media refuses the same.
-    fs::write(f.root().join("Concept/a.txt"), "a").unwrap();
+    fs::write(f.root().join("PreProduction/Concept/a.txt"), "a").unwrap();
     f.rt.update(|s, _| {
-        s.media_dir = PathBuf::from("Concept");
+        s.media_dir = PathBuf::from("PreProduction/Concept");
         s.ask_delete_media_folder();
     });
-    assert!(f.rt.state.prompt.is_none() && f.root().join("Concept/a.txt").is_file());
+    assert!(f.rt.state.prompt.is_none() && f.root().join("PreProduction/Concept/a.txt").is_file());
 
     // What is inside, a folder of the same name deeper down included, is renamed and deleted as usual.
-    fs::create_dir_all(f.root().join("Concept/Art")).unwrap();
+    fs::create_dir_all(f.root().join("PreProduction/Concept/Art")).unwrap();
     f.rt.update(|s, _| {
         s.rebuild_rows();
-        s.selected = Some(PathBuf::from("Concept/Art"));
+        s.selected = Some(PathBuf::from("PreProduction/Concept/Art"));
         s.ask_delete();
     });
     assert!(f.rt.state.prompt.is_some());
 }
 
 #[test]
+fn files_that_went_into_preproduction_keep_their_tags_links_and_places_on_boards() {
+    let mut f = fixture();
+    let root = f.root();
+    // As it was before: pictures in `Concept/AI`, with a tag, stars and a place on a board.
+    fs::create_dir_all(root.join("Concept/AI")).unwrap();
+    for name in ["gate.png", "stays.png"] { fs::write(root.join("Concept/AI").join(name), TINY_PNG).unwrap(); }
+    f.click("tab:Tasks");
+    f.add("Draw the gate");
+    f.rt.update(|s, _| s.settings.gen_dir = "Concept/AI".to_string());
+    let (gate, stays) = (Path::new("Concept/AI/gate.png"), Path::new("Concept/AI/stays.png"));
+    let store = cedarhub::store::Store::open(&cedarhub::workspace::Root::open(&root).unwrap()).unwrap().expect("the first task makes the database");
+    for file in [gate, stays] { store.tag_file(file, "gate").unwrap(); }
+    store.set_file_rating(gate, 2).unwrap();
+    // One of them is moved outside CedarHub, and the project is opened again.
+    let new = root.join("PreProduction/Concept/AI");
+    fs::create_dir_all(&new).unwrap();
+    fs::rename(root.join(gate), new.join("gate.png")).unwrap();
+    f.rt.update(|s, _| s.set_root(&root));
+    assert_eq!(f.error(), None);
+    let s = &f.rt.state;
+    assert!(matches!(&s.notice, Some(Notice::Info(n)) if n.starts_with("1 file was found")), "{:?}", s.notice);
+    
+    let moved = Path::new("PreProduction/Concept/AI/gate.png");
+    assert_eq!(store.file_tags(moved).unwrap(), ["gate"]);
+    assert!(store.file_tags(gate).unwrap().is_empty());
+    assert_eq!(store.file_tags(stays).unwrap(), ["gate"], "a file that is still there keeps its record");
+    assert_eq!(s.gen_dir(), Path::new("Concept/AI"), "the picked folder is still there");
+    // Once the old folder is gone, the picked one is found in the new place, and nothing is made anew.
+    fs::remove_dir_all(root.join("Concept")).unwrap();
+    f.rt.update(|s, _| s.set_root(&root));
+    assert_eq!(f.rt.state.gen_dir(), Path::new("PreProduction/Concept/AI"));
+    assert!(!root.join("Concept").exists() && !root.join("References").exists());
+}
+
+#[test]
 fn the_wizard_makes_an_empty_project_and_opens_it() {
     let mut f = fixture();
     let parent = fs::canonicalize(f.tmp.path()).unwrap();
-    f.click("new-project");
+    f.click("project-new");
     assert!(f.rt.find("wizard-name").is_some());
     assert_eq!(fs::canonicalize(&f.rt.state.wizard.as_ref().unwrap().parent).unwrap(), parent, "it starts beside the open project");
     // A name that is taken is refused and nothing is made.
@@ -5527,7 +5566,7 @@ fn the_wizard_makes_an_empty_project_and_opens_it() {
 fn the_wizard_is_left_without_a_trace() {
     let mut f = fixture();
     let before = fs::read_dir(f.tmp.path()).unwrap().count();
-    f.click("new-project");
+    f.click("project-new");
     f.click("wizard-name");
     f.enter("Never made");
     f.click("wizard-next");
@@ -5572,7 +5611,7 @@ fn music_is_asked_for_with_its_length_and_saved_into_concept() {
         assert_eq!((sent.len(), sent[0].what, sent[0].seconds, sent[0].instrumental), (1, What::Music, 60, true));
     }
     f.click("gen-keep");
-    assert!(f.root().join("Concept/slow-synths-for-a-night-shift.mp3").is_file());
+    assert!(f.root().join("PreProduction/Concept/slow-synths-for-a-night-shift.mp3").is_file());
     assert!(f.rt.find("player-play").is_some());
 }
 
@@ -6249,7 +6288,7 @@ fn a_stem_made_by_ai_lands_in_its_cell() {
     f.click("gen-keep");
     assert_eq!(f.rt.state.tab, Tab::Music);
     let desk = &f.rt.state.music;
-    assert!(desk.clip().is_some_and(|c| c.file.starts_with("Concept/")), "{:?}", desk.clip());
+    assert!(desk.clip().is_some_and(|c| c.file.starts_with("PreProduction/Concept/")), "{:?}", desk.clip());
     assert_eq!((desk.song.part(desk.part).unwrap().name.as_str(), desk.song.state(desk.state).unwrap().name.as_str()), ("Bass", "Danger"));
 }
 

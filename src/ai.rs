@@ -3,7 +3,8 @@
 //! A request leaves the machine only from [`run`], which the app calls after the user has
 //! confirmed what is sent and where. API keys live in the OS credential store (the Keychain on
 //! macOS) and are read there for one call; they are never written to settings, the project
-//! database or the project folder.
+//! database or the project folder. The key of Hermes's local server stays where Hermes keeps
+//! it: it is read there for one call and goes only to this computer.
 //!
 //! A reply is untrusted text. It is shown to the user and goes into the project only by an
 //! explicit action; nothing in it is executed or followed.
@@ -16,8 +17,9 @@ use std::time::Duration;
 use crate::keys::Credentials;
 use serde_json::{Value, json};
 
-/// Where LM Studio's local server listens unless the user changed it.
-pub const LM_STUDIO_URL: &str = "http://localhost:1234/v1";
+/// Where Hermes Agent writes the address and the key of the llama.cpp server it runs, inside its
+/// home folder (`HERMES_HOME`, else `~/.hermes`).
+const HERMES_SERVER: &str = "runtimes/llamacpp/server.json";
 /// The Claude API version this module's request and reply shapes are written for.
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// The reply length limit sent to the Claude API, which requires one.
@@ -34,11 +36,11 @@ pub enum Provider {
     ClaudeCode,
     /// The default: a local server, so nothing leaves the machine.
     #[default]
-    LmStudio,
+    Hermes,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 4] = [Provider::OpenAi, Provider::Claude, Provider::ClaudeCode, Provider::LmStudio];
+    pub const ALL: [Provider; 4] = [Provider::OpenAi, Provider::Claude, Provider::ClaudeCode, Provider::Hermes];
 
     pub fn index(self) -> usize {
         Provider::ALL.iter().position(|p| *p == self).unwrap_or(0)
@@ -49,7 +51,7 @@ impl Provider {
             Provider::OpenAi => "openai",
             Provider::Claude => "claude",
             Provider::ClaudeCode => "claude_code",
-            Provider::LmStudio => "lm_studio",
+            Provider::Hermes => "hermes",
         }
     }
 
@@ -58,7 +60,7 @@ impl Provider {
             Provider::OpenAi => "OpenAI",
             Provider::Claude => "Claude",
             Provider::ClaudeCode => "Claude Code",
-            Provider::LmStudio => "LM Studio",
+            Provider::Hermes => "Hermes",
         }
     }
 
@@ -67,12 +69,12 @@ impl Provider {
     }
 
     /// The model asked for when the user set none; empty leaves the choice to the provider
-    /// (the Claude Code default, the first model LM Studio lists).
+    /// (the Claude Code default, the first model Hermes lists).
     pub fn default_model(self) -> &'static str {
         match self {
             Provider::OpenAi => "gpt-6.1-terra",
             Provider::Claude => "claude-opus-5-5",
-            Provider::ClaudeCode | Provider::LmStudio => "",
+            Provider::ClaudeCode | Provider::Hermes => "",
         }
     }
 
@@ -86,7 +88,7 @@ impl Provider {
         match self {
             Provider::OpenAi => Some("app.cedarhub.openai.api-key"),
             Provider::Claude => Some("app.cedarhub.anthropic.api-key"),
-            Provider::ClaudeCode | Provider::LmStudio => None,
+            Provider::ClaudeCode | Provider::Hermes => None,
         }
     }
 }
@@ -238,8 +240,6 @@ pub struct Ask {
     pub provider: Provider,
     /// The model id; empty leaves the choice to the provider.
     pub model: String,
-    /// The LM Studio server address, used only by that provider.
-    pub lm_url: String,
     pub mode: Mode,
     /// The text sent as the user's message.
     pub text: String,
@@ -366,7 +366,7 @@ impl Ask {
             Provider::OpenAi => "api.openai.com (OpenAI)".to_string(),
             Provider::Claude => "api.anthropic.com (Anthropic)".to_string(),
             Provider::ClaudeCode => "the claude command on this computer, which sends it to Anthropic".to_string(),
-            Provider::LmStudio => format!("{} (LM Studio on this computer)", self.lm_url),
+            Provider::Hermes => "the local model server of Hermes on this computer".to_string(),
         }
     }
 
@@ -426,8 +426,49 @@ fn claude_content(ask: &Ask) -> Value {
     Value::Array(parts)
 }
 
-/// The request for the HTTP providers. `key` is ignored by LM Studio.
-pub fn http(ask: &Ask, model: &str, key: &str) -> Http {
+/// The llama.cpp server Hermes Agent runs on this computer, as Hermes describes it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Local {
+    /// The address with `/v1`.
+    pub url: String,
+    key: String,
+}
+
+impl Local {
+    /// Reads Hermes's `server.json`. An address that is not on this computer is refused, so
+    /// neither the key nor a text can go elsewhere by that file.
+    fn parse(text: &str) -> Result<Local, String> {
+        let v: Value = serde_json::from_str(text).map_err(|_| "Hermes's description of its server cannot be read.".to_string())?;
+        let field = |name: &str| v.get(name).and_then(Value::as_str).unwrap_or_default().trim();
+        let (url, key) = (field("base_url").trim_end_matches('/'), field("api_key"));
+        let host = url.strip_prefix("http://").and_then(|rest| rest.split('/').next()).unwrap_or_default();
+        let (name, port) = host.rsplit_once(':').unwrap_or((host, "80"));
+        if !matches!(name, "127.0.0.1" | "localhost" | "[::1]") || port.parse::<u16>().is_err() {
+            return Err("Hermes names a server that is not on this computer, so nothing was sent.".to_string());
+        }
+        if !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Hermes's key for its server cannot be read.".to_string());
+        }
+        Ok(Local { url: url.to_string(), key: key.to_string() })
+    }
+
+    fn auth(&self) -> (&'static str, String) {
+        ("authorization", format!("Bearer {}", self.key))
+    }
+
+    /// The server as it runs now: Hermes writes the file anew at every start.
+    fn find() -> Result<Local, String> {
+        let home = std::env::var_os("HERMES_HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|h| h.join(".hermes")))
+            .ok_or("The home folder was not found.")?;
+        let text = std::fs::read_to_string(home.join(HERMES_SERVER))
+            .map_err(|_| "Hermes runs no local model here. Open Hermes Agent, Settings, Providers, and turn the local runtime on.".to_string())?;
+        Local::parse(&text)
+    }
+}
+
+/// The request for the HTTP providers. `local` is the server of [`Provider::Hermes`].
+pub fn http(ask: &Ask, model: &str, key: &str, local: Option<&Local>) -> Http {
     let json_type = ("content-type", "application/json".to_string());
     match ask.provider {
         Provider::Claude => Http {
@@ -446,9 +487,9 @@ pub fn http(ask: &Ask, model: &str, key: &str) -> Http {
             headers: vec![json_type, ("authorization", format!("Bearer {key}"))],
             body: chat_body(model, ask),
         },
-        Provider::ClaudeCode | Provider::LmStudio => Http {
-            url: format!("{}/chat/completions", ask.lm_url.trim_end_matches('/')),
-            headers: vec![json_type],
+        Provider::ClaudeCode | Provider::Hermes => Http {
+            url: format!("{}/chat/completions", local.map_or("", |l| &l.url)),
+            headers: std::iter::once(json_type).chain(local.map(Local::auth)).collect(),
             body: chat_body(model, ask),
         },
     }
@@ -491,7 +532,7 @@ pub fn reply(provider: Provider, status: u16, body: &str) -> Result<String, Stri
     }
 }
 
-/// The id of the first model in a `/models` listing (LM Studio lists the loaded ones).
+/// The id of the first model in a `/models` listing (Hermes lists the downloaded ones).
 pub fn first_model(body: &str) -> Option<String> {
     let v: Value = serde_json::from_str(body).ok()?;
     v.get("data")?.get(0)?.get("id")?.as_str().map(str::to_string)
@@ -513,16 +554,24 @@ pub fn find_cli() -> Option<PathBuf> {
     crate::paths::find_program("claude", &[".claude/local"])
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into()
+fn agent(provider: Provider) -> ureq::Agent {
+    let config = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false);
+    // What goes to this computer takes no proxy and follows no redirect.
+    if provider == Provider::Hermes { config.proxy(None).max_redirects(0).build().into() } else { config.build().into() }
+}
+
+/// Why no answer came, in words for the user.
+fn unreachable(provider: Provider, e: &ureq::Error) -> String {
+    let hint = if provider == Provider::Hermes { ". Is Hermes Agent open, with its local runtime on?" } else { "" };
+    format!("Cannot reach {}: {e}{hint}", provider.label())
 }
 
 fn send(provider: Provider, request: &Http) -> Result<(u16, String), String> {
-    let mut call = agent().post(&request.url);
+    let mut call = agent(provider).post(&request.url);
     for (name, value) in &request.headers {
         call = call.header(*name, value);
     }
-    let unreachable = |e: ureq::Error| format!("Cannot reach {}: {e}", provider.label());
+    let unreachable = |e: ureq::Error| unreachable(provider, &e);
     let mut response = call.send(request.body.as_str()).map_err(unreachable)?;
     let status = response.status().as_u16();
     let body = response.body_mut().read_to_string().map_err(unreachable)?;
@@ -560,6 +609,11 @@ fn key(provider: Provider, keys: &Credentials) -> Result<String, String> {
     }
 }
 
+/// The server of a provider that runs on this computer.
+fn local(provider: Provider) -> Result<Option<Local>, String> {
+    if provider == Provider::Hermes { Local::find().map(Some) } else { Ok(None) }
+}
+
 /// How the app sends a request; tests put a function of their own here.
 pub type Runner = fn(&Ask, &Credentials) -> Result<String, String>;
 
@@ -570,25 +624,26 @@ pub fn run(ask: &Ask, keys: &Credentials) -> Result<String, String> {
         return run_cli(ask);
     }
     let key = key(ask.provider, keys)?;
+    let local = local(ask.provider)?;
     let mut model = if ask.model.is_empty() { ask.provider.default_model().to_string() } else { ask.model.clone() };
     if model.is_empty() {
-        // LM Studio: ask which model is loaded.
-        let url = format!("{}/models", ask.lm_url.trim_end_matches('/'));
-        let unreachable = |e: ureq::Error| format!("Cannot reach LM Studio at {}: {e}. Is its local server started?", ask.lm_url);
-        let mut response = agent().get(&url).call().map_err(unreachable)?;
-        let body = response.body_mut().read_to_string().map_err(unreachable)?;
-        model = first_model(&body).ok_or("LM Studio lists no model. Load one, or set the model in Settings.")?;
+        // Hermes: ask which models it has. A refusal says why in its own words.
+        let (status, body) = get(ask.provider, &models_http(ask.provider, &key, local.as_ref()))?;
+        model = match first_model(&body) {
+            Some(first) => first,
+            None => parse_models(ask.provider, status, &body)?.swap_remove(0),
+        };
     }
-    let (status, body) = send(ask.provider, &http(ask, &model, &key))?;
+    let (status, body) = send(ask.provider, &http(ask, &model, &key, local.as_ref()))?;
     reply(ask.provider, status, &body)
 }
 
 /// The GET request that lists the models of `provider`. No project text goes with it.
-pub fn models_http(provider: Provider, lm_url: &str, key: &str) -> Http {
+pub fn models_http(provider: Provider, key: &str, local: Option<&Local>) -> Http {
     let (url, headers) = match provider {
         Provider::Claude => ("https://api.anthropic.com/v1/models?limit=1000".to_string(), vec![("x-api-key", key.to_string()), ("anthropic-version", ANTHROPIC_VERSION.to_string())]),
         Provider::OpenAi => ("https://api.openai.com/v1/models".to_string(), vec![("authorization", format!("Bearer {key}"))]),
-        Provider::ClaudeCode | Provider::LmStudio => (format!("{}/models", lm_url.trim_end_matches('/')), Vec::new()),
+        Provider::ClaudeCode | Provider::Hermes => (format!("{}/models", local.map_or("", |l| &l.url)), local.map(Local::auth).into_iter().collect()),
     };
     Http { url, headers, body: String::new() }
 }
@@ -620,30 +675,31 @@ pub fn parse_models(provider: Provider, status: u16, body: &str) -> Result<Vec<S
 }
 
 /// How the app asks for a model list; tests put a function of their own here.
-pub type ModelsRunner = fn(Provider, &str, &Credentials) -> Result<Vec<String>, String>;
+pub type ModelsRunner = fn(Provider, &Credentials) -> Result<Vec<String>, String>;
 
 /// The model names the `claude` command takes for its latest models (`claude --help`, 2.1).
 /// It has no way to list models, so Settings offers these.
 pub const CLAUDE_CODE_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
+fn get(provider: Provider, request: &Http) -> Result<(u16, String), String> {
+    let mut call = agent(provider).get(&request.url);
+    for (name, value) in &request.headers {
+        call = call.header(*name, value);
+    }
+    let unreachable = |e: ureq::Error| unreachable(provider, &e);
+    let mut response = call.call().map_err(unreachable)?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_to_string().map_err(unreachable)?;
+    Ok((status, body))
+}
+
 /// Asks `provider` which models it offers. Blocks; call it off the UI thread.
-pub fn models(provider: Provider, lm_url: &str, keys: &Credentials) -> Result<Vec<String>, String> {
+pub fn models(provider: Provider, keys: &Credentials) -> Result<Vec<String>, String> {
     if !provider.lists_models() {
         return Err("The claude command has no model list. Type a model name, or leave the field empty.".to_string());
     }
     let key = key(provider, keys)?;
-    let request = models_http(provider, lm_url, &key);
-    let mut call = agent().get(&request.url);
-    for (name, value) in &request.headers {
-        call = call.header(*name, value);
-    }
-    let unreachable = |e: ureq::Error| match provider {
-        Provider::LmStudio => format!("Cannot reach LM Studio at {lm_url}: {e}. Is its local server started?"),
-        _ => format!("Cannot reach {}: {e}", provider.label()),
-    };
-    let mut response = call.call().map_err(unreachable)?;
-    let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string().map_err(unreachable)?;
+    let (status, body) = get(provider, &models_http(provider, &key, local(provider)?.as_ref()))?;
     parse_models(provider, status, &body)
 }
 
@@ -721,19 +777,19 @@ mod tests {
         assert!(Picture::new(b"plain text").is_none());
         let mut with = ask(Provider::OpenAi, "m");
         with.images = vec![Picture::new(&png).unwrap()];
-        let body: Value = serde_json::from_str(&http(&with, "m", "k").body).unwrap();
+        let body: Value = serde_json::from_str(&http(&with, "m", "k", None).body).unwrap();
         assert_eq!(body["messages"][1]["content"], json!([
             { "type": "text", "text": with.text },
             { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORwEC" } },
         ]));
         with.provider = Provider::Claude;
-        let body: Value = serde_json::from_str(&http(&with, "m", "k").body).unwrap();
+        let body: Value = serde_json::from_str(&http(&with, "m", "k", None).body).unwrap();
         assert_eq!(body["messages"][0]["content"], json!([
             { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORwEC" } },
             { "type": "text", "text": with.text },
         ]));
         let plain = ask(Provider::Claude, "m");
-        let body: Value = serde_json::from_str(&http(&plain, "m", "k").body).unwrap();
+        let body: Value = serde_json::from_str(&http(&plain, "m", "k", None).body).unwrap();
         assert_eq!(body["messages"][0]["content"], json!(plain.text));
     }
 
@@ -763,29 +819,58 @@ mod tests {
 
     #[test]
     fn model_lists_are_asked_for_without_any_project_text_and_read_as_ids() {
-        let claude = models_http(Provider::Claude, "", "sk-test");
+        let claude = models_http(Provider::Claude, "sk-test", None);
         assert_eq!(claude.url, "https://api.anthropic.com/v1/models?limit=1000");
         assert!(claude.body.is_empty() && claude.headers.contains(&("x-api-key", "sk-test".to_string())));
-        assert_eq!(models_http(Provider::OpenAi, "", "sk-test").headers, [("authorization", "Bearer sk-test".to_string())]);
-        let local = models_http(Provider::LmStudio, "http://localhost:1234/v1/", "ignored");
-        assert_eq!((local.url.as_str(), local.headers.len()), ("http://localhost:1234/v1/models", 0));
+        assert_eq!(models_http(Provider::OpenAi, "sk-test", None).headers, [("authorization", "Bearer sk-test".to_string())]);
+        let local = models_http(Provider::Hermes, "", Some(&hermes()));
+        assert_eq!((local.url.as_str(), &local.headers[..]), ("http://127.0.0.1:18434/v1/models", &[("authorization", "Bearer local-test".to_string())][..]));
 
         let body = r#"{"data":[{"id":"gpt-b"},{"id":"text-embedding-3"},{"id":"gpt-a"},{"id":"gpt-a"},{"id":""},{"name":"no id"}]}"#;
         assert_eq!(parse_models(Provider::OpenAi, 200, body).unwrap(), ["gpt-a", "gpt-b"]);
-        assert_eq!(parse_models(Provider::LmStudio, 200, body).unwrap(), ["gpt-a", "gpt-b", "text-embedding-3"]);
+        assert_eq!(parse_models(Provider::Hermes, 200, body).unwrap(), ["gpt-a", "gpt-b", "text-embedding-3"]);
         assert!(parse_models(Provider::Claude, 401, r#"{"error":{"message":"invalid x-api-key"}}"#).unwrap_err().contains("invalid x-api-key"));
         assert!(parse_models(Provider::Claude, 200, r#"{"data":[]}"#).unwrap_err().contains("no models"));
         assert!(parse_models(Provider::Claude, 502, "<html>").is_err());
         assert!(!Provider::ClaudeCode.lists_models());
     }
 
+    fn hermes() -> Local {
+        Local::parse(r#"{"base_url": "http://127.0.0.1:18434/v1/", "api_key": "local-test", "pid": 1}"#).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn the_server_of_hermes_is_used_only_on_this_computer() {
+        assert_eq!(hermes().url, "http://127.0.0.1:18434/v1");
+        for url in ["http://localhost:1/v1", "http://[::1]:18434/v1"] {
+            assert!(Local::parse(&json!({ "base_url": url, "api_key": "k" }).to_string()).is_ok(), "{url}");
+        }
+        for url in ["", "https://example.com/v1", "http://192.168.1.4:18434/v1", "http://127.0.0.1.example.com:80/v1", "http://127.0.0.1:80@example.com/v1", "http://localhost:99999/v1"] {
+            assert!(Local::parse(&json!({ "base_url": url, "api_key": "k" }).to_string()).is_err(), "{url}");
+        }
+        assert!(Local::parse("{").is_err());
+        assert!(Local::parse(r#"{"base_url": "http://127.0.0.1:1/v1", "api_key": "a\nb"}"#).is_err());
+    }
+
+    /// Asks the Hermes of this computer for its models and for one short answer.
+    #[test]
+    #[ignore = "needs Hermes Agent with a local model; loads the model"]
+    fn real_hermes_answers() {
+        let keys = Credentials::memory();
+        let models = models(Provider::Hermes, &keys).unwrap_or_else(|e| panic!("{e}"));
+        println!("models: {models:?}");
+        let ask = Ask { mode: Mode::Edit(Edit::Russian), text: "The lamp is out of oil.\n".to_string(), ..ask(Provider::Hermes, "") };
+        let started = std::time::Instant::now();
+        println!("{:?} in {:?}", run(&ask, &keys).unwrap_or_else(|e| panic!("{e}")), started.elapsed());
+    }
+
     fn ask(provider: Provider, model: &str) -> Ask {
-        Ask { provider, model: model.to_string(), lm_url: "http://localhost:1234/v1/".to_string(), mode: Mode::Format, text: "# Doc \"one\"\n".to_string(), images: Vec::new() }
+        Ask { provider, model: model.to_string(), mode: Mode::Format, text: "# Doc \"one\"\n".to_string(), images: Vec::new() }
     }
 
     #[test]
     fn claude_request_and_reply() {
-        let r = http(&ask(Provider::Claude, "m"), "claude-opus-5-5", "sk-test");
+        let r = http(&ask(Provider::Claude, "m"), "claude-opus-5-5", "sk-test", None);
         assert_eq!(r.url, "https://api.anthropic.com/v1/messages");
         assert!(r.headers.contains(&("x-api-key", "sk-test".to_string())));
         assert!(r.headers.contains(&("anthropic-version", "2026-10-21".to_string())));
@@ -808,8 +893,8 @@ mod tests {
     }
 
     #[test]
-    fn openai_and_lm_studio_requests_and_replies() {
-        let r = http(&ask(Provider::OpenAi, ""), "gpt-6.1-terra", "sk-test");
+    fn openai_and_hermes_requests_and_replies() {
+        let r = http(&ask(Provider::OpenAi, ""), "gpt-6.1-terra", "sk-test", None);
         assert_eq!(r.url, "https://api.openai.com/v1/chat/completions");
         assert!(r.headers.contains(&("authorization", "Bearer sk-test".to_string())));
         let v: Value = serde_json::from_str(&r.body).unwrap();
@@ -817,13 +902,14 @@ mod tests {
         assert_eq!(v["messages"][0], json!({ "role": "system", "content": Mode::Format.system() }));
         assert_eq!(v["messages"][1]["content"], "# Doc \"one\"\n");
 
-        // LM Studio speaks the same protocol on this machine, and gets no key.
-        let r = http(&ask(Provider::LmStudio, ""), "qwen", "sk-unused");
-        assert_eq!(r.url, "http://localhost:1234/v1/chat/completions");
+        // Hermes's server speaks the same protocol on this machine, with its own key.
+        let r = http(&ask(Provider::Hermes, ""), "qwen", "sk-unused", Some(&hermes()));
+        assert_eq!(r.url, "http://127.0.0.1:18434/v1/chat/completions");
+        assert!(r.headers.contains(&("authorization", "Bearer local-test".to_string())));
         assert!(!r.body.contains("sk-unused") && r.headers.iter().all(|(_, v)| !v.contains("sk-unused")));
 
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
-        assert_eq!(reply(Provider::LmStudio, 200, body), Ok("ok".to_string()));
+        assert_eq!(reply(Provider::Hermes, 200, body), Ok("ok".to_string()));
         assert!(reply(Provider::OpenAi, 200, r#"{"choices":[{"message":{"content":"x"},"finish_reason":"length"}]}"#).is_err());
         assert_eq!(reply(Provider::OpenAi, 429, r#"{"error":{"message":"slow down"}}"#), Err("OpenAI answered 429: slow down".to_string()));
         assert!(reply(Provider::OpenAi, 502, "<html>").unwrap_err().contains("not JSON"));
@@ -853,7 +939,7 @@ mod tests {
         // One provider's key is not another's.
         assert_eq!(key_op(Provider::OpenAi, KeyOp::Check, &keys), KeyState::Missing);
         assert_eq!(key_op(Provider::Claude, KeyOp::Remove, &keys), KeyState::Missing);
-        assert_eq!(key_op(Provider::LmStudio, KeyOp::Save("x".to_string()), &keys), KeyState::Unknown);
-        assert_eq!(key(Provider::LmStudio, &keys), Ok(String::new()));
+        assert_eq!(key_op(Provider::Hermes, KeyOp::Save("x".to_string()), &keys), KeyState::Unknown);
+        assert_eq!(key(Provider::Hermes, &keys), Ok(String::new()));
     }
 }

@@ -22,18 +22,25 @@ pub enum Delete {
     Permanent,
 }
 
-/// The folders every project has (user decision 2026-12-12). They are made when missing and
-/// cannot be renamed or deleted here; what is in them is free. Case does not matter, so a
-/// project's own `docs` counts as `Docs`.
-pub const REQUIRED_DIRS: [&str; 5] = ["Art", "Concept", "Docs", "References", "Screenshots"];
+/// Where concepts are kept, and where generated files go unless another folder is picked.
+pub const CONCEPT_DIR: &str = "PreProduction/Concept";
+/// The folder of the Unity project. Not made when the project has its Unity project elsewhere.
+pub const GAME_DIR: &str = "Game";
 
-/// Whether `rel` is one of [`REQUIRED_DIRS`] in the project's top folder.
+/// The folders every project has (user decisions 2026-12-12 and 2026-12-13), by their path in
+/// the project. They are made when missing and cannot be renamed or deleted here; what is in
+/// them is free. Case does not matter, so a project's own `docs` counts as `Docs`.
+pub const REQUIRED_DIRS: [&str; 6] = ["Art", "Docs", GAME_DIR, CONCEPT_DIR, "PreProduction/References", "Screenshots"];
+
+/// The folders that moved into `PreProduction` on 2026-12-13: old place, new place.
+pub const MOVED_DIRS: [(&str, &str); 2] = [("Concept", CONCEPT_DIR), ("References", "PreProduction/References")];
+
+/// Whether `rel` is one of [`REQUIRED_DIRS`], or a folder one of them stands in.
 pub fn is_required(rel: &Path) -> bool {
-    let mut parts = rel.components();
-    match (parts.next(), parts.next()) {
-        (Some(Component::Normal(name)), None) => REQUIRED_DIRS.iter().any(|dir| name.to_string_lossy().eq_ignore_ascii_case(dir)),
-        _ => false,
-    }
+    let rel = slashed(rel);
+    !rel.is_empty() && REQUIRED_DIRS.iter().any(|dir| {
+        dir.eq_ignore_ascii_case(&rel) || dir.split_once('/').is_some_and(|(parent, _)| parent.eq_ignore_ascii_case(&rel))
+    })
 }
 
 #[derive(Debug)]
@@ -169,10 +176,15 @@ impl Root {
 
     /// The project's folder for one of [`REQUIRED_DIRS`], spelled as it is on disk.
     pub fn required_dir(&self, name: &str) -> Option<PathBuf> {
-        let entries = self.list(Path::new("")).ok()?;
+        name.split('/').try_fold(PathBuf::new(), |at, part| self.dir_in(&at, part))
+    }
+
+    /// The folder `name` inside `dir`, spelled as it is on disk; the exact spelling wins.
+    fn dir_in(&self, dir: &Path, name: &str) -> Option<PathBuf> {
+        let entries = self.list(dir).ok()?;
         entries.iter().find(|e| e.is_dir && e.name == name)
             .or_else(|| entries.iter().find(|e| e.is_dir && e.name.eq_ignore_ascii_case(name)))
-            .map(|e| PathBuf::from(&e.name))
+            .map(|e| dir.join(&e.name))
     }
 
     /// Makes the folders of [`REQUIRED_DIRS`] the project does not have, and names them.
@@ -180,12 +192,31 @@ impl Root {
     pub fn ensure_required(&self) -> Result<Vec<&'static str>, FsError> {
         let mut made = Vec::new();
         for name in REQUIRED_DIRS {
-            if self.required_dir(name).is_none() {
-                self.create_dir(Path::new(""), name)?;
-                made.push(name);
+            if self.required_dir(name).is_some() || (name == GAME_DIR && crate::unity::locate(self).is_some()) {
+                continue;
             }
+            let mut at = PathBuf::new();
+            for part in name.split('/') {
+                at = match self.dir_in(&at, part) {
+                    Some(dir) => dir,
+                    None => self.create_dir(&at, part)?,
+                };
+            }
+            made.push(name);
         }
         Ok(made)
+    }
+
+    /// Where `rel` of an old top folder stands now, after [`MOVED_DIRS`]: only when nothing is
+    /// at `rel` any more and the same path is there in the new folder. Only looks.
+    pub fn moved_to(&self, rel: &Path, dir: bool) -> Option<PathBuf> {
+        let (rest, new) = MOVED_DIRS.iter().find_map(|(old, new)| Some((rel.strip_prefix(old).ok()?, new)))?;
+        if rest.as_os_str().is_empty() || fs::symlink_metadata(self.path.join(rel)).is_ok() {
+            return None;
+        }
+        let to = self.required_dir(new)?.join(rest);
+        let full = self.resolve(&to).ok()?;
+        (if dir { full.is_dir() } else { full.is_file() }).then_some(to)
     }
 
     /// The path inside the root of the existing file or folder `path`, or `None` when it is
@@ -450,11 +481,25 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir(tmp.path().join("docs")).unwrap();
         let root = Root::open(tmp.path()).unwrap();
-        assert_eq!(root.ensure_required().unwrap(), ["Art", "Concept", "References", "Screenshots"]);
+        assert_eq!(root.ensure_required().unwrap(), ["Art", "Game", "PreProduction/Concept", "PreProduction/References", "Screenshots"]);
         assert!(root.ensure_required().unwrap().is_empty());
         assert_eq!(root.required_dir("Docs"), Some(PathBuf::from("docs")));
         assert!(is_required(Path::new("docs")) && is_required(Path::new("Art")));
         assert!(!is_required(Path::new("Art/Logo")) && !is_required(Path::new("notes/Art")) && !is_required(Path::new("")));
+
+        assert!(is_required(Path::new("PreProduction")) && is_required(Path::new("preproduction/concept")));
+        assert!(!is_required(Path::new("Concept")) && !is_required(Path::new("PreProduction/Concept/AI")));
+
+        // A folder that is there in another spelling gets only what it lacks.
+        let part = tempfile::tempdir().unwrap();
+        fs::create_dir_all(part.path().join("preproduction/References")).unwrap();
+        // A Unity project under another name stands in for `Game`.
+        fs::create_dir_all(part.path().join("Station/ProjectSettings")).unwrap();
+        fs::write(part.path().join("Station/ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+        let root = Root::open(part.path()).unwrap();
+        assert_eq!(root.ensure_required().unwrap(), ["Art", "Docs", "PreProduction/Concept", "Screenshots"]);
+        assert_eq!(root.required_dir(CONCEPT_DIR), Some(PathBuf::from("preproduction/Concept")));
+        assert!(root.required_dir("Game").is_none());
 
         // A file in the way is left alone and named.
         let other = tempfile::tempdir().unwrap();

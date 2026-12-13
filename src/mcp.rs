@@ -1,6 +1,6 @@
 //! A read-only MCP server for one project folder, on stdin / stdout (`cedarhub --mcp <folder>`).
 //!
-//! An MCP client (Claude Code, Codex, LM Studio) starts the process and sends JSON-RPC
+//! An MCP client (Claude Code, Codex, Hermes) starts the process and sends JSON-RPC
 //! messages, one per line. The server answers from the same core the app uses: the project
 //! root boundary of `workspace::Root` and the project database, opened read-only. It offers
 //! tools only, and every tool reads: no file is written, no database is created or upgraded.

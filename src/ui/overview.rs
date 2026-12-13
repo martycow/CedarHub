@@ -72,8 +72,6 @@ fn banner(s: &State, t: &Theme, page: &GamePage, width: f32) -> El {
         .child(col().pin(Some(28.0), Some(26.0), Some(70.0), None).gap(6.0)
             .child(title)
             .children((!words.is_empty()).then(|| row().child(el().px(8.0).py(3.0).fill(shade.alpha(0.55)).child(text(words).key("game-genre").font(t.body).color(light).truncate())))))
-        .child(el().pin(None, Some(12.0), Some(12.0), None).child(icon_button(t, "game-edit", "Edit what the game is", icon(icons::PENCIL, (7.0, 7.0), 2.0, t.text), false)
-            .on_press(|s: &mut State| s.brief_edit = true)))
 }
 
 fn next_up(s: &State, t: &Theme) -> El {

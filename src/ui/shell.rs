@@ -5,7 +5,7 @@ use rune::{Align, El, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::ScrollBar;
 
 use super::icons::{self, icon};
-use super::kit::{Item, caption, icon_button, keycap, menu};
+use super::kit::{Item, caption, keycap, menu};
 use super::sprites::{self, sprite};
 use super::theme::{Cut, Theme};
 use super::view::bars;
@@ -95,7 +95,7 @@ pub fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], t.bar_line)
         .window_drag()
         .child(row().key("logo").gap(10.0).items_center().grow(1.0).w(0.0)
-            .child(el().key("logo-icon").child(icons::logo(1.0, 3.0)))
+            .child(el().key("logo-icon").child(icons::logo(if t.scale >= 2.0 { 1.5 } else { 1.0 })))
             .child(text("CedarHub").font(t.heading).color(t.title)))
         .child(row().w((t.window.0 * 0.32).clamp(220.0, 440.0)).child(search))
         .child(row().grow(1.0).w(0.0).gap(8.0).items_center().justify_end()
@@ -199,10 +199,8 @@ fn project_card(s: &State, t: &Theme, folded: bool, scale: f32) -> El {
     let card = card.grow(1.0).min_w(0.0).h(48.0).pr(6.0)
         .child(el().grow(1.0).min_w(0.0).child(text(words).key("project").font(t.strong).color(t.text).truncate()))
         .child(icon(icons::CHEVRON_DOWN, (5.0, 3.0), 1.5, t.muted));
-    row().w_full().gap(6.0).pb(4.0).items_center()
+    row().w_full().pb(4.0).items_center()
         .child(card)
-        .child(icon_button(t, "new-project", "New project: make an empty one in a few steps", icon(icons::PLUS, (5.0, 5.0), 2.0, t.text), false)
-            .on_press_tx(|s: &mut State, tx| s.request(Intent::NewProject, tx)))
 }
 
 /// The menu of the project card.

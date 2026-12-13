@@ -1574,9 +1574,8 @@ pub struct State {
     preview_landed: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     preview_done: Latest<()>,
     key_reply: Latest<KeyState>,
-    /// Settings fields: the model of the chosen provider, the LM Studio address, a new API key.
+    /// Settings fields: the model of the chosen provider, a new API key.
     pub model_edit: TextEdit,
-    pub lm_url_edit: TextEdit,
     /// The key field is secure from the start: masked, no undo, no copy, wiped on drop.
     pub key_edit: TextEdit,
     pub key_state: KeyState,
@@ -1836,7 +1835,6 @@ impl State {
             preview_done: Latest::default(),
             key_reply: Latest::default(),
             model_edit: TextEdit::new(""),
-            lm_url_edit: TextEdit::new(""),
             key_edit: TextEdit::new("").secure(),
             key_state: KeyState::Unknown,
             scratch: TextEdit::new(""),
@@ -1941,6 +1939,12 @@ impl State {
                     Some(Err(e)) => self.error(format!("A folder every project has could not be made: {e}")),
                     _ => {}
                 }
+                // A picked folder that went into `PreProduction` with the others is found there.
+                if let Some(root) = &self.root
+                    && let Some(new) = root.moved_to(Path::new(&self.settings.gen_dir), true)
+                {
+                    self.settings.gen_dir = workspace::slashed(&new);
+                }
                 self.rebuild_rows();
                 self.persist_settings();
                 self.task_draft = None;
@@ -1952,6 +1956,11 @@ impl State {
                         Ok(store) => self.store = store,
                         Err(e) => self.error(e),
                     }
+                }
+                match self.store.as_ref().zip(self.root.as_ref()).map(|(store, root)| store.follow_moved(root)) {
+                    Some(Ok(0)) | None => {}
+                    Some(Ok(n)) => self.notice = Some(Notice::Info(format!("{n} {} found in PreProduction; tags, links and boards follow", if n == 1 { "file was" } else { "files were" }))),
+                    Some(Err(e)) => self.error(e),
                 }
                 self.reload_records();
                 self.refresh_links();
@@ -3810,7 +3819,7 @@ impl State {
         }
         let text: String = text.chars().take(16_000).collect();
         let provider = self.settings.ai_provider;
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Duck, text, images: Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Duck, text, images: Vec::new() };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject: "what you told the rubber duck".to_string(), result: TextEdit::new(""), target: String::new(), span: None });
         self.prompt = Some(Prompt::Ai);
     }
@@ -4052,7 +4061,7 @@ impl State {
             subject.push_str(&format!(" and {} finished task(s)", done.len()));
         }
         let provider = self.settings.ai_provider;
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Devlog(ai::Edit::Russian), text, images: Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Devlog(ai::Edit::Russian), text, images: Vec::new() };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: name.to_string(), span: None });
         self.prompt = Some(Prompt::Ai);
     }
@@ -4269,13 +4278,13 @@ impl State {
     }
 
     /// Where results go when no folder is picked: `generated` of an older project, else
-    /// `Concept`.
+    /// `PreProduction/Concept`.
     pub fn usual_gen_dir(&self) -> PathBuf {
-        let Some(root) = &self.root else { return PathBuf::from("Concept") };
+        let Some(root) = &self.root else { return PathBuf::from(workspace::CONCEPT_DIR) };
         if root.path().join(GENERATED_DIR).is_dir() {
             return PathBuf::from(GENERATED_DIR);
         }
-        root.required_dir("Concept").unwrap_or_else(|| PathBuf::from("Concept"))
+        root.required_dir(workspace::CONCEPT_DIR).unwrap_or_else(|| PathBuf::from(workspace::CONCEPT_DIR))
     }
 
     /// Generate: opens the list of the project's folders to pick where results are saved.
@@ -6829,7 +6838,7 @@ impl State {
         let text = ai::chat_text(&turns, attached.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &message);
         let provider = self.settings.ai_provider;
         let with: Vec<String> = attached.into_iter().map(|(name, _)| name).collect();
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Chat, text, images: Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Chat, text, images: Vec::new() };
         self.chat.push(ChatTurn { user: true, text: message, note: if with.is_empty() { String::new() } else { format!("with {}", with.join(", ")) } });
         self.chat_edit = TextEdit::new("");
         self.chat_error = None;
@@ -6879,7 +6888,6 @@ impl State {
     fn load_ai_fields(&mut self) {
         let provider = self.settings.ai_provider;
         self.model_edit = TextEdit::new(&self.settings.ai_models[provider.index()]);
-        self.lm_url_edit = TextEdit::new(&self.settings.lm_studio_url);
         self.blender_mcp_edit = TextEdit::new(&self.settings.blender_mcp);
         self.unity_mcp_edit = TextEdit::new(&self.settings.unity_mcp);
         self.key_edit = TextEdit::new("").secure();
@@ -6889,12 +6897,10 @@ impl State {
         self.key_request(KeyOp::Check);
     }
 
-    /// Stores the model and the LM Studio address typed in the settings dialog.
+    /// Stores the model typed in the settings dialog.
     fn commit_ai_fields(&mut self) {
         let before = self.settings.clone();
         self.settings.ai_models[self.settings.ai_provider.index()] = self.model_edit.text.trim().to_string();
-        let url = self.lm_url_edit.text.trim();
-        self.settings.lm_studio_url = if url.is_empty() { ai::LM_STUDIO_URL.to_string() } else { url.to_string() };
         let command = self.blender_mcp_edit.text.trim();
         self.settings.blender_mcp = if command.is_empty() { crate::blender::MCP_COMMAND.to_string() } else { command.to_string() };
         self.settings.unity_mcp = self.unity_mcp_edit.text.trim().to_string();
@@ -6912,8 +6918,8 @@ impl State {
         self.load_ai_fields();
     }
 
-    /// Settings: asks the chosen provider which models it offers. Only the key (or, for LM
-    /// Studio, nothing) goes with the request; no project text does.
+    /// Settings: asks the chosen provider which models it offers. Only the key goes
+    /// with the request; no project text does.
     pub fn load_models(&mut self) {
         let provider = self.settings.ai_provider;
         if !provider.lists_models() {
@@ -6921,8 +6927,8 @@ impl State {
         }
         self.commit_ai_fields();
         self.models_state = ModelsState::Loading;
-        let (runner, url) = (self.models_runner, self.settings.lm_studio_url.clone());
-        self.models_reply.request((url, self.keys.clone()), move |(url, keys)| (provider, runner(provider, &url, &keys)));
+        let runner = self.models_runner;
+        self.models_reply.request(self.keys.clone(), move |keys| (provider, runner(provider, &keys)));
     }
 
     /// Settings: takes a listed model as the model of the chosen provider.
@@ -6995,7 +7001,7 @@ impl State {
             return;
         }
         let provider = self.settings.ai_provider;
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode, text, images: Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode, text, images: Vec::new() };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target, span: None });
         self.prompt = Some(Prompt::Ai);
     }
@@ -7050,7 +7056,7 @@ impl State {
         let subject = format!("{part} {name}");
         let op = op.unwrap_or_else(|| ai::Edit::translation(&text));
         let provider = self.settings.ai_provider;
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Edit(op), text, images: Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Edit(op), text, images: Vec::new() };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new(), span: Some((place, span)) });
         self.prompt = Some(Prompt::Ai);
     }
@@ -7553,7 +7559,7 @@ impl State {
         if let Some(job) = self.gen_job.as_mut() {
             job.cards_asked = asked;
         }
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Prompt, text, images };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Prompt, text, images };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new(), span: None });
         self.prompt = Some(Prompt::Ai);
     }

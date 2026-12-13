@@ -66,6 +66,21 @@ pub fn sprite(name: &str, pt: f32, scale: f32) -> El {
     shown(&made(name, || picture(&rows(name))), side, side)
 }
 
+/// The sprite of a folder every project has (`workspace::REQUIRED_DIRS`, and `PreProduction`
+/// that holds two of them).
+pub fn folder(rel: &std::path::Path) -> &'static str {
+    match rel.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).as_deref() {
+        Some("art") => "folder-art",
+        Some("docs") => "folder-docs",
+        Some("game") => "folder-game",
+        Some("preproduction") => "folder-preproduction",
+        Some("concept") => "folder-concept",
+        Some("references") => "folder-references",
+        Some("screenshots") => "folder-screenshots",
+        _ => "files",
+    }
+}
+
 /// The sleeping opossum of empty places, `px` points a pixel.
 pub fn opossum(px: f32) -> El {
     let rows: Vec<&str> = OPOSSUM.lines().filter(|l| !l.is_empty()).collect();
@@ -299,6 +314,11 @@ mod tests {
             let rows = rows(name);
             assert_eq!(rows.len(), 16, "{name}");
             assert!(rows.iter().all(|r| r.chars().count() == 16 && r.chars().all(|c| c == '.' || rgb(c).is_some())), "{name}");
+        }
+        // Every folder a project always has got a picture of its own.
+        for dir in crate::workspace::REQUIRED_DIRS.iter().chain(&["preproduction"]) {
+            let name = folder(std::path::Path::new(dir));
+            assert!(name != "files" && !super::rows(name).is_empty(), "{dir}");
         }
         let body: Vec<&str> = OPOSSUM.lines().filter(|l| !l.is_empty()).collect();
         assert!(body.iter().all(|r| r.len() == body[0].len() && r.chars().all(|c| c == '.' || rgb(c).is_some())));

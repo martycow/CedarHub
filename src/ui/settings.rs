@@ -214,7 +214,7 @@ fn ai(s: &State, t: &Theme) -> El {
     }
     let model_hint = match (provider.default_model(), provider) {
         ("", Provider::ClaudeCode) => "the CLI default",
-        ("", _) => "the first loaded model",
+        ("", _) => "the first model Hermes lists",
         (model, _) => model,
     };
     let note = if provider.service().is_some() {
@@ -222,7 +222,7 @@ fn ai(s: &State, t: &Theme) -> El {
     } else if provider == Provider::ClaudeCode {
         "Uses the claude command installed on this computer and its own sign-in. It runs without tools.".to_string()
     } else {
-        "A local server: the text stays on this computer. Start the server in LM Studio first.".to_string()
+        "A local model that Hermes Agent runs, such as Qwen4 35B-A3B: the text stays on this computer. Hermes must be open with its local runtime on; its address and key are read from its own folder for each request and kept nowhere else. The first answer takes longer, while the model loads.".to_string()
     };
     let small = |key: &str, line: String, color: Color| text(line).key(key.to_string()).font(t.small).color(color).w_full().wrap_anywhere();
     let mut out = col().w_full()
@@ -237,11 +237,13 @@ fn ai(s: &State, t: &Theme) -> El {
         _ if !provider.lists_models() => ("The names the claude command takes for its latest models; press one, or type a full model name.".to_string(), t.muted),
         ModelsState::Loading => ("Asking the provider".to_string(), t.muted),
         ModelsState::Failed(e) => (e.clone(), t.danger),
+        ModelsState::Idle if list.is_empty() && provider == Provider::Hermes => ("Not checked yet".to_string(), t.muted),
         ModelsState::Idle if list.is_empty() => ("Not loaded yet".to_string(), t.muted),
+        ModelsState::Idle if provider == Provider::Hermes => (format!("Connected. {} listed; press one to use it", list.len()), t.good),
         ModelsState::Idle => (format!("{} listed; press one to use it", list.len()), t.muted),
     };
     if provider.lists_models() {
-        field = field.child(button(t, "ai-models-load", if list.is_empty() { "Load models" } else { "Refresh" }, false, false)
+        field = field.child(button(t, "ai-models-load", if provider == Provider::Hermes { "Check connection" } else if list.is_empty() { "Load models" } else { "Refresh" }, false, false)
             .help("Ask the provider which models it offers. Only the key goes with the request, no project text.")
             .on_press(|s: &mut State| s.load_models()));
     }
@@ -256,9 +258,6 @@ fn ai(s: &State, t: &Theme) -> El {
                 .on_press(move |s: &mut State| s.pick_model(&take)));
         }
         models = models.child(well(t, "ai-models", 190.0, rows));
-    }
-    if provider == Provider::LmStudio {
-        out = out.child(setting(t, "Server address", "Where LM Studio listens.", in_box(t, boxed_input(t, &s.lm_url_edit, "ai-url", "LM Studio server address", crate::ai::LM_STUDIO_URL).on_edit(|s: &mut State| &mut s.lm_url_edit)).w_full()));
     }
     if provider.service().is_some() {
         let field = boxed_input(t, &s.key_edit, "ai-key", "New API key", "paste a new key").secure()

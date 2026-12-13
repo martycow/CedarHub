@@ -270,6 +270,12 @@ pub fn build() -> App<State> {
         scenes: &[
             ("doc", |s| scene(s, false, false, false)),
             // The same text as it reads, and with nothing beside it.
+            // The same text with most of the tree folded, so every standard folder is in sight.
+            ("tree", |s| {
+                scene(s, false, false, false);
+                let open: Vec<_> = s.rows.iter().filter(|r| r.is_dir && r.open && !r.rel.starts_with("Docs") && r.rel != std::path::Path::new("PreProduction")).map(|r| r.rel.clone()).collect();
+                for dir in open.iter().rev() { s.set_dir_open(dir, false); }
+            }),
             ("preview", |s| { scene(s, false, false, false); s.settings.diagrams = false; s.preview = true }),
             ("wide", |s| { scene(s, false, false, false); s.settings.diagrams = false; s.wide_text = true }),
             ("ai-tools", |s| { scene(s, false, false, false); s.toggle_menu("ai-text") }),
@@ -375,7 +381,7 @@ pub fn build() -> App<State> {
                 s.settings.chat_open = true;
                 s.chat = vec![
                     app::ChatTurn { user: true, text: "How long should the night watch last?".to_string(), note: "with block \"Relay tower controls\"".to_string() },
-                    app::ChatTurn { user: false, text: "Long enough for two refills: about eight minutes of play. Shorter and the lamp never matters; longer and the walk to the tower gets dull.".to_string(), note: "LM Studio".to_string() },
+                    app::ChatTurn { user: false, text: "Long enough for two refills: about eight minutes of play. Shorter and the lamp never matters; longer and the walk to the tower gets dull.".to_string(), note: "Hermes".to_string() },
                 ];
                 s.chat_edit = rune::TextEdit::new("And in winter?");
             }),

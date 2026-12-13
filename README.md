@@ -16,7 +16,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 
 ## What it does
 
-- **Projects.** An overview of the game as the first tab, a wizard for a new empty project, and five folders every project has: Art, Concept, Docs, References, Screenshots.
+- **Projects.** An overview of the game as the first tab, a wizard for a new empty project, and the folders every project has: Art, Docs, Game, PreProduction (Concept and References), Screenshots.
 - **Files.** Browse the project folder, create, rename, move and delete files. Text is edited in place; Markdown gets a live preview (headings, tables, pictures, Mermaid diagrams) while the source stays as typed; a pasted screenshot is saved into the project and shown in the text. Nothing is written before Save.
 - **Search and links.** `Cmd+K` finds any file, task, block, tag or command, and searches the texts. `[[name]]` links one text to another; each text shows what links to it, and a graph draws all links.
 - **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. 3D models are shown turning, as views that Blender renders once, and open in a viewer with their textures. The main colours of a picture can be kept as a block or made into your own skin.
@@ -32,7 +32,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Boards.** A free canvas where pictures of the project, texts, notes and simple shapes are laid out by hand, resized, docked to each other, locked, grouped in containers and drawn over with a brush, lines and arrows, with undo and redo.
 - **World Maps.** Places of the game (each one a design block) joined by paths on the same canvas: start, shop, danger and other marks, paths with names that lead one way, are locked or secret, a picture as the ground, and a line that names the places no way leads to.
 - **AI Concepts.** AI pictures (OpenAI Images, Leonardo), sounds and music (ElevenLabs) and 3D models (Blender MCP), for concepts and prototypes, not for the final game. A result is shown first and becomes a file only when you save it. A picture can be made from what the project says: tick blocks, design documents or the game's description, add reference pictures, and AI writes the prompt. A saved picture can be varied ("like this one, but..."), and the variation names its source.
-- **AI.** OpenAI, Claude, Claude Code or a local model in LM Studio. Every request is shown and confirmed before it is sent, and every reply is reviewed before it changes anything. It can check a design document for contradictions, and turn an idea you dictate or type into task proposals.
+- **AI.** OpenAI, Claude, Claude Code or a local model that Hermes Agent runs (Qwen4 35B-A3B, for one). Every request is shown and confirmed before it is sent, and every reply is reviewed before it changes anything. It can check a design document for contradictions, and turn an idea you dictate or type into task proposals.
 - **MCP server.** An AI client can read the project and, when you allow it, leave proposals that wait in the Inbox for Apply or Reject.
 - **Unity and Blender.** A read-only overview of the Unity project, export of files, tables, texts and dialogues into it, import of a model into the running Blender, each on a confirmed press.
 
@@ -64,7 +64,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (326 pass, 6 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (328 pass, 7 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |

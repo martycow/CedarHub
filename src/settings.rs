@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::ai::{LM_STUDIO_URL, Provider};
+use crate::ai::Provider;
 
 const FILE: &str = "settings.toml";
 
@@ -89,8 +89,6 @@ pub struct Settings {
     pub ai_provider: Provider,
     /// The model asked for, by [`Provider::index`]; empty means the provider's default.
     pub ai_models: [String; 4],
-    /// The address of the LM Studio local server.
-    pub lm_studio_url: String,
     /// The AI chat panel is shown.
     pub chat_open: bool,
     /// Mermaid diagrams are drawn beside the text they come from.
@@ -173,7 +171,6 @@ impl Default for Settings {
             text_wrap: true,
             ai_provider: Provider::default(),
             ai_models: Default::default(),
-            lm_studio_url: LM_STUDIO_URL.to_string(),
             chat_open: false,
             diagrams: true,
             hide_unsupported: false,
@@ -305,7 +302,6 @@ impl Settings {
                 "mcp" => s.mcp = value != "off",
                 "mcp_proposals" => s.mcp_proposals = value == "on",
                 "mcp_off" => s.mcp_off = value.chars().filter(|c| c.is_ascii_lowercase() || matches!(c, '_' | ',')).take(1024).collect(),
-                "lm_studio_url" if !value.trim().is_empty() => s.lm_studio_url = value.trim().to_string(),
                 // Only the known names count, so the file cannot point a request at another file.
                 key => {
                     if let Some(p) = Provider::ALL.into_iter().find(|p| model_key(*p) == key) {
@@ -362,9 +358,6 @@ impl Settings {
             if !model.is_empty() {
                 lines.push(format!("{} = {}", model_key(p), quote(model)));
             }
-        }
-        if self.lm_studio_url != LM_STUDIO_URL {
-            lines.push(format!("lm_studio_url = {}", quote(&self.lm_studio_url)));
         }
         if !self.unity_mcp.is_empty() {
             lines.push(format!("unity_mcp = {}", quote(&self.unity_mcp)));
@@ -475,7 +468,6 @@ mod tests {
         let mut ai = s.clone();
         ai.ai_provider = Provider::Claude;
         ai.ai_models[Provider::Claude.index()] = "claude-sonnet-5-5".to_string();
-        ai.lm_studio_url = "http://localhost:4321/v1".to_string();
         ai.save(&path).unwrap();
         assert_eq!(Settings::load(&path), ai);
         assert!(fs::read_to_string(&path).unwrap().contains("ai_model_claude = \"claude-sonnet-5-5\""));

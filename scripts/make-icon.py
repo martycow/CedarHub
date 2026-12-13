@@ -8,7 +8,7 @@ import struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 ICONS = Path(__file__).resolve().parent.parent / "assets" / "icon"
-# The colours of the letters, the same as in src/ui/icons.rs (LOGO_COLORS).
+# The colours of the letters on paper. The top bar draws them lighter (LOGO_COLORS in src/ui/icons.rs).
 COLORS = {"K": 0x0A2118, "D": 0x143324, "M": 0x24553A, "L": 0x4A8A5A, "R": 0xD95B48, "r": 0xA33B32, "o": 0xF49A7C}
 PAPER, SHADE, EDGE, LIGHT = 0xFFF6E8, 0xEBD9BD, 0x143324, 0xFFFFFF
 SIZE, CELL, GRID = 1024, 25, 40  # a 40 x 40 pixel grid with 12 px to spare on every side

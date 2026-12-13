@@ -1771,6 +1771,33 @@ impl Store {
         Ok(())
     }
 
+    /// Every file of the project the records name by its path.
+    fn named_files(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut q = self.conn.prepare("SELECT rel_path FROM file_tag UNION SELECT rel_path FROM file_meta UNION SELECT parent FROM file_meta WHERE parent <> ''
+            UNION SELECT rel_path FROM file_comment UNION SELECT rel_path FROM file_ref UNION SELECT target FROM board_item WHERE kind = 'image' AND target <> ''")?;
+        let mut files: std::collections::BTreeSet<String> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for (id, _) in self.pieces()? {
+            let Ok(Some(song)) = self.piece(id) else { continue };
+            files.extend(song.clips.into_iter().map(|c| c.file).chain(song.states.into_iter().map(|s| s.stinger)).filter(|f| !f.is_empty()));
+        }
+        Ok(files)
+    }
+
+    /// Records of files that went from an old top folder into `PreProduction` outside CedarHub
+    /// follow them ([`Root::moved_to`]); says how many files. No file is touched.
+    pub fn follow_moved(&self, root: &Root) -> Result<usize> {
+        let moved: Vec<(String, PathBuf)> = self.named_files()?.into_iter().filter_map(|old| { let new = root.moved_to(Path::new(&old), false)?; Some((old, new)) }).collect();
+        if moved.is_empty() {
+            return Ok(0);
+        }
+        for (old, new) in &moved {
+            self.rename_path(Path::new(old), new)?;
+        }
+        // A record that the new place has too stays under the old path and is not counted.
+        let left = self.named_files()?;
+        Ok(moved.iter().filter(|(old, _)| !left.contains(old)).count())
+    }
+
     /// Follows a rename of the file or folder `old` to `new`, so references keep pointing at
     /// the same files. A reference already at a new path is left alone.
     pub fn rename_path(&self, old: &Path, new: &Path) -> Result<()> {

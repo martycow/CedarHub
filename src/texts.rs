@@ -503,7 +503,7 @@ impl State {
         let subject = format!("texts of the game, {count}{}", if rest > 0 { format!(" ({rest} more wait for the next request)") } else { String::new() });
         let provider = self.settings.ai_provider;
         let into = if lang == Lang::Ru { ai::Edit::Russian } else { ai::Edit::English };
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), lm_url: self.settings.lm_studio_url.clone(), mode: Mode::Strings(into), text, images: Vec::new() };
+        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Strings(into), text, images: Vec::new() };
         self.ai_job = Some(AiJob { preview: TextEdit::new(ask.preview()), ask, stage: AiStage::Confirm, subject, result: TextEdit::new(""), target: String::new(), span: None });
         self.prompt = Some(Prompt::Ai);
     }

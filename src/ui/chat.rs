@@ -29,7 +29,7 @@ pub fn panel(s: &State, t: &Theme) -> El {
         Provider::OpenAi => "api.openai.com".to_string(),
         Provider::Claude => "api.anthropic.com".to_string(),
         Provider::ClaudeCode => "the claude command, then Anthropic".to_string(),
-        Provider::LmStudio => "LM Studio on this computer".to_string(),
+        Provider::Hermes => "a model on this computer".to_string(),
     };
     let goes = text(format!("Send goes to {} ({}{}). Change it in Settings.", provider.label(), to, if model.is_empty() { String::new() } else { format!(", {model}") }))
         .key("chat-destination").font(t.small).color(t.muted).w_full().wrap_anywhere();

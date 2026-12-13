@@ -29,9 +29,8 @@ pub(super) fn track(s: &mut State, hover: &PayloadHover) {
 /// The mark on the Unity project folder: it is the game itself, and CedarHub only reads it.
 pub(super) fn game_badge(t: &Theme, rel: &std::path::Path) -> El {
     el().key(path_key("game-badge", rel)).label("The Unity project of the game: read only").help("The Unity project of the game. CedarHub only reads it.")
-        .h(20.0).px(6.0).gap(5.0).center().cut(t.violet.alpha(0.14), t.violet.alpha(0.6))
-        .child(icon(icons::LOCK, (7.0, 8.0), 1.0, t.violet))
-        .child(text("Game").font(t.small).color(t.violet))
+        .h(20.0).px(6.0).center().cut(t.violet.alpha(0.14), t.violet.alpha(0.6))
+        .child(text("Read only").font(t.small).color(t.violet))
 }
 
 /// The context menu of a project tree row, at the point it was asked for and inside the window.
@@ -87,10 +86,17 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
     // A file being dragged over this folder row.
     let target = is_dir && s.tree_drop.as_deref() == Some(r.rel.as_path());
     let glyph = if !r.is_dir && crate::app::is_image(&r.name) { icon(icons::ASSETS, (11.0, 8.0), 1.5, t.text) } else { glyph };
+    // The folders every project has stand out: an icon of their own, a tint and a stronger name.
+    let standard = r.is_dir && s.required(&r.rel);
+    let glyph = if standard {
+        el().key(path_key("tree-required", &r.rel)).label("Every project has this folder")
+            .help("Every project has this folder: it cannot be renamed or deleted. What is inside can.")
+            .child(crate::ui::sprites::sprite(crate::ui::sprites::folder(&r.rel), 20.0, t.scale))
+    } else { glyph };
     let mut item = row().key(path_key("tree", &r.rel)).role("treeitem").label(r.name.clone()).focusable(true)
         .w_full().h(32.0).pl(6.0 + r.depth as f32 * 18.0).pr(8.0).gap(8.0).items_center()
         .border_sides(if target { [1.0; 4] } else { [0.0, 0.0, 0.0, 3.0] }, if target || open_here { t.accent } else { t.accent.alpha(0.0) })
-        .fill(if selected || target { t.selected } else { t.panel })
+        .fill(if selected || target { t.selected } else if standard { t.panel.mix(t.violet, 0.03) } else { t.panel })
         .hover_fill(t.selected)
         .focus_ring(2.0, -2.0, t.focus)
         .focus_fill(t.selected)
@@ -98,10 +104,8 @@ fn tree_row(s: &State, t: &Theme, r: &Row) -> El {
         .child(el().size(11.0, 10.0).center().child(chevron))
         .child(glyph)
         .child(el().shrink().min_w(0.0).opacity(if r.unsupported { 0.45 } else { 1.0 })
-            .child(text(r.name.clone()).font(t.body).color(if s.game_dirs.contains(&r.rel) { t.accent_hi } else { t.text }).truncate()))
+            .child(text(r.name.clone()).font(if standard { t.strong } else { t.body }).color(if s.game_dirs.contains(&r.rel) { t.accent_hi } else { t.text }).truncate()))
         .children(s.game_dirs.contains(&r.rel).then(|| game_badge(t, &r.rel)))
-        .children((r.is_dir && s.required(&r.rel)).then(|| el().key(path_key("tree-required", &r.rel)).label("Every project has this folder")
-            .help("Every project has this folder: it cannot be renamed or deleted. What is inside can.").child(icon(icons::LOCK, (7.0, 8.0), 1.0, t.muted))))
         // A format CedarHub cannot show: the name is faint and the row says so.
         .children(r.unsupported.then(|| el().key(path_key("tree-unsupported", &r.rel)).label("No preview for this format").help("CedarHub cannot show this format")
             .px(4.0).h(18.0).center().border(1.0, t.line_dim).child(text("?").font(t.small).color(t.muted))))

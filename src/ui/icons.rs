@@ -17,7 +17,7 @@ pub const PENCIL: &str = "M5 0h2v2h-2zM4 1h2v2h-2zM3 2h2v2h-2zM2 3h2v2h-2zM1 4h2
 pub const TRASH: &str = "M2 0h3v1h-3zM0 1h7v1h-7zM1 3h1v5h-1zM3 3h1v4h-1zM5 3h1v5h-1zM2 7h3v1h-3z";
 /// The mark of an AI operation: a four-point spark with a small one beside it.
 pub const SPARK: &str = "M3 0h1v7h-1zM0 3h7v1h-7zM2 2h3v3h-3zM7 6h1v3h-1zM6 7h3v1h-3z";
-/// A closed padlock: a folder that stays.
+/// A closed padlock: a thing on a board, or a path of a map, that is locked.
 pub const LOCK: &str = "M2 0h3v1h-3zM1 1h1v2h-1zM5 1h1v2h-1zM0 3h7v5h-7z";
 /// A star for the rating of a file.
 pub const STAR: &str = "M3 0h1v2h-1zM0 2h7v1h-7zM1 3h5v1h-5zM2 4h3v1h-3zM1 5h2v1h-2zM4 5h2v1h-2zM1 6h1v1h-1zM5 6h1v1h-1z";
@@ -61,12 +61,12 @@ pub fn layered(layers: &[(&str, Color)], grid: (f32, f32), px: f32) -> El {
 /// made from the same file by `scripts/make-icon.py`.
 const LOGO: &str = include_str!("../../assets/icon/logo.txt");
 pub const LOGO_GRID: (f32, f32) = (22.0, 25.0);
-/// The colours of the letters, and the paper the logo stands on. The same in every skin.
-const LOGO_COLORS: [(char, u32); 7] = [('K', 0x0A2118), ('D', 0x143324), ('M', 0x24553A), ('L', 0x4A8A5A), ('R', 0xD95B48), ('r', 0xA33B32), ('o', 0xF49A7C)];
-const LOGO_PAPER: u32 = 0xFFF6E8;
+/// The colours of the letters. The same in every skin, and lighter than those of the app icon:
+/// the logo stands on the dark top bar with nothing behind it, the icon on its own paper.
+const LOGO_COLORS: [(char, u32); 7] = [('K', 0x2B6B4C), ('D', 0x3D8A5F), ('M', 0x5BAA76), ('L', 0x94D6A0), ('R', 0xE2634F), ('r', 0xB5443A), ('o', 0xF8A488)];
 
-/// The logo on its paper tile, `px` points a pixel, with `margin` pixels of paper around it.
-pub fn logo(px: f32, margin: f32) -> El {
+/// The logo with nothing behind it, `px` points a pixel.
+pub fn logo(px: f32) -> El {
     let color = |rgb: u32| rune::color::hex(&format!("#{rgb:06X}")).expect("a colour of the table");
     let mut sprite = el().size(LOGO_GRID.0 * px, LOGO_GRID.1 * px);
     for (y, line) in LOGO.lines().enumerate() {
@@ -81,7 +81,7 @@ pub fn logo(px: f32, margin: f32) -> El {
             x += run;
         }
     }
-    el().a11y_hidden().padding(margin * px).fill(color(LOGO_PAPER)).child(sprite)
+    sprite.a11y_hidden()
 }
 
 /// A small picture drawn as letters: `#` is ink. `px` points a pixel.
