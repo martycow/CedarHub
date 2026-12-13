@@ -3665,6 +3665,8 @@ impl State {
         }
         let open = self.board.clone();
         self.desk.lines = self.store.as_ref().zip(open.as_ref()).and_then(|(store, id)| store.board_lines(id).ok()).unwrap_or_default();
+        let relief = self.store.as_ref().zip(open.as_ref()).and_then(|(store, id)| store.board_relief(id).ok().flatten());
+        self.relief_read(relief);
         (self.board_items, self.board_edges) = match (&self.store, open) {
             (Some(store), Some(id)) => (store.board_items(&id).unwrap_or_default(), store.board_edges(&id).unwrap_or_default()),
             _ => Default::default(),

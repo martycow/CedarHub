@@ -1,7 +1,7 @@
 //! The sections Boards (moodboards) and World Maps. One board fills the page; its tools float over
 //! the canvas, and what can be done with the picked things stands at its foot.
 
-use rune::{Align, Color, Cursor, Drag, El, ImageFilter, Key, KeyEvent, LineCap, Phase, Shape, SurfaceFit, Tx, WheelEvent, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, Drag, El, ImageFilter, Key, KeyEvent, LineCap, Phase, PointerButton, Shape, SurfaceFit, Tx, WheelEvent, col, el, row, text, text_input};
 use rune_kit::ScrollBar;
 
 use super::icons::{self, icon};
@@ -12,6 +12,7 @@ use super::theme::{Cut, Theme};
 use super::view::bars;
 use crate::app::{BOARD_SIZE, State};
 use crate::board::{self, Grip, Hand, MARGIN, Tool};
+use crate::relief::{self, MarkKind, Ready, Relief};
 use crate::store::BoardItem;
 
 /// A note is a slip of yellow paper with dark ink in every skin.
@@ -145,6 +146,89 @@ pub fn elements_menu(s: &State, t: &Theme) -> El {
     ])
 }
 
+/// The heights of the map: how they are shaped, a landscape to begin with, and what is shown.
+pub fn relief_menu(s: &State, t: &Theme) -> El {
+    let glyph = |art: &'static [&'static str]| el().size(20.0, 20.0).center().child(icons::art(art, 1.5, t.muted));
+    let tool = |tool: Tool, art: &'static [&'static str]| Item::new(format!("board-relief:{}", tool.name()), tool.name(), move |s, _| s.set_board_tool(tool)).mark(s.desk.tool == tool).glyph(glyph(art));
+    let ready = |name: &str, ready: Ready| Item::new(format!("board-relief:{name}"), name, move |s, tx| {
+        s.relief_start(ready);
+        // It is as large as the map, so all of it is shown.
+        s.board_fit(tx);
+    });
+    let mut items = vec![
+        Item::head("Shape the land"),
+        tool(Tool::Raise, icons::RAISE), tool(Tool::Lower, icons::LOWER), tool(Tool::Smooth, icons::SMOOTH), tool(Tool::Level, icons::LEVEL),
+        Item::head("Lay a whole landscape"),
+        ready("Island", Ready::Island).note("again: another"), ready("Valley", Ready::Valley), ready("Mountain land", Ready::Mountains), ready("Plain", Ready::Plain),
+    ];
+    if let Some(relief) = &s.desk.relief {
+        let part = |name: &str, part: i64| Item::new(format!("board-relief:{name}"), name, move |s, _| s.relief_show(part)).mark(relief.show & part != 0);
+        items.extend([
+            Item::head("Show"),
+            part("Colours by height", relief::COLOURS), part("Contour lines", relief::LINES), part("Shaded slopes", relief::SHADE), part("Heights in numbers", relief::NUMBERS), part("Scale of heights", relief::SCALE),
+            Item::new("board-relief:remove", "Remove the relief", |s, _| s.relief_remove()).danger(),
+        ]);
+    }
+    menu(t, "board-relief", "Relief of the map", Align::Start, items)
+}
+
+/// The picture of the heights, and what is written on it.
+fn land(s: &State, t: &Theme, relief: &Relief) -> El {
+    let (z, dark) = (s.desk.zoom.0, t.dark_paper);
+    let px = if z > 0.7 { 2 } else if z > 0.4 { 4 } else { 8 };
+    let mut out = el().key("board-relief-land").role("img").label("The relief of the map").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1);
+    for row in 0..(BOARD_SIZE.1 / relief::TILE) as usize {
+        for col in 0..(BOARD_SIZE.0 / relief::TILE) as usize {
+            out = out.child(el().pin(Some(col as f32 * relief::TILE), Some(row as f32 * relief::TILE), None, None).size(relief::TILE, relief::TILE).a11y_hidden()
+                .pixels_fit(&s.relief_tile(relief, col, row, px, dark), SurfaceFit::Fill).image_filter(ImageFilter::Nearest));
+        }
+    }
+    // Too small to read from far away.
+    if relief.show & relief::NUMBERS == 0 || z < 0.4 {
+        return out;
+    }
+    let colours = relief.show & relief::COLOURS != 0;
+    let (line, word) = if colours || !dark { (fixed("#6E3D22"), fixed("#2B2440")) } else { (fixed("#E0A068"), t.ink) };
+    let mut strokes = Shape::new();
+    for m in s.relief_marks(relief).iter() {
+        let [x, y] = m.at;
+        let height = relief.metres_at(m.height).to_string();
+        let sea = m.height < 0.0;
+        let place = |inner: El, w: f32, h: f32| row().pin(Some(x - w / 2.0), Some(y - h / 2.0), None, None).size(w, h).center().a11y_hidden().child(inner);
+        match m.kind {
+            MarkKind::Stroke => strokes = strokes.stroke_with(vec![m.at, [x + m.down[0] * 9.0, y + m.down[1] * 9.0]], false, 2.0, LineCap::Butt, if sea { fixed("#2B63A6") } else { line }),
+            // The line gives way to its number, whose top faces up the slope.
+            MarkKind::Line if relief.show & relief::LINES != 0 => {
+                let plate = if colours { let [r, g, b] = relief::tint(m.height).map(|c| c as u8); fixed(&format!("#{r:02X}{g:02X}{b:02X}")) } else { t.paper };
+                let turn = m.down[1].atan2(m.down[0]) - std::f32::consts::FRAC_PI_2;
+                out = out.child(place(el().px(3.0).h(13.0).center().fill(plate).rotate(turn).child(text(height).font(t.mono_small).color(if sea { fixed("#1F4F8C") } else if colours { word } else { line })), 60.0, 16.0));
+            }
+            MarkKind::Line => {}
+            MarkKind::Summit | MarkKind::Hollow => {
+                let up = if m.kind == MarkKind::Summit { 1.0 } else { -1.0 };
+                let mut peak = Shape::new();
+                for n in 0..5 {
+                    peak = peak.rect([x - 1.0 - n as f32, y + (n as f32 * 2.0 - 5.0) * up - 1.0, 2.0 + 2.0 * n as f32, 2.0], word);
+                }
+                out = out.child(el().pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(peak).a11y_hidden())
+                    .child(el().pin(Some(x + 8.0), Some(y - 9.0), None, None).child(text(height).font(t.mono_small).color(word)));
+            }
+        }
+    }
+    out.child(el().pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(strokes).a11y_hidden())
+}
+
+/// The scale of heights, as it stands beside a physical map.
+fn scale_of_heights(t: &Theme, relief: &Relief) -> El {
+    let mut list = col().key("board-relief-scale").role("group").label(format!("Scale of heights: a contour line every {} metres", relief.metres)).padding(8.0).gap(0.0).cut(t.bar, t.line_dim)
+        .child(el().pb(4.0).child(text("Height, m").font(t.small).color(t.muted)));
+    for (n, (from, hex)) in relief::BANDS.iter().enumerate().rev() {
+        let words = if n == 0 { "deeper".to_string() } else { relief.metres_at(*from as f32).to_string() };
+        list = list.child(row().h(16.0).gap(7.0).items_center().child(el().size(20.0, 16.0).fill(fixed(&format!("#{hex:06X}")))).child(text(words).font(t.mono_small).color(t.text)));
+    }
+    list.child(el().pt(5.0).child(text(format!("Line: {} m", relief.metres)).font(t.small).color(t.muted)))
+}
+
 pub fn shapes_menu(s: &State, t: &Theme) -> El {
     menu(t, "board-shapes", "Shapes", Align::Start, shapes(s, t, "board-tool").collect())
 }
@@ -223,6 +307,7 @@ fn tools(s: &State, t: &Theme) -> El {
                 .h(34.0).px(8.0).gap(7.0).items_center().cut(if used || open { t.accent.alpha(0.18) } else { t.bar.alpha(0.0) }, if used || open { t.accent } else { t.bar.alpha(0.0) }).hot(t).focus_ring(2.0, 0.0, t.focus)
                 .child(sprites::sprite("woods", 16.0, t.scale)).child(text("Elements").font(t.body).color(t.text))
                 .on_press(|s: &mut State| s.toggle_menu("board-elements")))
+            .child(tool_button(t, "menu:board-relief", "Relief: heights shown by colours, contour lines and shade, as on a physical map", icons::CONTOURS, s.desk.tool.relief()).role("button").expanded(s.menu.as_deref() == Some("board-relief")).on_press(|s: &mut State| s.toggle_menu("board-relief")))
             .child(tool_button(t, "board-path", "Path: joins the picked thing to another. Press Path, then the other thing; the same again removes the path.", icons::PATH, s.board_link.is_some()).role("button")
                 .focusable(on).disabled(!on).opacity(if on { 1.0 } else { 0.4 }).on_press(|s: &mut State| s.board_path()));
     }
@@ -272,7 +357,7 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
     let seg = |key: String, name: &str, help: &str, on: bool| segment(t, &key, name, on).px(9.0).help(help.to_string());
     let mut first = line();
     // A way and a piece of land have colours of their own.
-    let plain = s.desk.tool.way().is_none() && s.desk.tool.land().is_none();
+    let plain = s.desk.tool.way().is_none() && s.desk.tool.land().is_none() && !s.desk.tool.relief();
     if (drawing && plain) || !texts.is_empty() || !places.is_empty() {
         let mut colors = row().key("board-colors").role("radiogroup").label("Colour").items_center();
         for n in 0..board::COLORS {
@@ -284,7 +369,7 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
     if drawing && s.desk.tool.shape().is_none() && s.desk.tool.land().is_none() {
         let mut widths = segments(t, "Width of the line").key("board-widths");
         for (n, (name, _)) in board::WIDTHS.iter().enumerate() {
-            widths = widths.child(seg(format!("board-width:{name}"), name, "The width of what is drawn next", s.desk.width.0 == n).on_press(move |s: &mut State| s.desk.width = board::Width(n)));
+            widths = widths.child(seg(format!("board-width:{name}"), name, if s.desk.tool.relief() { "The size of the brush" } else { "The width of what is drawn next" }, s.desk.width.0 == n).on_press(move |s: &mut State| s.desk.width = board::Width(n)));
         }
         first = first.child(widths);
     }
@@ -294,6 +379,20 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         first = first.child(segments(t, "How the way is drawn").key("board-ways-by")
             .child(seg("board-by:hand".to_string(), by_hand, "Draw it in one go, with the button held", !line).on_press(|s: &mut State| s.set_board_line(false)))
             .child(seg("board-by:points".to_string(), "Line", "Press from point to point; the way runs straight between them", line).on_press(|s: &mut State| s.set_board_line(true))));
+    }
+    if s.desk.tool.relief() {
+        let strong = s.desk.strong;
+        first = first.child(segments(t, "How hard the brush presses").key("board-press")
+            .child(seg("board-press:soft".to_string(), "Soft", "A little at every pass", !strong).on_press(|s: &mut State| s.desk.strong = false))
+            .child(seg("board-press:strong".to_string(), "Strong", "Much at every pass", strong).on_press(|s: &mut State| s.desk.strong = true)));
+        let now = s.desk.relief.as_ref().map_or(10, |r| r.metres);
+        let mut steps = segments(t, "Metres between two contour lines").key("board-metres");
+        for metres in relief::METRES {
+            steps = steps.child(seg(format!("board-metres:{metres}"), &metres.to_string(), "Metres between two contour lines; the land stays as it is drawn", now == metres).on_press(move |s: &mut State| s.relief_metres(metres)));
+        }
+        if s.desk.relief.is_some() {
+            first = first.child(el().px(4.0).child(caption(t, "Line every, m", t.muted))).child(steps);
+        }
     }
     if drawing && !plain {
         let about = match &s.desk.run {
@@ -461,9 +560,12 @@ pub fn panel(s: &State, t: &Theme, scale: f32) -> El {
         })
         .child(el().size(BOARD_SIZE.0 * z + 2.0 * MARGIN.0, BOARD_SIZE.1 * z + MARGIN.1 + MARGIN.2)
             .child(canvas(s, t, scale, &open.title).pin(Some(MARGIN.0), Some(MARGIN.1), None, None).origin(0.0, 0.0).scale(z)))
-        .scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal());
+        .scroll_bars_xy_styled(bars(t, true), bars(t, true).horizontal())
+        // The wheel held down moves the board, whatever tool is in hand and whatever lies there.
+        .pointer_buttons([PointerButton::Middle])
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| if tx.button() == PointerButton::Middle { pan(s, d, tx) });
     // The hand takes the whole window of the canvas, whatever lies under it.
-    let pan = (s.desk.tool == Tool::Pan).then(|| el().key("board-pan").label(Tool::Pan.about()).pin(Some(0.0), Some(0.0), Some(12.0), Some(12.0)).cursor(if s.desk.dragged { Cursor::Grabbing } else { Cursor::Grab })
+    let hold = (s.desk.tool == Tool::Pan || s.desk.panning).then(|| el().key("board-pan").label(Tool::Pan.about()).pin(Some(0.0), Some(0.0), Some(12.0), Some(12.0)).cursor(if s.desk.dragged { Cursor::Grabbing } else { Cursor::Grab })
         .on_wheel(|s: &mut State, e: WheelEvent, tx| {
             if e.mods.cmd || e.mods.ctrl {
                 s.board_zoom(s.desk.zoom.0 * (e.dy / 200.0).exp(), Some([e.x, e.y]), tx);
@@ -473,11 +575,8 @@ pub fn panel(s: &State, t: &Theme, scale: f32) -> El {
             }
             true
         })
-        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => (s.desk.pan_from, s.desk.dragged) = (s.desk.seen.get().0, true),
-            Phase::Move => tx.scroll_to_instant("board-scroll", s.desk.pan_from[0] - d.dx, s.desk.pan_from[1] - d.dy),
-            Phase::Up => s.desk.dragged = false,
-        }));
+        .pointer_buttons([PointerButton::Middle])
+        .on_drag(pan));
     // A narrow window gives the bar of the picked things a row of its own, over the scale.
     let narrow = room < 900.0;
     let bar = context(s, t, if narrow { room } else { room - 240.0 });
@@ -487,14 +586,27 @@ pub fn panel(s: &State, t: &Theme, scale: f32) -> El {
     } else {
         row().justify_between().items_end().child(col().gap(8.0).items_start().min_w(0.0).children(places).children(bar)).child(zoom(s, t))
     };
+    let legend = s.desk.relief.as_ref().filter(|r| map(s) && r.show & relief::SCALE != 0 && r.show & relief::COLOURS != 0).map(|r| scale_of_heights(t, r).pin(None, Some(62.0), Some(20.0), None));
     let armed = s.board_armed.then(|| row().key("board-delete-sure").role("alertdialog").label("Delete this board?").padding(8.0).pl(14.0).gap(10.0).items_center().cut(t.bar, t.danger)
         .child(text("Delete this board with everything on it? Pictures stay in the project.").font(t.body).color(t.text))
         .child(danger_button(t, "board-delete", "Delete", false).on_press(|s: &mut State| s.delete_board()))
         .child(button(t, "board-delete-not", "Keep", false, false).on_press(|s: &mut State| s.board_armed = false)));
-    frame(col().w_full().grow(1.0).min_h(0.0).child(scroll).children(pan)
+    frame(col().w_full().grow(1.0).min_h(0.0).child(scroll).children(hold).children(legend)
         .child(row().pin(Some(10.0), Some(10.0), Some(20.0), None).justify_between().items_start().child(tools(s, t)).child(steps(s, t)))
         .children(armed.map(|bar| row().pin(Some(10.0), Some(62.0), Some(20.0), None).justify_center().child(bar)))
         .child(foot.pin(Some(10.0), None, Some(20.0), Some(20.0))))
+}
+
+/// A drag of the board itself under the window.
+fn pan(s: &mut State, d: &mut Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            s.desk.pan_from = s.desk.seen.get().0;
+            (s.desk.dragged, s.desk.panning) = (true, tx.button() == PointerButton::Middle);
+        }
+        Phase::Move => tx.scroll_to_instant("board-scroll", s.desk.pan_from[0] - d.dx, s.desk.pan_from[1] - d.dy),
+        Phase::Up => (s.desk.dragged, s.desk.panning) = (false, false),
+    }
 }
 
 /// The grid of the canvas: a dot at every fourth step of the docking grid.
@@ -596,7 +708,7 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
     let (writes, shape, area, slip) = (board::holds_text(&item.kind), item.kind == "shape", item.kind == "container", item.kind == "note");
     let yellow = slip && item.color == 0 && item.look == 0;
     let filled = writes && !area && item.look == 0 && (shape || slip || item.color > 0);
-    let own = if filled { color_of(t, item.color) } else { line_of(t, item.color) };
+    let own = if filled { color_of(t, item.color) } else if item.color == 0 && s.relief_light() { fixed(NOTE.1) } else { line_of(t, item.color) };
     let ink = match item.ink {
         n if n > board::COLORS => t.paper,
         n if n > 0 => if filled { color_of(t, n - 1) } else { line_of(t, n - 1) },
@@ -831,7 +943,17 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     });
     let laid = desk.lines.iter().filter(|l| WAYS.contains(&l.kind.as_str())).map(|l| (l.kind.as_str(), l.width as f32, l.points.clone())).chain(drawing).collect::<Vec<_>>();
     let sheet = |key: &str, shape: Shape| el().key(key.to_string()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(shape).a11y_hidden();
+    // The colours of the heights lie under everything. Without them the lines go over the
+    // picture that is the ground of the map.
+    let (under, over) = match &desk.relief {
+        Some(r) if map(s) && s.relief_light() => (Some(land(s, t, r)), None),
+        Some(r) if map(s) => (None, Some(land(s, t, r))),
+        _ => (None, None),
+    };
+    let grid = (under.is_some() && s.settings.board_grid).then(|| sheet("board-dots", dots(t)).opacity(0.5));
+    canvas = canvas.children(under).children(grid);
     canvas = canvas.children(order[..back].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))))
+        .children(over)
         .child(sheet("board-banks", banks(&laid)))
         .children(order[back..ground].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
     canvas = canvas.child(el().key("board-ways").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(ways(laid)).a11y_hidden());
@@ -879,7 +1001,7 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
         drawn = shape;
     };
     for line in desk.lines.iter().filter(|l| !WAYS.contains(&l.kind.as_str())) {
-        draw(&line.kind, &s.board_route(line), line.width as f32, line_of(t, line.color));
+        draw(&line.kind, &s.board_route(line), line.width as f32, if line.color == 0 && s.relief_light() { fixed(NOTE.1) } else { line_of(t, line.color) });
     }
     if let Some(Hand::Draw(points)) = &desk.hand
         && points.len() > 1 && desk.tool.way().is_none()
@@ -908,6 +1030,12 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
             marks = marks.rect([p[0] - half - thick / 2.0, p[1] - half - thick / 2.0, half * 2.0 + thick, half * 2.0 + thick], on_accent(t)).rect([p[0] - half, p[1] - half, half * 2.0, half * 2.0], t.accent_hi);
         }
     }
+    // What a brush of the relief reaches.
+    if let (true, Some([x, y])) = (desk.tool.relief(), desk.brush_at) {
+        let r = relief::RADIUS[desk.width.0];
+        let ring = board::outline("ellipse", [x - r, y - r, 2.0 * r, 2.0 * r]);
+        marks = marks.stroke_with(ring.clone(), true, thick * 2.0, LineCap::Butt, fixed("#2B2440")).stroke_with(ring, true, thick, LineCap::Butt, t.accent_hi);
+    }
     for [x, y, w, h] in picks.iter().filter_map(|id| s.board_item(*id)).map(|i| s.board_rect(i)) {
         let (x, y, w, h) = (x - thick, y - thick, w + 2.0 * thick, h + 2.0 * thick);
         marks = marks.rect([x, y, w, thick], t.accent).rect([x, y + h - thick, w, thick], t.accent).rect([x, y, thick, h], t.accent).rect([x + w - thick, y, thick, h], t.accent);
@@ -920,7 +1048,7 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     }
     if !matches!(desk.tool, Tool::Move | Tool::Pan) {
         return canvas.child(el().key("board-sheet").label(desk.tool.about()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).cursor(Cursor::Crosshair).on_drag(hand)
-            .on_pointer_move_local(|s: &mut State, p, tx| s.board_run_aim([p.x, p.y], tx.mods().shift)));
+            .on_pointer_move_local(|s: &mut State, p, tx| if s.desk.tool.relief() { s.desk.brush_at = Some([p.x, p.y]) } else { s.board_run_aim([p.x, p.y], tx.mods().shift) }));
     }
     let ([id], Some(item)) = (&picks[..], s.board_pick.and_then(|id| s.board_item(id)).filter(|i| !i.locked && !board::is_mark(&i.kind))) else { return canvas };
     // The sides and corners that resize the one picked thing. A picture keeps its shape, so it

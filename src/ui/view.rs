@@ -610,6 +610,7 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
         "board-put" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::add_menu(s, t)),
         "board-more" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::more_menu(s, t)),
         "board-shapes" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::shapes_menu(s, t)),
+        "board-relief" if s.board.is_some() && s.tab == Tab::Maps => Some(super::boards::relief_menu(s, t)),
         "board-elements" if s.board.is_some() && s.tab == Tab::Maps => Some(super::boards::elements_menu(s, t)),
         "board-arrange" if s.board_pick.is_some() && s.tab.canvas().is_some() => Some(super::boards::arrange_menu(s, t)),
         "block-status" if s.block_draft.is_some() => Some(super::record::status_menu(s, t)),

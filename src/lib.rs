@@ -12,6 +12,7 @@ pub mod bench;
 pub mod blender;
 pub mod board;
 pub mod chat;
+pub mod relief;
 pub mod context;
 pub mod craft;
 pub mod dialogue;
@@ -259,6 +260,24 @@ fn relief_scene(s: &mut State) {
     s.board_run_aim([700.0, 560.0], false);
 }
 
+/// A world map with heights, a few places and a trail. `CEDARHUB_ZOOM` sets its scale.
+fn heights_scene(s: &mut State, ready: relief::Ready) {
+    s.set_tab(app::Tab::Maps);
+    s.board_new = rune::TextEdit::new("Heights");
+    s.add_board();
+    s.relief_start(ready);
+    s.set_board_tool(board::Tool::Trail);
+    s.board_hand_down([300.0, 420.0], false);
+    for p in [[420.0, 380.0], [560.0, 420.0], [700.0, 360.0]] {
+        s.board_hand_move(p);
+    }
+    s.board_drop(false);
+    s.set_board_tool(board::Tool::Move);
+    if let Some(zoom) = std::env::var("CEDARHUB_ZOOM").ok().and_then(|z| z.parse().ok()) {
+        s.desk.zoom = board::Zoom(zoom);
+    }
+}
+
 /// The chat after an answer about a character, with the next message typed. Nothing is sent.
 fn chat_scene(s: &mut State, typed: &str) {
     records_scene(s, app::Tab::Blocks);
@@ -491,6 +510,29 @@ pub fn build() -> App<State> {
                 s.set_tab(app::Tab::Inbox);
             }),
             ("relief", relief_scene),
+            ("heights", |s| heights_scene(s, relief::Ready::Island)),
+            ("heights-valley", |s| heights_scene(s, relief::Ready::Valley)),
+            ("heights-mountains", |s| heights_scene(s, relief::Ready::Mountains)),
+            ("heights-lines", |s| {
+                heights_scene(s, relief::Ready::Mountains);
+                s.relief_show(relief::COLOURS);
+            }),
+            ("heights-brush", |s| {
+                heights_scene(s, relief::Ready::Plain);
+                s.set_board_tool(board::Tool::Raise);
+                s.desk.strong = true;
+                for (from, to) in [([260.0, 180.0], [620.0, 260.0]), ([300.0, 240.0], [560.0, 260.0]), ([420.0, 220.0], [440.0, 240.0]), ([400.0, 220.0], [430.0, 210.0])] {
+                    for _ in 0..4 {
+                        s.board_hand_down(from, false);
+                        s.board_hand_move(to);
+                        s.board_drop(false);
+                    }
+                }
+            }),
+            ("heights-menu", |s| {
+                heights_scene(s, relief::Ready::Island);
+                s.toggle_menu("board-relief");
+            }),
             ("relief-menu", |s| {
                 relief_scene(s);
                 s.board_run_drop();

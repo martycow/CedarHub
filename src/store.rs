@@ -14,12 +14,13 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::relief::Relief;
 use crate::workspace::Root;
 
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +69,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 15] = ["
+const MIGRATIONS: [&str; 16] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -368,6 +369,15 @@ CREATE TABLE music_cue (
     target   TEXT PRIMARY KEY,
     music_id INTEGER NOT NULL REFERENCES music(id) ON DELETE CASCADE,
     state    INTEGER NOT NULL
+);
+", "
+-- Version 17: the relief of a world map: a height for every cell of a grid (16 bits each, the
+-- low byte first), what a contour step stands for in metres, and what of it is shown.
+CREATE TABLE board_relief (
+    board_id TEXT PRIMARY KEY REFERENCES board (id) ON DELETE CASCADE,
+    heights  BLOB NOT NULL,
+    metres   INTEGER NOT NULL,
+    show     INTEGER NOT NULL
 );
 "];
 
@@ -837,6 +847,15 @@ fn one_of(value: &str, allowed: &[(&str, &str)]) -> Result<()> {
 
 pub struct Store {
     pub(crate) conn: Connection,
+}
+
+/// Writes the heights of a world map, or takes them off.
+fn write_relief(conn: &Connection, board: &str, relief: Option<&Relief>) -> Result<()> {
+    match relief {
+        Some(r) => conn.execute("INSERT OR REPLACE INTO board_relief (board_id, heights, metres, show) VALUES (?1, ?2, ?3, ?4)", params![board, r.bytes(), r.metres, r.show])?,
+        None => conn.execute("DELETE FROM board_relief WHERE board_id = ?1", params![board])?,
+    };
+    Ok(())
 }
 
 impl Store {
@@ -1677,8 +1696,9 @@ impl Store {
 
     /// Puts a board back to what it held before: exactly these things, lines and paths, under
     /// the ids they had.
-    pub fn restore_board(&self, board: &str, items: &[BoardItem], lines: &[BoardLine], edges: &[BoardEdge]) -> Result<()> {
+    pub fn restore_board(&self, board: &str, items: &[BoardItem], lines: &[BoardLine], edges: &[BoardEdge], relief: Option<&Relief>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        write_relief(&tx, board, relief)?;
         // The lines and paths of the things go with them.
         tx.execute("DELETE FROM board_line WHERE board_id = ?1", params![board])?;
         tx.execute("DELETE FROM board_item WHERE board_id = ?1", params![board])?;
@@ -1693,6 +1713,16 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The heights of a world map, when it has any.
+    pub fn board_relief(&self, board: &str) -> Result<Option<Relief>> {
+        let row = self.conn.query_row("SELECT heights, metres, show FROM board_relief WHERE board_id = ?1", params![board], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        Ok(row.and_then(|(heights, metres, show)| Relief::from_bytes(&heights, metres, show)))
+    }
+
+    pub fn save_board_relief(&self, board: &str, relief: Option<&Relief>) -> Result<()> {
+        write_relief(&self.conn, board, relief)
     }
 
     /// What is drawn on a board, oldest first.

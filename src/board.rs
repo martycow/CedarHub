@@ -9,6 +9,7 @@ use std::rc::Rc;
 use rune::{Image, TextEdit, Tx};
 
 use crate::app::{BOARD_GRID, BOARD_ITEM, BOARD_SIZE, State};
+use crate::relief::{Drawn, Relief};
 use crate::store::{BoardEdge, BoardItem, BoardLine, MAX_BOARD_TEXT, MAX_LINE_POINTS};
 use crate::workspace::MAX_IMAGE_BYTES;
 
@@ -71,10 +72,15 @@ pub enum Tool {
     Lake,
     Hills,
     Mountains,
+    // The heights of the map (see `relief`).
+    Raise,
+    Lower,
+    Smooth,
+    Level,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 22] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond, Tool::Road, Tool::Sidewalk, Tool::Trail, Tool::Bridge, Tool::River, Tool::Stream, Tool::Cliff, Tool::Forest, Tool::Waterfall, Tool::Lake, Tool::Hills, Tool::Mountains];
+    pub const ALL: [Tool; 26] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond, Tool::Road, Tool::Sidewalk, Tool::Trail, Tool::Bridge, Tool::River, Tool::Stream, Tool::Cliff, Tool::Forest, Tool::Waterfall, Tool::Lake, Tool::Hills, Tool::Mountains, Tool::Raise, Tool::Lower, Tool::Smooth, Tool::Level];
 
     /// The shape the tool puts on the board, as it is stored.
     pub fn shape(self) -> Option<&'static str> {
@@ -113,6 +119,11 @@ impl Tool {
         }
     }
 
+    /// Whether the tool shapes the heights of a world map.
+    pub fn relief(self) -> bool {
+        matches!(self, Tool::Raise | Tool::Lower | Tool::Smooth | Tool::Level)
+    }
+
     /// Whether the tool draws along the hand; the others go from one point to another.
     fn by_hand(self) -> bool {
         matches!(self, Tool::Brush | Tool::Road | Tool::Sidewalk | Tool::Trail | Tool::River | Tool::Stream | Tool::Cliff)
@@ -142,6 +153,10 @@ impl Tool {
             Tool::Lake => "Lake",
             Tool::Hills => "Hills",
             Tool::Mountains => "Mountains",
+            Tool::Raise => "Raise",
+            Tool::Lower => "Lower",
+            Tool::Smooth => "Smooth",
+            Tool::Level => "Level",
         }
     }
 
@@ -166,6 +181,10 @@ impl Tool {
             Tool::Cliff => "Cliff: draw it by hand; the ground falls to the right of the way you draw",
             Tool::Hills => "Hills: drag from corner to corner, or press for the usual size",
             Tool::Mountains => "Mountains: drag from corner to corner, or press for the usual size",
+            Tool::Raise => "Raise the ground under the brush; every pass makes it higher",
+            Tool::Lower => "Lower the ground under the brush; below zero there is sea",
+            Tool::Smooth => "Smooth the slopes under the brush",
+            Tool::Level => "Bring the ground to the height where the drag begins",
             Tool::Forest => "Woodland: drag from corner to corner, or press for the usual size",
             Tool::Waterfall => "Waterfall: drag from corner to corner, or press for the usual size",
             Tool::Lake => "Lake: drag from corner to corner, or press for the usual size; a river that ends on it flows into it",
@@ -184,6 +203,8 @@ pub enum Hand {
     Pick([f32; 2], [f32; 2], BTreeSet<i64>),
     /// A brush stroke, or the two ends of a line or an arrow.
     Draw(Vec<[f32; 2]>),
+    /// A brush on the relief: where it touched last, and the height it began at.
+    Shape { last: [f32; 2], level: f32 },
     Erase,
 }
 
@@ -226,6 +247,7 @@ pub struct Snap {
     items: Vec<BoardItem>,
     lines: Vec<BoardLine>,
     edges: Vec<BoardEdge>,
+    relief: Option<Rc<Relief>>,
 }
 
 /// The steps that can be undone on the open board.
@@ -255,6 +277,16 @@ pub struct Desk {
     pub width: Width,
     pub hand: Option<Hand>,
     pub run: Option<Run>,
+    /// The heights of a world map, what is drawn of them, and which landscape came last.
+    pub relief: Option<Rc<Relief>>,
+    pub drawn: Drawn,
+    pub relief_seed: u32,
+    /// The brushes of the relief press hard.
+    pub strong: bool,
+    /// Where the pointer is while such a brush is in hand.
+    pub brush_at: Option<[f32; 2]>,
+    /// The middle button moves the board.
+    pub panning: bool,
     /// The press in work became a drag, so its release is not a press.
     pub dragged: bool,
     /// The lines a drag docks to, while it does: an x and a y of the canvas.
@@ -579,7 +611,7 @@ impl State {
     /// Notes what the board holds after it was read: a change since the last reading is one
     /// step of Undo. Typing a text and one sweep of the eraser are a step each, when they end.
     pub(crate) fn board_remember(&mut self) {
-        let now = Snap { items: self.board_items.clone(), lines: self.desk.lines.clone(), edges: self.board_edges.clone() };
+        let now = Snap { items: self.board_items.clone(), lines: self.desk.lines.clone(), edges: self.board_edges.clone(), relief: self.desk.relief.clone() };
         let outside = std::mem::take(&mut self.desk.history.outside);
         let history = &mut self.desk.history;
         if history.board != self.board {
@@ -587,7 +619,7 @@ impl State {
         }
         if history.board != self.board || (outside && history.now != now) {
             *history = History { board: self.board.clone(), now, ..Default::default() };
-        } else if self.desk.text.is_none() && !matches!(self.desk.hand, Some(Hand::Erase)) && history.now != now {
+        } else if self.desk.text.is_none() && !matches!(self.desk.hand, Some(Hand::Erase | Hand::Shape { .. })) && history.now != now {
             history.back.push(std::mem::replace(&mut history.now, now));
             if history.back.len() > STEPS {
                 history.back.remove(0);
@@ -620,7 +652,7 @@ impl State {
         let (from, onto) = if forward { (&mut history.forward, &mut history.back) } else { (&mut history.back, &mut history.forward) };
         let Some(snap) = from.pop() else { return };
         onto.push(std::mem::replace(&mut history.now, snap.clone()));
-        if self.db(|store| store.restore_board(&board, &snap.items, &snap.lines, &snap.edges)).is_none() {
+        if self.db(|store| store.restore_board(&board, &snap.items, &snap.lines, &snap.edges, snap.relief.as_deref())).is_none() {
             // Not written: the board is as it was, and what it holds is the truth.
             self.desk.history = History::default();
         }
@@ -1064,6 +1096,9 @@ impl State {
     pub fn board_fit(&mut self, tx: &mut Tx) {
         let mut boxes: Vec<Rect> = self.board_items.iter().map(|i| self.board_rect(i)).collect();
         boxes.extend(self.desk.lines.iter().flat_map(|l| self.board_route(l)).map(|p| [p[0], p[1], 0.0, 0.0]));
+        if self.desk.relief.is_some() {
+            boxes.push([0.0, 0.0, BOARD_SIZE.0, BOARD_SIZE.1]);
+        }
         let (_, window) = self.desk.seen.get();
         if boxes.is_empty() || window[0] < 1.0 {
             self.desk.zoom = Zoom(1.0);
@@ -1095,6 +1130,7 @@ impl State {
             Hand::Move(from) => self.board_store(&from.iter().map(|f| f.0).collect::<Vec<_>>()),
             Hand::Size(id, ..) => self.board_store(&[id]),
             Hand::Draw(points) => self.board_keep(points),
+            Hand::Shape { .. } => self.relief_up(),
             Hand::Pick(..) => {}
         }
     }
@@ -1159,6 +1195,10 @@ impl State {
             self.board_pick_only(None);
             return self.board_run_down(p, more);
         }
+        if self.desk.tool.relief() {
+            self.board_pick_only(None);
+            return self.relief_down(p);
+        }
         self.desk.hand = Some(match self.desk.tool {
             Tool::Move => {
                 let before = if more { self.board_picks().into_iter().collect() } else { BTreeSet::new() };
@@ -1212,6 +1252,7 @@ impl State {
                 points.push(p);
             }
             Some(Hand::Erase) => self.board_erase(p),
+            Some(Hand::Shape { .. }) => self.relief_move(p),
             _ => {}
         }
     }
@@ -1390,6 +1431,11 @@ impl State {
     pub fn set_board_tool(&mut self, tool: Tool) {
         self.board_run_done();
         self.board_text_done();
+        if matches!(self.desk.hand, Some(Hand::Shape { .. })) {
+            self.desk.hand = None;
+            self.relief_up();
+        }
+        self.desk.brush_at = None;
         (self.desk.tool, self.desk.hand, self.board_link) = (tool, None, None);
     }
 

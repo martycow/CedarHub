@@ -51,6 +51,8 @@ impl Fixture {
             "board-arrange"
         } else if starts(&["board-names", "board-grid", "board-rename", "board-delete"]) {
             "board-more"
+        } else if starts(&["board-relief:"]) {
+            "board-relief"
         } else if starts(&["board-element:"]) {
             "board-elements"
         } else if starts(&["board-tool:"]) {
@@ -7226,4 +7228,71 @@ fn the_chat_knows_the_project_and_shows_what_it_was_told() {
     f.settle("the fifth reply", |s| !s.chat_waiting);
     assert!(!last().contains("SECRET"));
     assert_eq!(f.error(), None);
+}
+
+#[test]
+fn a_map_has_heights_and_the_wheel_button_moves_it() {
+    use cedarhub::relief::{self, PLAIN, Relief};
+    use rune::PointerButton;
+    let mut f = fixture();
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("Valley");
+    f.key(Key::Enter);
+    let at = |f: &Fixture, p: (f32, f32)| { let c = f.rt.presented("board-canvas").unwrap().0; (c[0] + p.0, c[1] + p.1) };
+    let drag = |f: &mut Fixture, from: (f32, f32), to: (f32, f32), button: PointerButton| {
+        let (a, b) = (at(f, from), at(f, to));
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.frame(0.0);
+        f.rt.button_down(a.0, a.1, button);
+        f.rt.pointer_move((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        f.rt.pointer_move(b.0, b.1);
+        f.rt.frame(0.0);
+        f.rt.button_up(b.0, b.1, button);
+        f.rt.frame(0.0);
+        f.rt.frame(0.0);
+    };
+    let height = |f: &Fixture, p: [f32; 2]| f.rt.state.desk.relief.as_ref().map(|r| r.at(p));
+    let kept = |f: &Fixture| -> Option<Relief> { f.db().board_relief(f.rt.state.board.as_ref().unwrap()).unwrap() };
+
+    // The wheel held down moves the map and nothing else, with the brush in hand too.
+    let before = at(&f, (0.0, 0.0));
+    drag(&mut f, (500.0, 400.0), (380.0, 330.0), PointerButton::Middle);
+    let after = at(&f, (0.0, 0.0));
+    assert_eq!((after.0 - before.0, after.1 - before.1), (-120.0, -70.0));
+    f.click("board-relief:Raise");
+    drag(&mut f, (500.0, 400.0), (620.0, 470.0), PointerButton::Middle);
+    assert_eq!(at(&f, (0.0, 0.0)), before);
+    assert!(!f.rt.state.desk.panning && f.rt.state.desk.relief.is_none() && f.rt.state.board_items.is_empty());
+
+    // The first sweep of a brush makes the land; a sweep is one step of Undo.
+    f.click("board-press:strong");
+    drag(&mut f, (300.0, 250.0), (500.0, 250.0), PointerButton::Primary);
+    let once = height(&f, [400.0, 250.0]).unwrap();
+    assert!(once > PLAIN + 0.5 && height(&f, [1500.0, 1500.0]) == Some(PLAIN));
+    assert_eq!(kept(&f).as_ref(), f.rt.state.desk.relief.as_deref());
+    drag(&mut f, (300.0, 250.0), (500.0, 250.0), PointerButton::Primary);
+    assert!(height(&f, [400.0, 250.0]).unwrap() > once);
+    f.click("board-undo");
+    assert_eq!(height(&f, [400.0, 250.0]), Some(once));
+    assert_eq!(kept(&f).unwrap().at([400.0, 250.0]), once);
+
+    // What a line stands for changes the numbers, not the land.
+    f.click("board-metres:50");
+    assert!(kept(&f).unwrap().metres == 50 && height(&f, [400.0, 250.0]) == Some(once));
+    f.click("board-relief:Colours by height");
+    assert!(kept(&f).unwrap().show & relief::COLOURS == 0 && !f.rt.state.relief_light());
+
+    // A whole landscape keeps these choices, shows all of itself, and goes with Undo.
+    f.click("board-relief:Island");
+    let island = kept(&f).unwrap();
+    assert!(island.metres == 50 && island.show & relief::COLOURS == 0 && island.at([0.0, 0.0]) < 0.0 && f.rt.state.desk.zoom.0 < 0.5);
+    f.click("board-relief:remove");
+    assert!(kept(&f).is_none() && f.rt.state.desk.relief.is_none());
+    f.click("board-undo");
+    assert_eq!(kept(&f), Some(island));
+
+    // A moodboard has none.
+    f.click("tab:Boards");
+    assert!(f.rt.state.desk.relief.is_none());
 }
