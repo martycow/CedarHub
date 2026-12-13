@@ -44,6 +44,8 @@ pub mod gitlog;
 pub mod media;
 pub mod model;
 pub mod music;
+pub mod newtask;
+pub mod resources;
 pub mod paths;
 pub mod numbers;
 pub mod pixels;
@@ -216,6 +218,53 @@ fn records_scene(s: &mut State, tab: app::Tab) {
     if let Some((kind, id)) = first {
         s.open_record(kind, &id);
     }
+}
+
+/// A world map of ways, land and marks with the resources they name.
+fn elements_scene(s: &mut State) {
+    use board::Tool;
+    s.set_tab(app::Tab::Maps);
+    if s.resources().is_empty() {
+        s.board_new = rune::TextEdit::new("Harbour");
+        s.add_board();
+        let draw = |s: &mut State, tool: Tool, points: &[[f32; 2]]| {
+            s.set_board_tool(tool);
+            s.board_hand_down(points[0], false);
+            for p in &points[1..] {
+                s.board_hand_move(*p);
+            }
+            s.board_drop(false);
+        };
+        draw(s, Tool::Forest, &[[660.0, 22.0], [1254.0, 396.0]]);
+        draw(s, Tool::Waterfall, &[[396.0, 22.0], [550.0, 242.0]]);
+        draw(s, Tool::Road, &[[0.0, 440.0], [200.0, 430.0], [360.0, 330.0], [620.0, 330.0], [720.0, 480.0], [1100.0, 500.0], [1290.0, 470.0]]);
+        draw(s, Tool::Sidewalk, &[[0.0, 490.0], [220.0, 482.0], [380.0, 382.0], [600.0, 382.0], [690.0, 530.0], [1290.0, 530.0]]);
+        draw(s, Tool::Trail, &[[860.0, 480.0], [840.0, 400.0], [930.0, 300.0], [900.0, 200.0], [1040.0, 130.0], [1180.0, 110.0]]);
+        draw(s, Tool::Bridge, &[[380.0, 288.0], [590.0, 288.0]]);
+        s.set_board_tool(Tool::Move);
+        for (kind, name, x, y) in [("save", "Old pier", 60.0, 310.0), ("npc", "Harbour master", 190.0, 286.0), ("resource", "Lamp oil", 1100.0, 60.0), ("resource", "Driftwood", 600.0, 190.0), ("resource", "Lamp oil", 1000.0, 380.0), ("resource", "Copper wire", 240.0, 150.0)] {
+            s.board_add_mark(kind);
+            if let Some((_, text)) = &mut s.desk.text {
+                *text = rune::TextEdit::new(name);
+            }
+            s.board_text_done();
+            if let Some(id) = s.board_pick {
+                s.board_move(id, x, y);
+                // A picture has only its first frame: the height is told, not measured.
+                s.desk.heights.insert(id, 71.0);
+            }
+        }
+        for (name, kind, about) in [("Lamp oil", "Fuel", "Burns in the lamp for three minutes."), ("Driftwood", "Material", "Washed up after every storm. Mends stairs and doors."), ("Copper wire", "Material", "Mends the relay tower.")] {
+            if let Some(id) = s.resources().iter().find(|b| b.title == name).map(|b| b.id.clone()) {
+                s.open_record(store::Kind::Block, &id);
+                if let Some(draft) = s.block_draft.as_mut() {
+                    draft.body = rune::TextEdit::new(format!("Type: {kind}\n\n## What it is\n\n{about}\n"));
+                }
+                s.save_record(store::Kind::Block);
+            }
+        }
+    }
+    s.set_tab(app::Tab::Maps);
 }
 
 /// Commits for the pictures of the dev log. Compiled in every build, like the scenes that
@@ -814,6 +863,27 @@ pub fn build() -> App<State> {
                         s.board_pick_path((*a.min(b), *a.max(b)));
                     }
                 }
+            }),
+            // A world map of ways, land and marks, and the resources they name (written into
+            // `<folder>` when it has no resources).
+            ("elements", |s| elements_scene(s)),
+            ("resources", |s| {
+                elements_scene(s);
+                s.set_tab(app::Tab::Resources);
+            }),
+            ("new-task", |s| {
+                s.set_tab(app::Tab::Tasks);
+                s.ask_new_task(Some("doing"), None);
+                s.new_task.title = rune::TextEdit::new("Lamp goes out when the oil is gone");
+                s.new_task.notes = rune::TextEdit::new("The flame gets smaller over the last **ten** seconds.");
+                s.new_task.due = rune::TextEdit::new("2026-12-18");
+                s.new_task.priority = 2;
+                s.new_task_tag("gameplay");
+            }),
+            ("new-task-calendar", |s| {
+                s.set_tab(app::Tab::Tasks);
+                s.ask_new_task(None, None);
+                s.open_calendar();
             }),
             ("duck", |s| {
                 s.set_tab(app::Tab::Tasks);

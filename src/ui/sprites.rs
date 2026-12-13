@@ -302,6 +302,107 @@ pub fn treeline(w: f32, far: u32, near: u32) -> El {
     shown(&pixels, gw as f32 * 2.0, gh as f32 * 2.0)
 }
 
+/// A wood seen from above and a little from the south, `w` x `h` pixels, with a ragged edge.
+fn wood(w: i32, h: i32) -> Pixels {
+    let (mut c, mut dice) = (Canvas::new(w, h), Dice(0x5EED));
+    // The floor, with an edge that goes in and out.
+    let edge: Vec<i32> = (0..(w + h) * 2).scan(3, |at, _| { *at = (*at + dice.upto(3) - 1).clamp(0, 6); Some(*at) }).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let near = [(y, edge[x as usize]), (h - 1 - y, edge[(w + x) as usize]), (x, edge[y as usize]), (w - 1 - x, edge[(h + y) as usize])];
+            if near.iter().all(|(d, e)| d >= e) {
+                c.dot(x, y, match dice.upto(14) { 0 => 0x3F7A58, 1 => 0x27503F, _ => 0x2F6149 });
+            }
+        }
+    }
+    // Trees from the far row to the near one, every other row moved by half a step.
+    let (mut foot, mut row) = (26, 0);
+    while foot < h - 1 {
+        let mut x = 11 + (row % 2) * 9;
+        while x < w - 9 {
+            let (tall, at) = (19 + dice.upto(7), x + dice.upto(7) - 3);
+            if dice.upto(7) > 0 {
+                let light = if dice.upto(3) == 0 { 0x6FBF8A } else { 0x4FA37C };
+                c.pine(at, (foot + dice.upto(5)).min(h - 2), tall, 0x183A30, light, &mut dice);
+            }
+            x += 18;
+        }
+        foot += 14;
+        row += 1;
+    }
+    c.pixels()
+}
+
+/// A waterfall, `w` x `h` pixels: rock at both sides, the water between, foam at its foot.
+fn fall(w: i32, h: i32) -> Pixels {
+    let (mut c, mut dice) = (Canvas::new(w, h), Dice(0xFA11));
+    let (bank, pool) = ((w / 5).clamp(3, 18), (h / 5).clamp(5, 22));
+    let foot = h - pool;
+    for y in 0..foot {
+        for x in 0..w {
+            let side = x.min(w - 1 - x);
+            if side < bank {
+                // Blocks of rock, lit from the left.
+                let (bx, by) = (x / 5, (y + (x / 5) * 3) / 6);
+                let tone = (bx * 7 + by * 13) % 4;
+                c.dot(x, y, if (y + (x / 5) * 3) % 6 == 0 || x % 5 == 0 { 0x3B3954 } else { [0x6B678A, 0x5E5A7C, 0x7A7699, 0x55516F][tone as usize] });
+            }
+        }
+        if y < 3 {
+            for x in (0..w).filter(|x| (*x).min(w - 1 - x) < bank) {
+                c.dot(x, y, if y == 0 { 0x6FBF8A } else { 0x4FA37C });
+            }
+        }
+    }
+    // Every column of the water falls in strands of its own.
+    for x in bank..w - bank {
+        let (mut y, deep) = (0, dice.upto(3));
+        while y < foot {
+            let (long, tone) = (4 + dice.upto(12), dice.upto(6));
+            c.bar(x, y, 1, long.min(foot - y), match tone { 0 => 0xF8F5E8, 1 | 2 => 0xA8D8FA, 3 => 0x6FB6F0, _ => if deep == 0 { 0x3E6FB8 } else { 0x5596DA } });
+            y += long;
+        }
+    }
+    // The pool is round at its sides.
+    for y in foot..h {
+        let cut = ((y - foot - pool / 2).abs() * 3 / pool.max(1)) * 2;
+        for x in cut..w - cut {
+            c.dot(x, y, match dice.upto(9) { 0 => 0x6FB6F0, 1 => 0x5596DA, _ => 0x3E6FB8 });
+        }
+    }
+    for y in foot - 2..foot + pool / 3 {
+        for x in bank - 2..w - bank + 2 {
+            if dice.upto(3) > 0 {
+                c.dot(x, y, if dice.upto(3) == 0 { 0xCFE9FB } else { 0xF8F5E8 });
+            }
+        }
+    }
+    c.pixels()
+}
+
+/// The picture of a piece of land of a world map (`forest` or `waterfall`), `w` x `h` points.
+pub fn land(kind: &str, w: f32, h: f32) -> El {
+    // Two points a pixel; a very large one has larger pixels, so that it is drawn fast.
+    let px = if w * h > 1_500_000.0 { 4.0 } else { 2.0 };
+    let (gw, gh) = ((w / px).round().max(12.0) as i32, (h / px).round().max(12.0) as i32);
+    // While it is resized, every size is a picture: only the last ones are kept.
+    thread_local!(static LANDS: RefCell<Vec<(String, Pixels)>> = const { RefCell::new(Vec::new()) });
+    let key = format!("{kind}:{gw}x{gh}");
+    let found = LANDS.with(|l| l.borrow().iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone()));
+    let pixels = found.unwrap_or_else(|| {
+        let made = if kind == "forest" { wood(gw, gh) } else { fall(gw, gh) };
+        LANDS.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.len() >= crate::store::MAX_BOARD_ITEMS as usize {
+                l.remove(0);
+            }
+            l.push((key, made.clone()));
+        });
+        made
+    });
+    shown(&pixels, w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +431,8 @@ mod tests {
             assert_eq!(twilight(w, h).size(), (w as u32, h as u32));
         }
         assert_eq!(twilight(320, 70).to_rgba(), twilight(320, 70).to_rgba());
+        for (w, h) in [(12, 12), (22, 110), (165, 110), (1320, 30)] {
+            assert_eq!((wood(w, h).size(), fall(w, h).size()), ((w as u32, h as u32), (w as u32, h as u32)));
+        }
     }
 }

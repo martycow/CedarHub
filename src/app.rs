@@ -100,6 +100,7 @@ pub enum Tab {
     Boards,
     /// World maps: places of the game joined by paths.
     Maps,
+    Resources,
     /// Dialogues: lines and choices with conditions.
     Dialogues,
     /// Tables of items, enemies, quests and balance.
@@ -279,7 +280,7 @@ pub const TIMELINE_DAYS: i64 = 126;
 impl Tab {
     /// The sections in the order of the strip (user request 2026-12-12), the first one shown
     /// when the app starts.
-    pub const ALL: [Tab; 17] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media, Tab::Log, Tab::Stats, Tab::Tools, Tab::Generate];
+    pub const ALL: [Tab; 18] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Resources, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media, Tab::Log, Tab::Stats, Tab::Tools, Tab::Generate];
 
     /// The name on the strip.
     pub fn label(self) -> &'static str {
@@ -291,6 +292,7 @@ impl Tab {
             Tab::Blocks => "Blocks",
             Tab::Boards => "Boards",
             Tab::Maps => "World Maps",
+            Tab::Resources => "Resources",
             Tab::Documents => "GDD",
             Tab::Dialogues => "Dialogues",
             Tab::Data => "Data Tables",
@@ -320,7 +322,7 @@ impl Tab {
 
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Resources | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools)
     }
 
     /// The kind of boards a section shows: moodboards (`mood`) or world maps (`map`).
@@ -335,7 +337,7 @@ impl Tab {
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
+            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Resources | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -569,6 +571,8 @@ pub enum Prompt {
     MoveTo(PathBuf),
     /// Waits for a pick of the folder generated files are saved into.
     SaveInto,
+    /// The dialog of a new task, [`State::new_task`].
+    NewTask,
     /// The picker of a picture to put into the text of the editor.
     Picture,
     /// The picker of what the picture form takes from the project.
@@ -770,6 +774,7 @@ pub struct ChatTurn {
 pub enum Act {
     Settings,
     Chat,
+    NewTask,
     NewFile,
     NewFolder,
     Overview,
@@ -793,8 +798,9 @@ pub enum Act {
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 22] = [
+pub const ACTS: [(Act, &str, &str); 23] = [
     (Act::Save, "Save", "write store cmd+s"),
+    (Act::NewTask, "New task", "create add todo card"),
     (Act::NewFile, "New file", "create add document note"),
     (Act::NewFolder, "New folder", "create add directory"),
     (Act::Overview, "Project overview", "game page about dashboard"),
@@ -885,6 +891,20 @@ pub enum Source {
 pub const SOURCE_CHARS: usize = 6_000;
 pub const SOURCES_CHARS: usize = 24_000;
 
+/// Whether a searched word fits a file: `#word` is one of its tags spelled in full, another word
+/// stands in its name or in a tag. All of it in small letters.
+fn has_word(word: &str, name: &str, tags: &[String]) -> bool {
+    match word.strip_prefix('#') {
+        Some(tag) => tags.iter().any(|t| t == tag),
+        None => name.contains(word) || tags.iter().any(|t| t.contains(word)),
+    }
+}
+
+/// Whether `stars` fit the filter: at least so many, or none at all for 0.
+fn has_stars(wanted: Option<i64>, stars: i64) -> bool {
+    wanted.is_none_or(|n| if n == 0 { stars == 0 } else { stars >= n })
+}
+
 /// What the picture picker does with a picked picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PictureUse {
@@ -898,6 +918,8 @@ pub enum PictureUse {
     Reference,
     /// Names it in the cell in hand of a data table.
     Cell,
+    /// Shows it as the picture of a resource.
+    Resource,
 }
 
 /// Where a media generation stands.
@@ -1229,8 +1251,6 @@ pub struct State {
     pub block_find: TextEdit,
     pub task_only: TaskOnly,
     pub task_sort: TaskSort,
-    /// The status the next new task gets: the column whose "+" was pressed.
-    pub new_status: Option<&'static str>,
     /// The cards of the board that show their subtasks.
     pub open_cards: BTreeSet<String>,
     pub tag_edit: TextEdit,
@@ -1270,7 +1290,12 @@ pub struct State {
     pub day_words: TextEdit,
     /// The field that makes a milestone, and the one that makes a task under the named one.
     pub goal_new: TextEdit,
-    pub goal_task: Option<(String, TextEdit)>,
+    /// The Resources page.
+    pub stock: crate::resources::Stock,
+    /// The first picture attached to each resource and character, by the block's id.
+    pub block_pictures: HashMap<String, PathBuf>,
+    /// What is filled in in the dialog of a new task.
+    pub new_task: crate::newtask::NewTask,
     /// The files an export would write.
     pub export: Option<crate::exports::Plan>,
     /// What the next press on the same button takes away; a first press only names it.
@@ -1329,6 +1354,14 @@ pub struct State {
     pub pictures: Vec<media::Item>,
     pub picture_query: TextEdit,
     pub picture_shown: usize,
+    /// The folder whose pictures the picker shows, with those inside it; empty for all.
+    pub picture_dir: PathBuf,
+    /// The folders whose own folders show in the picker's tree.
+    pub picture_open: BTreeSet<PathBuf>,
+    /// The fewest stars a picture of the picker has; 0 for those without any.
+    pub picture_stars: Option<i64>,
+    /// The tags of the pictures in the picker, in small letters.
+    pub picture_tags: HashMap<PathBuf, Vec<String>>,
     /// The focus is in a tag field or among the tags offered next to it: the picker shows.
     pub tag_picking: bool,
     /// The focus is in the category field of a block or among the categories offered next to it.
@@ -1624,7 +1657,6 @@ impl State {
             block_find: TextEdit::new(""),
             task_only: TaskOnly::default(),
             task_sort: TaskSort::default(),
-            new_status: None,
             open_cards: BTreeSet::new(),
             tag_edit: TextEdit::new(""),
             asset_children: Vec::new(),
@@ -1651,7 +1683,9 @@ impl State {
             day_text: String::new(),
             day_words: TextEdit::new(""),
             goal_new: TextEdit::new(""),
-            goal_task: None,
+            stock: Default::default(),
+            block_pictures: HashMap::new(),
+            new_task: Default::default(),
             export: None,
             armed: String::new(),
             sheets: Default::default(),
@@ -1685,6 +1719,10 @@ impl State {
             pictures: Vec::new(),
             picture_query: TextEdit::new(""),
             picture_shown: PICTURE_PAGE,
+            picture_dir: PathBuf::new(),
+            picture_open: BTreeSet::new(),
+            picture_stars: None,
+            picture_tags: HashMap::new(),
             tag_picking: false,
             category_picking: false,
             tag_rename: None,
@@ -1923,6 +1961,9 @@ impl State {
                 self.image_peers.clear();
                 (self.media_found, self.media_query) = (None, TextEdit::new(""));
                 self.media_collapsed.clear();
+                (self.picture_dir, self.picture_open) = (PathBuf::new(), BTreeSet::new());
+                self.new_task = Default::default();
+                self.stock = Default::default();
                 self.media_picked.clear();
                 self.expanded.clear();
                 self.doc = None;
@@ -2828,6 +2869,7 @@ impl State {
         if self.prompt == Some(Prompt::NewProject) {
             self.wizard = None;
         }
+        self.calendar = None;
         self.export = None;
         self.sheets.column = None;
         self.texts.incoming.clear();
@@ -3348,14 +3390,21 @@ impl State {
         crate::store::sort_blocks(&mut blocks, by, descending, &by_time);
         // Cards: the blocks of a card category, each with the pictures attached to it.
         let mut cards = Vec::new();
+        self.block_pictures.clear();
         if let Some(store) = &self.store {
-            for block in blocks.iter().filter(|b| crate::cards::is_card(&b.category)) {
+            for block in blocks.iter().filter(|b| crate::cards::is_card(&b.category) || b.category.trim().eq_ignore_ascii_case(crate::resources::CATEGORY)) {
                 let files: Vec<PathBuf> = store.linked(&block.id).unwrap_or_default().into_iter().filter(|l| l.kind == Kind::File).map(|l| PathBuf::from(l.title)).collect();
-                cards.extend(crate::cards::Card::from_block(block, &files));
+                if let Some(picture) = files.iter().find(|f| media::kind(&f.to_string_lossy()) == Some(media::Kind::Image)) {
+                    self.block_pictures.insert(block.id.clone(), picture.clone());
+                }
+                if crate::cards::is_card(&block.category) {
+                    cards.extend(crate::cards::Card::from_block(block, &files));
+                }
             }
         }
         self.cards = cards;
         (self.tasks, self.blocks) = (tasks, blocks);
+        self.refresh_ratings();
         let (mut documents, mut sections) = (Vec::new(), Vec::new());
         if let Some(store) = &self.store {
             match store.documents() {
@@ -3480,7 +3529,6 @@ impl State {
             self.open_game_page();
         }
         self.new_title = TextEdit::new("");
-        self.new_status = None;
         if matches!(tab, Tab::Inbox | Tab::Stats | Tab::Documents) {
             self.reload_records();
         }
@@ -3499,6 +3547,11 @@ impl State {
             // The map shows what plays at a place.
             Tab::Music | Tab::Maps => self.refresh_music(),
             Tab::Dialogues => self.refresh_talk(),
+            Tab::Resources => {
+                self.reload_records();
+                self.refresh_links();
+                self.refresh_resources();
+            }
             Tab::Tools => self.set_tool(self.bench.tool),
             _ => {}
         }
@@ -4331,7 +4384,7 @@ impl State {
         self.media_items = media::items(&root, &self.media_dir);
         media::sort(&mut self.media_items, self.media_sort, self.media_desc);
         self.media_tags = self.store.as_ref().and_then(|store| store.file_tag_counts().ok()).unwrap_or_default();
-        self.media_ratings = self.store.as_ref().and_then(|store| store.file_ratings().ok()).unwrap_or_default().into_iter().collect();
+        self.refresh_ratings();
         if self.media_found.is_some() {
             self.find_media();
         }
@@ -4353,23 +4406,21 @@ impl State {
         self.refresh_media();
     }
 
+    /// Reads the stars of the files, which pictures show wherever they are shown small.
+    fn refresh_ratings(&mut self) {
+        self.media_ratings = self.store.as_ref().and_then(|store| store.file_ratings().ok()).unwrap_or_default().into_iter().collect();
+    }
+
     fn find_media(&mut self) {
         let words: Vec<String> = self.media_query.text.split_whitespace().map(str::to_lowercase).collect();
         let Some(root) = self.root.clone() else { return };
-        let mut tags: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        for (rel, tag) in self.store.as_ref().and_then(|store| store.tagged_files().ok()).unwrap_or_default() {
-            tags.entry(rel).or_default().push(tag.to_lowercase());
-        }
+        let tags = self.tags_by_file();
         let mut found = Vec::new();
         for folder in self.media_folders.iter().filter(|f| f.items > 0) {
             for item in media::items(&root, &folder.rel) {
                 let name = item.name.to_lowercase();
                 let own = tags.get(&item.rel).map_or(&[][..], Vec::as_slice);
-                let hit = |word: &String| match word.strip_prefix('#') {
-                    Some(tag) => own.iter().any(|t| t == tag),
-                    None => name.contains(word.as_str()) || own.iter().any(|t| t.contains(word.as_str())),
-                };
-                if words.iter().all(hit) {
+                if words.iter().all(|w| has_word(w, &name, own)) {
                     found.push(item);
                 }
             }
@@ -4697,7 +4748,7 @@ impl State {
     pub fn shown_media(&self) -> impl Iterator<Item = &media::Item> {
         self.media_found.as_ref().unwrap_or(&self.media_items).iter()
             .filter(|i| self.media_filter.is_none_or(|k| k == i.kind))
-            .filter(|i| self.media_stars.is_none_or(|n| if n == 0 { self.stars(&i.rel) == 0 } else { self.stars(&i.rel) >= n }))
+            .filter(|i| has_stars(self.media_stars, self.stars(&i.rel)))
     }
 
     /// The small picture of the image or the 3D model `rel`; decoding runs off the UI thread.
@@ -5107,9 +5158,6 @@ impl State {
         let title = self.new_title.text.clone();
         if let Some(id) = self.create_record(kind, &title) {
             self.new_title = TextEdit::new("");
-            if let Some(status) = self.new_status.take().filter(|_| kind == Kind::Task) {
-                self.set_status(kind, &id, status);
-            }
             self.request(Intent::Record(kind, id), tx);
         }
     }
@@ -5619,10 +5667,14 @@ impl State {
         }
     }
 
-    /// Opens the calendar of the open task's due date, on the month of that date (or of today).
+    /// Opens the calendar of the due date of the open task, or of a new one, on the month of that date (or of today).
     pub fn open_calendar(&mut self) {
-        let Some(draft) = self.task_draft.as_ref() else { return };
-        let from = [draft.extra.text.trim(), self.today.as_str()].into_iter().find(|d| crate::store::valid_date(d));
+        let due = match (&self.prompt, &self.task_draft) {
+            (Some(Prompt::NewTask), _) => self.new_task.due.text.trim(),
+            (None, Some(draft)) => draft.extra.text.trim(),
+            _ => return,
+        };
+        let from = [due, self.today.as_str()].into_iter().find(|d| crate::store::valid_date(d));
         self.calendar = Some(from.map_or((2026, 1), |d| (d[..4].parse().unwrap_or(2026), d[5..7].parse().unwrap_or(1))));
     }
 
@@ -5638,7 +5690,9 @@ impl State {
     /// written by Save.
     pub fn pick_due(&mut self, date: &str) {
         self.calendar = None;
-        if let Some(draft) = self.task_draft.as_mut() {
+        if self.prompt == Some(Prompt::NewTask) {
+            self.new_task.due = TextEdit::new(date);
+        } else if let Some(draft) = self.task_draft.as_mut() {
             draft.extra = TextEdit::new(date);
         }
     }
@@ -6288,6 +6342,7 @@ impl State {
         match act {
             Act::Settings => self.open_settings(),
             Act::Chat => self.toggle_chat(),
+            Act::NewTask => self.ask_new_task(None, None),
             Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
             Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
             Act::Overview => { self.set_tab(Tab::Overview) }
@@ -6372,16 +6427,89 @@ impl State {
             .flat_map(|f| media::items(&root, &f.rel)).filter(|i| i.kind == media::Kind::Image).collect();
         found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
         self.pictures = found;
+        self.picture_tags = self.tags_by_file();
         self.picture_query = TextEdit::new("");
+        self.picture_stars = None;
+        self.picture_shown = PICTURE_PAGE;
+        // The folder picked last is still the one shown, while it has pictures.
+        if !self.pictures.iter().any(|i| i.rel.starts_with(&self.picture_dir)) {
+            self.picture_dir = PathBuf::new();
+        }
+    }
+
+    /// The tags of every tagged file, in small letters.
+    fn tags_by_file(&self) -> HashMap<PathBuf, Vec<String>> {
+        let mut tags: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for (rel, tag) in self.store.as_ref().and_then(|store| store.tagged_files().ok()).unwrap_or_default() {
+            tags.entry(rel).or_default().push(tag.to_lowercase());
+        }
+        tags
+    }
+
+    /// The picture picker: shows the pictures in `dir` and in the folders inside it. A press on
+    /// the folder that is shown folds or unfolds it.
+    pub fn picture_folder(&mut self, dir: &Path) {
+        if self.picture_dir == dir {
+            return self.picture_fold(dir);
+        }
+        self.picture_dir = dir.to_path_buf();
+        self.picture_open.insert(dir.to_path_buf());
         self.picture_shown = PICTURE_PAGE;
     }
 
-    /// The picture picker: the pictures whose path holds every typed word.
+    /// The picture picker: shows or hides the folders inside `dir`.
+    pub fn picture_fold(&mut self, dir: &Path) {
+        if !dir.as_os_str().is_empty() && !self.picture_open.remove(dir) {
+            self.picture_open.insert(dir.to_path_buf());
+        }
+    }
+
+    /// The tree of the picture picker: each folder in sight, whether it holds folders, and how
+    /// many pictures lie in it and below.
+    pub fn picture_tree(&self) -> Vec<(&Path, bool, usize)> {
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
+        for item in &self.pictures {
+            for dir in item.rel.ancestors().skip(1) {
+                *counts.entry(dir).or_default() += 1;
+            }
+        }
+        let parents: BTreeSet<&Path> = self.media_folders.iter().filter_map(|f| f.rel.parent()).collect();
+        self.media_folders.iter().map(|f| f.rel.as_path())
+            .filter(|rel| rel.ancestors().skip(1).all(|up| up.as_os_str().is_empty() || self.picture_open.contains(up)))
+            .map(|rel| (rel, parents.contains(rel), counts.get(rel).copied().unwrap_or(0))).collect()
+    }
+
+    /// The picture picker: the tags of its pictures with their counts, the most used first.
+    pub fn picture_tag_counts(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<&String, usize> = HashMap::new();
+        for tag in self.pictures.iter().filter_map(|i| self.picture_tags.get(&i.rel)).flatten() {
+            *counts.entry(tag).or_default() += 1;
+        }
+        let mut counts: Vec<(String, usize)> = counts.into_iter().map(|(t, n)| (t.clone(), n)).collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        counts
+    }
+
+    /// The picture picker: puts `#tag` into the search, or takes it out again.
+    pub fn picture_tag(&mut self, tag: &str) {
+        let word = format!("#{tag}");
+        let mut words: Vec<&str> = self.picture_query.text.split_whitespace().collect();
+        match words.iter().position(|w| w.to_lowercase() == word) {
+            Some(at) => { words.remove(at); }
+            None => words.push(&word),
+        }
+        self.picture_query = TextEdit::new(words.join(" "));
+        self.picture_shown = PICTURE_PAGE;
+    }
+
+    /// The picture picker: the pictures of the folder that have the stars and whose path or tags
+    /// hold every typed word; `#word` is a tag spelled in full.
     pub fn picture_choices(&self) -> Vec<&media::Item> {
         let words: Vec<String> = self.picture_query.text.split_whitespace().map(str::to_lowercase).collect();
-        self.pictures.iter().filter(|i| {
+        self.pictures.iter().filter(|i| i.rel.starts_with(&self.picture_dir) && has_stars(self.picture_stars, self.stars(&i.rel))).filter(|i| {
             let path = workspace::slashed(&i.rel).to_lowercase();
-            words.iter().all(|w| path.contains(w.as_str()))
+            let own = self.picture_tags.get(&i.rel).map_or(&[][..], Vec::as_slice);
+            words.iter().all(|w| has_word(w, &path, own))
         }).collect()
     }
 
@@ -6440,6 +6568,7 @@ impl State {
             PictureUse::Board => return self.board_add_picture(rel),
             PictureUse::Ground => return self.board_add_ground(rel),
             PictureUse::Cell => return self.cell_set(&workspace::slashed(rel)),
+            PictureUse::Resource => return self.resource_set_picture(rel),
             _ => {}
         }
         if !self.can_insert_picture() {
@@ -6821,7 +6950,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
+            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Resources | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }

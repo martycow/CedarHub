@@ -1,6 +1,6 @@
 //! Milestones: a card for each, with what it is for, how far it has come and what is in its way.
 
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::ScrollBar;
 
 use super::kit::{boxed_input, button, caption, choice, empty, in_box, tag};
@@ -102,19 +102,8 @@ fn card(s: &State, t: &Theme, g: &Goal, wide: bool) -> El {
         tasks = tasks.child(row().child(choice(t, format!("goal-more:{}", g.task.id), &if spread { "Show less".to_string() } else { format!("+{} more", g.tasks.len() - 8) }, false).role("button")
             .on_press(move |s: &mut State| if !s.open_cards.remove(&toggle) { s.open_cards.insert(toggle.clone()); })));
     }
-    // The field opens under the card it was asked for on.
-    tasks = tasks.child(match s.goal_task.as_ref().filter(|(goal, _)| *goal == g.task.id) {
-        Some((_, edit)) => in_box(t, boxed_input(t, edit, "goal-task-new", "New task of the milestone", "New task, then Return")
-            .on_edit(|s: &mut State| match &mut s.goal_task { Some((_, edit)) => edit, None => &mut s.scratch })
-            .on_submit(|s: &mut State, _| s.add_goal_task())).w_full().mt(4.0),
-        None => {
-            let goal = id.clone();
-            row().pt(4.0).child(button(t, &format!("goal-add:{}", g.task.id), "+ Task", false, false).h(28.0).px(10.0).on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                s.goal_task = Some((goal.clone(), rune::TextEdit::new("")));
-                tx.focus("goal-task-new", true);
-            }))
-        }
-    });
+    let goal = id.clone();
+    tasks = tasks.child(row().pt(4.0).child(button(t, &format!("goal-add:{}", g.task.id), "+ Task", false, false).h(28.0).px(10.0).on_press(move |s: &mut State| s.ask_new_task(None, Some(goal.clone())))));
     let body = if wide {
         row().w_full().gap(28.0).items_start().child(col().grow(1.0).w(0.0).min_w(0.0).child(way)).child(col().grow(1.0).w(0.0).min_w(0.0).child(tasks))
     } else {

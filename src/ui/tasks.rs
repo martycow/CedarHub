@@ -1,10 +1,10 @@
 //! The Tasks tab while no task is open: the bar over it, the board, the list and the timeline.
 
-use rune::{El, PayloadHover, PayloadHoverPhase, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{El, PayloadHover, PayloadHoverPhase, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::ScrollBar;
 
 use super::icons::{self, icon};
-use super::kit::{Item, boxed_input, choice, empty, in_box, menu, menu_button, new_button, on_accent, segment, segments, tag, tag_chip};
+use super::kit::{Item, choice, empty, menu, menu_button, new_button, on_accent, segment, segments, tag, tag_chip};
 use super::overview::{due, status_colors};
 use super::shell;
 use super::sprites::{self, sprite};
@@ -79,18 +79,13 @@ pub fn toolbar(s: &State, t: &Theme) -> El {
     bar.child(spacer()).child(filter).child(sort)
 }
 
-/// The field and the button that make a task, at the right of the page's name.
-pub fn new_task(s: &State, t: &Theme) -> Vec<El> {
-    let column = s.new_status.and_then(|v| store::TASK_STATUSES.iter().find(|(id, _)| *id == v)).map(|(_, n)| format!("New task in {n}"));
-    let field = boxed_input(t, &s.new_title, "record-new", "New task", column.as_deref().unwrap_or("New task"))
-        .on_edit(|s: &mut State| &mut s.new_title)
-        .on_submit(|s: &mut State, tx| s.add_record(tx));
+/// What stands at the right of the page's name: the button of a new task comes last.
+pub fn new_task(_: &State, t: &Theme) -> Vec<El> {
     let duck = choice(t, "duck-open".to_string(), "Rubber duck", false).role("button").h(34.0)
         .help("Say or type an idea and get tasks from it").on_press(|s: &mut State| s.ask_duck());
     let focus = choice(t, "focus-open".to_string(), "Focus", false).role("button").h(34.0).help("One task on the screen, with a timer").on_press(|s: &mut State| s.open_focus());
-    let add = new_button(t, "record-add", "New task")
-        .on_press_tx(|s: &mut State, tx: &mut Tx| if s.new_title.text.trim().is_empty() { tx.focus("record-new", true) } else { s.add_record(tx) });
-    vec![focus, duck, in_box(t, field).w(if t.window.0 < 1100.0 { 180.0 } else { 260.0 }), add]
+    let add = new_button(t, "task-new", "New task").help("Cmd+N").on_press(|s: &mut State| s.ask_new_task(None, None));
+    vec![focus, duck, add]
 }
 
 pub fn filter_menu(s: &State, t: &Theme) -> El {
@@ -179,10 +174,7 @@ fn board(s: &State, t: &Theme) -> El {
                 .child(el().key(format!("column-add:{status}")).role("button").label(format!("New task in {name}")).help(format!("New task in {name}")).focusable(true)
                     .size(28.0, 28.0).center().hover_fill(t.selected).focus_ring(2.0, 0.0, t.focus)
                     .child(icon(icons::PLUS, (5.0, 5.0), 2.0, t.text))
-                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                        s.new_status = Some(status);
-                        tx.focus("record-new", true);
-                    })))
+                    .on_press(move |s: &mut State| s.ask_new_task(Some(status), None))))
             .child(col().key(format!("column-scroll:{status}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(cards).scroll_bar_styled(bars(t, false))));
     }
     // The forest stands behind the foot of the columns, where the window is tall enough.
@@ -276,7 +268,7 @@ fn list(s: &State, t: &Theme) -> El {
     let roomy = shell::content_width(s, t) > 820.0;
     let mut table = col().key("task-table").role("list").label("Tasks").w_full();
     if rows.is_empty() {
-        table = table.child(empty(t, "tasks-none", if s.tasks.is_empty() { "No tasks yet" } else { "No task fits the filter" }, "Type a title into the field above and press Return.", false));
+        table = table.child(empty(t, "tasks-none", if s.tasks.is_empty() { "No tasks yet" } else { "No task fits the filter" }, "New task, or Cmd+N, makes one.", false));
     }
     let colors = status_colors(t);
     for task in rows {

@@ -79,6 +79,7 @@ pub fn list(s: &State, t: &Theme, scale: f32) -> El {
             Some(image) => el().size(44.0, 44.0).fill(t.bar).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
             None => el().size(44.0, 44.0).center().fill(t.bar).child(sprite(match item.kind { crate::media::Kind::Model => "cube", crate::media::Kind::Sound => "note", crate::media::Kind::Video => "film", _ => "media" }, 24.0, t.scale)),
         };
+        let picture = el().child(picture).children(super::kit::stars(t, s.stars(&item.rel)));
         let format = item.name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_uppercase());
         let what = format!("No. {}, {format}, {}", number.unwrap_or(1), crate::stats::size(item.bytes));
         let when = s.generated_when.get(at).cloned().unwrap_or_default();
@@ -445,7 +446,7 @@ fn prompt_writer(s: &State, t: &Theme, job: &GenJob) -> El {
     let mut refs = row().key("gen-refs").role("list").label("Reference pictures").w_full().gap(6.0).items_center().flex_wrap();
     for (i, r) in job.refs.iter().enumerate() {
         refs = refs.child(chip(format!("gen-ref:{}", i + 1), r.name.clone(), format!("{} ({})", r.name, crate::stats::size(r.bytes))).h(48.0).px(3.0)
-            .child(el().size(56.0, 42.0).fill(t.bar).pixels_fit(r.thumb.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear))
+            .child(el().child(el().size(56.0, 42.0).fill(t.bar).pixels_fit(r.thumb.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear)).children(r.rel.as_ref().and_then(|rel| super::kit::stars(t, s.stars(rel)))))
             .child(super::kit::tiny_button(t, format!("gen-ref-drop:{}", i + 1), &format!("Remove the reference {}", r.name), icons::art(icons::CROSS, 1.5, t.muted)).on_press(move |s: &mut State| s.gen_drop_ref(i))));
     }
     if job.refs.len() < leonardo::MAX_REFS {

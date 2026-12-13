@@ -58,10 +58,17 @@ pub enum Tool {
     Ellipse,
     Triangle,
     Diamond,
+    // World maps only: ways drawn by hand under the things, and areas.
+    Road,
+    Sidewalk,
+    Trail,
+    Bridge,
+    Forest,
+    Waterfall,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 10] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond];
+    pub const ALL: [Tool; 16] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond, Tool::Road, Tool::Sidewalk, Tool::Trail, Tool::Bridge, Tool::Forest, Tool::Waterfall];
 
     /// The shape the tool puts on the board, as it is stored.
     pub fn shape(self) -> Option<&'static str> {
@@ -72,6 +79,31 @@ impl Tool {
             Tool::Diamond => Some("diamond"),
             _ => None,
         }
+    }
+
+    /// The way of a world map the tool draws, as it is stored.
+    pub fn way(self) -> Option<&'static str> {
+        match self {
+            Tool::Road => Some("road"),
+            Tool::Sidewalk => Some("sidewalk"),
+            Tool::Trail => Some("trail"),
+            Tool::Bridge => Some("bridge"),
+            _ => None,
+        }
+    }
+
+    /// The land of a world map the tool puts on it, as it is stored.
+    pub fn land(self) -> Option<&'static str> {
+        match self {
+            Tool::Forest => Some("forest"),
+            Tool::Waterfall => Some("waterfall"),
+            _ => None,
+        }
+    }
+
+    /// Whether the tool draws along the hand; the others go from one point to another.
+    fn by_hand(self) -> bool {
+        matches!(self, Tool::Brush | Tool::Road | Tool::Sidewalk | Tool::Trail)
     }
 
     pub fn name(self) -> &'static str {
@@ -86,6 +118,12 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Triangle => "Triangle",
             Tool::Diamond => "Diamond",
+            Tool::Road => "Road",
+            Tool::Sidewalk => "Sidewalk",
+            Tool::Trail => "Forest trail",
+            Tool::Bridge => "Bridge",
+            Tool::Forest => "Woodland",
+            Tool::Waterfall => "Waterfall",
         }
     }
 
@@ -101,6 +139,12 @@ impl Tool {
             Tool::Ellipse => "Ellipse: drag from corner to corner, or press for a circle of the usual size",
             Tool::Triangle => "Triangle: drag from corner to corner, or press for the usual size",
             Tool::Diamond => "Diamond: drag from corner to corner, or press for the usual size",
+            Tool::Road => "Road: draw it by hand; it lies under the things, and the eraser removes it",
+            Tool::Sidewalk => "Sidewalk: draw it by hand; it lies under the things and under roads",
+            Tool::Trail => "Forest trail: draw it by hand; it lies over woodland and under the things",
+            Tool::Bridge => "Bridge: drag from one bank to the other; it lies over roads and water",
+            Tool::Forest => "Woodland: drag from corner to corner, or press for the usual size",
+            Tool::Waterfall => "Waterfall: drag from corner to corner, or press for the usual size",
         }
     }
 }
@@ -274,8 +318,8 @@ fn distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (p[0] - a[0] - dx * f).hypot(p[1] - a[1] - dy * f)
 }
 
-/// A stroke without the points that lie within half a point of the line through the rest.
-pub fn simplify(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+/// A stroke without the points that lie within `slack` of the line through the rest.
+pub fn simplify(points: &[[f32; 2]], slack: f32) -> Vec<[f32; 2]> {
     let mut keep = vec![false; points.len()];
     let mut spans = vec![(0, points.len().saturating_sub(1))];
     while let Some((a, b)) = spans.pop() {
@@ -286,7 +330,7 @@ pub fn simplify(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
         }
         let far = (a + 1..b).map(|i| (i, distance(points[i], points[a], points[b]))).max_by(|x, y| x.1.total_cmp(&y.1));
         if let Some((i, d)) = far
-            && d > 0.5
+            && d > slack
         {
             spans.extend([(a, i), (i, b)]);
         }
@@ -363,6 +407,73 @@ pub fn holds_text(kind: &str) -> bool {
     matches!(kind, "note" | "text" | "shape" | "container")
 }
 
+/// Whether a thing is a piece of land of a world map.
+pub fn is_land(kind: &str) -> bool {
+    matches!(kind, "forest" | "waterfall")
+}
+
+/// Whether a thing is an area that lies under the others.
+pub fn is_area(kind: &str) -> bool {
+    kind == "container" || is_land(kind)
+}
+
+/// Whether a thing is a mark of a world map: a picture with a name under it, of one size.
+pub fn is_mark(kind: &str) -> bool {
+    matches!(kind, "save" | "resource" | "npc")
+}
+
+/// How wide a mark is, so that its name has room.
+pub const MARK_WIDTH: f32 = 110.0;
+
+/// How wide a way is for each of [`WIDTHS`].
+pub fn way_width(way: &str, width: Width) -> f32 {
+    let widths = match way {
+        "road" => [30.0, 44.0, 66.0],
+        "bridge" => [26.0, 38.0, 58.0],
+        "sidewalk" => [12.0, 18.0, 26.0],
+        _ => [8.0, 12.0, 18.0],
+    };
+    widths[width.0.min(2)]
+}
+
+/// A line drawn by hand with its corners cut twice, so that it bends.
+pub fn smooth(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut line = points.to_vec();
+    for _ in 0..2 {
+        if line.len() < 3 {
+            break;
+        }
+        let mut next = vec![line[0]];
+        for pair in line.windows(2) {
+            let part = |f: f32| [pair[0][0] + (pair[1][0] - pair[0][0]) * f, pair[0][1] + (pair[1][1] - pair[0][1]) * f];
+            next.extend([part(0.25), part(0.75)]);
+        }
+        next.push(line[line.len() - 1]);
+        line = next;
+    }
+    line
+}
+
+/// Places along a line, `step` points from one to the next, each with the direction of the line
+/// there. The first stands half a step from its start.
+pub fn along(points: &[[f32; 2]], step: f32) -> Vec<([f32; 2], [f32; 2])> {
+    let (mut out, mut left) = (Vec::new(), step / 2.0);
+    for pair in points.windows(2) {
+        let (dx, dy) = (pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]);
+        let long = dx.hypot(dy);
+        if long == 0.0 {
+            continue;
+        }
+        let way = [dx / long, dy / long];
+        while left <= long {
+            out.push(([pair[0][0] + way[0] * left, pair[0][1] + way[1] * left], way));
+            left += step;
+        }
+        left -= long;
+    }
+    out
+}
+
 /// The box a shape is drawn into between two points.
 pub fn spanned(a: [f32; 2], b: [f32; 2]) -> Rect {
     [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
@@ -412,7 +523,7 @@ impl State {
     }
 
     /// Puts a new thing on the open board as one step, and picks it.
-    fn board_put(&mut self, kind: &str, target: &str, place: Rect, look: i64, align: i64) -> Option<i64> {
+    pub(crate) fn board_put(&mut self, kind: &str, target: &str, place: Rect, look: i64, align: i64) -> Option<i64> {
         let (board, color) = (self.board.clone()?, self.desk.color);
         let [x, y, w, h] = place.map(f64::from);
         let id = self.db(|store| {
@@ -420,7 +531,7 @@ impl State {
             store.save_board_items(&[BoardItem { id, kind: kind.to_string(), target: target.to_string(), body: String::new(), x, y, w, h, color, text_size: 1, align, look, ..Default::default() }])?;
             Ok(id)
         })?;
-        if matches!(kind, "text" | "note") {
+        if matches!(kind, "text" | "note") || is_mark(kind) {
             self.desk.text = Some((id, TextEdit::new("")));
         }
         self.refresh_boards();
@@ -449,7 +560,7 @@ impl State {
     /// containers under the rest.
     pub fn board_order(&self) -> Vec<&BoardItem> {
         let mut items: Vec<&BoardItem> = self.board_items.iter().collect();
-        items.sort_by_key(|i| (i.level, i.kind != "container", i.id));
+        items.sort_by_key(|i| (i.level, !is_area(&i.kind), i.id));
         items
     }
 
@@ -460,7 +571,7 @@ impl State {
         let others = || self.board_items.iter().filter(|i| !ids.contains(&i.id)).map(|i| i.level);
         let level = if front { others().max().unwrap_or(0).max(0) + 1 } else { others().min().unwrap_or(0).min(0) - 1 };
         for item in self.board_items.iter_mut().filter(|i| ids.contains(&i.id)) {
-            item.level = if item.kind == "container" { level.min(0) } else { level };
+            item.level = if is_area(&item.kind) { level.min(0) } else { level };
         }
         self.board_store(&ids);
     }
@@ -645,8 +756,8 @@ impl State {
 
     /// What the things `but` dock to. A container is an area, so only containers dock to it.
     fn board_others(&self, but: &[i64]) -> Vec<Rect> {
-        let areas = but.iter().any(|id| self.board_item(*id).is_some_and(|i| i.kind == "container"));
-        self.board_items.iter().filter(|i| !but.contains(&i.id) && (areas || i.kind != "container")).map(|i| self.board_rect(i)).collect()
+        let areas = but.iter().any(|id| self.board_item(*id).is_some_and(|i| is_area(&i.kind)));
+        self.board_items.iter().filter(|i| !but.contains(&i.id) && (areas || !is_area(&i.kind))).map(|i| self.board_rect(i)).collect()
     }
 
     /// The picked things with what lies in the picked containers (by its middle; a container in
@@ -657,7 +768,7 @@ impl State {
         for item in &self.board_items {
             let r = self.board_rect(item);
             let holds = |p: [f32; 2], a: Rect| (a[0]..=a[0] + a[2]).contains(&p[0]) && (a[1]..=a[1] + a[3]).contains(&p[1]);
-            let inside = areas.iter().any(|(_, a)| if item.kind == "container" { holds([r[0], r[1]], *a) && holds([r[0] + r[2], r[1] + r[3]], *a) } else { holds(middle(r), *a) });
+            let inside = areas.iter().any(|(_, a)| if is_area(&item.kind) { holds([r[0], r[1]], *a) && holds([r[0] + r[2], r[1] + r[3]], *a) } else { holds(middle(r), *a) });
             if inside && !item.locked && !ids.contains(&item.id) {
                 ids.push(item.id);
             }
@@ -886,8 +997,8 @@ impl State {
     pub fn board_grow(&mut self, step: f32) {
         let ids = self.board_free();
         for id in &ids {
-            let Some(item) = self.board_item(*id) else { continue };
-            let (r, picture) = (self.board_rect(item), matches!(item.kind.as_str(), "image" | "shape" | "container"));
+            let Some(item) = self.board_item(*id).filter(|i| !is_mark(&i.kind)) else { continue };
+            let (r, picture) = (self.board_rect(item), matches!(item.kind.as_str(), "image" | "shape") || is_area(&item.kind));
             let w = r[2] + step * BOARD_GRID * 2.0;
             let [w, h] = resize([r[0], r[1], w, if picture { w * r[3] / r[2] } else { r[3] }], picture.then_some(r[2] / r[3]), &[]);
             if let Some(item) = self.board_items.iter_mut().find(|i| i.id == *id) {
@@ -901,7 +1012,7 @@ impl State {
     /// top one). Pictures take the height (in a row) or width of the first picture.
     pub fn board_line_up(&mut self, in_row: bool) {
         let (along, across) = if in_row { (0, 1) } else { (1, 0) };
-        let mut things: Vec<(i64, Rect, bool)> = self.board_free().into_iter().filter_map(|id| self.board_item(id)).filter(|i| i.kind != "container")
+        let mut things: Vec<(i64, Rect, bool)> = self.board_free().into_iter().filter_map(|id| self.board_item(id)).filter(|i| !is_area(&i.kind))
             .map(|i| (i.id, self.board_rect(i), i.kind == "image")).collect();
         things.sort_by(|a, b| a.1[along].total_cmp(&b.1[along]));
         if things.len() < 2 {
@@ -960,7 +1071,7 @@ impl State {
 
     pub fn board_hand_move(&mut self, p: [f32; 2]) {
         let p = [p[0].clamp(0.0, BOARD_SIZE.0), p[1].clamp(0.0, BOARD_SIZE.1)];
-        let brush = self.desk.tool == Tool::Brush;
+        let brush = self.desk.tool.by_hand();
         match self.desk.hand.as_mut() {
             Some(Hand::Pick(from, to, before)) => {
                 *to = p;
@@ -968,7 +1079,7 @@ impl State {
                 let (x0, x1, y0, y1) = (from[0].min(p[0]), from[0].max(p[0]), from[1].min(p[1]), from[1].max(p[1]));
                 picked.extend(self.board_items.iter().filter(|i| !i.locked).filter(|i| {
                     let [x, y, w, h] = self.board_rect(i);
-                    if i.kind == "container" {
+                    if is_area(&i.kind) {
                         // An area is picked whole, so that the things on it can be picked apart.
                         return x >= x0 && x + w <= x1 && y >= y0 && y + h <= y1;
                     }
@@ -1004,10 +1115,32 @@ impl State {
             self.board_put("shape", shape, [x, y, w, h], 1, 1);
             return self.set_board_tool(Tool::Move);
         }
+        if let Some(land) = self.desk.tool.land() {
+            let [x, y, w, h] = spanned(first, last);
+            // A press without a drag: a wood is wide, a waterfall high.
+            let (usual_w, usual_h) = match land {
+                _ if w >= BOARD_GRID || h >= BOARD_GRID => (SMALLEST, SMALLEST),
+                "forest" => (330.0, 220.0),
+                _ => (132.0, 220.0),
+            };
+            let (w, h) = (on_grid(w).max(usual_w).min(BOARD_SIZE.0), on_grid(h).max(usual_h).min(BOARD_SIZE.1));
+            let ([x, y], _) = dock([x, y, w, h], &[]);
+            self.board_put(land, "", [x, y, w, h], 0, 1);
+            return self.set_board_tool(Tool::Move);
+        }
+        if let Some(way) = self.desk.tool.way() {
+            if (last[0] - first[0]).hypot(last[1] - first[1]) < BOARD_GRID && points.len() < 3 {
+                return;
+            }
+            let width = way_width(way, self.desk.width) as f64;
+            let line = BoardLine { id: 0, kind: way.to_string(), points: simplify(&points, 2.0), color: 0, width, a: None, b: None };
+            self.db(|store| store.add_board_line(&board, &line));
+            return self.refresh_boards();
+        }
         let mut line = BoardLine { id: 0, kind: "pen".to_string(), points, color: self.desk.color, width: WIDTHS[self.desk.width.0].1 as f64, a: None, b: None };
         if self.desk.tool == Tool::Brush {
             // A press without a drag is a dot.
-            line.points = if line.points.len() == 1 { vec![first, [first[0] + 0.5, first[1]]] } else { simplify(&line.points) };
+            line.points = if line.points.len() == 1 { vec![first, [first[0] + 0.5, first[1]]] } else { simplify(&line.points, 0.5) };
         } else {
             if (last[0] - first[0]).hypot(last[1] - first[1]) < BOARD_GRID {
                 return;
@@ -1039,7 +1172,7 @@ impl State {
 
     /// The points a stroke, line or arrow is drawn through now.
     pub fn board_route(&self, line: &BoardLine) -> Vec<[f32; 2]> {
-        if line.kind == "pen" || line.points.len() < 2 {
+        if !matches!(line.kind.as_str(), "line" | "arrow") || line.points.len() < 2 {
             return line.points.clone();
         }
         let rect = |id: Option<i64>| id.and_then(|id| self.board_item(id)).map(|i| (i.target.as_str(), self.board_rect(i)));
@@ -1098,8 +1231,12 @@ impl State {
 
     /// Opens a note, a text or a shape for typing in place.
     pub fn board_edit(&mut self, id: i64) {
-        let Some(item) = self.board_item(id).filter(|i| holds_text(&i.kind) && !i.locked) else { return };
-        let edit = TextEdit::new(&item.body);
+        let Some(item) = self.board_item(id).filter(|i| (holds_text(&i.kind) || is_mark(&i.kind) || is_land(&i.kind)) && !i.locked) else { return };
+        let mut edit = TextEdit::new(self.board_name(item));
+        if is_mark(&item.kind) {
+            // The next key puts another name in its place.
+            edit.set_selection(0, edit.text.len());
+        }
         self.board_pick_only(Some(id));
         self.desk.text = Some((id, edit));
     }
@@ -1107,6 +1244,10 @@ impl State {
     /// Something was typed on the canvas: it is written at once, like every change of a board.
     pub fn board_typed(&mut self) {
         let Some((id, text)) = self.desk.text.as_ref().map(|(id, edit)| (*id, edit.text.clone())) else { return };
+        // The name of a mark says which resource or character it is: that is settled at its end.
+        if self.board_item(id).is_some_and(|i| is_mark(&i.kind)) {
+            return;
+        }
         if text.chars().count() > MAX_BOARD_TEXT {
             self.error(format!("A text on a board is up to {MAX_BOARD_TEXT} characters; what is beyond that is not kept."));
         }
@@ -1126,6 +1267,10 @@ impl State {
     pub fn board_text_done(&mut self) {
         self.board_path_done();
         let Some((id, edit)) = self.desk.text.take() else { return };
+        if self.board_item(id).is_some_and(|i| is_mark(&i.kind)) {
+            self.board_mark_named(id, &edit.text);
+            return self.refresh_boards();
+        }
         // A shape and a container stand without a text too.
         if edit.text.trim().is_empty() && self.board_item(id).is_some_and(|i| matches!(i.kind.as_str(), "note" | "text")) {
             self.db(|store| store.delete_board_item(id));
@@ -1161,10 +1306,21 @@ mod tests {
     }
 
     #[test]
+    fn a_way_bends_and_is_walked_in_even_steps() {
+        let bent = smooth(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]]);
+        assert_eq!((bent[0], bent[bent.len() - 1]), ([0.0, 0.0], [100.0, 100.0]));
+        assert!(bent.len() > 6 && !bent.contains(&[100.0, 0.0]), "the corner is cut");
+        assert_eq!(smooth(&[[0.0, 0.0], [9.0, 0.0]]).len(), 2);
+        let steps = along(&[[0.0, 0.0], [30.0, 0.0], [30.0, 30.0]], 20.0);
+        assert_eq!(steps.iter().map(|s| s.0).collect::<Vec<_>>(), [[10.0, 0.0], [30.0, 0.0], [30.0, 20.0]]);
+        assert_eq!(steps[2].1, [0.0, 1.0]);
+    }
+
+    #[test]
     fn strokes_are_simplified_and_arrows_stand_at_the_edges() {
         let line: Vec<[f32; 2]> = (0..50).map(|i| [i as f32 * 3.0, 10.0]).collect();
-        assert_eq!(simplify(&line), [[0.0, 10.0], [147.0, 10.0]]);
-        assert_eq!(simplify(&[[0.0, 0.0], [10.0, 10.0], [20.0, 0.0]]).len(), 3);
+        assert_eq!(simplify(&line, 0.5), [[0.0, 10.0], [147.0, 10.0]]);
+        assert_eq!(simplify(&[[0.0, 0.0], [10.0, 10.0], [20.0, 0.0]], 0.5).len(), 3);
         let (from, to) = ends([0.0, 0.0], [0.0, 0.0], Some(("", [0.0, 0.0, 100.0, 100.0])), Some(("ellipse", [300.0, 0.0, 100.0, 100.0])));
         assert_eq!((from, to), ([104.0, 50.0], [296.0, 50.0]));
         assert_eq!(ends([1.0, 2.0], [30.0, 40.0], None, None), ([1.0, 2.0], [30.0, 40.0]));

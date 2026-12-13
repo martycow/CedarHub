@@ -171,7 +171,7 @@ fn screenshots(s: &State, t: &Theme, page: &GamePage, scale: f32) -> El {
             .pin(Some(4.0), Some(4.0), Some(4.0), Some(4.0))
             .transition(Transition::offset(22.0, 0.0).combined(Transition::opacity()))
             .transition_motion(Curve::tween(0.6, Easing::EASE_OUT), Curve::tween(0.45, Easing::EASE_IN))
-            .child(picture);
+            .child(picture).children(super::kit::stars(t, s.stars(rel)));
         shots = shots.child(el().key(format!("game-panel:{panel}")).role("button").label(format!("Open the screenshot {label}")).focusable(true)
             .grow(1.0).w(0.0).min_w(0.0).h(132.0).cut(t.bg, t.line_dim).hot(t).focus_ring(2.0, 2.0, t.focus)
             .on_press_tx(move |s: &mut State, tx| {

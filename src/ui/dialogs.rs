@@ -22,6 +22,7 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Name(op) => name(s, t, op),
         Prompt::Link => link(s, t),
         Prompt::Tags => tags(s, t),
+        Prompt::NewTask => super::newtask::dialog(s, t),
         Prompt::Picture => picture(s, t),
         Prompt::Palette => palette(s, t),
         Prompt::Graph => graph(s, t),
@@ -232,6 +233,7 @@ fn picture(s: &State, t: &Theme) -> El {
         };
         let place = item.rel.parent().map(crate::workspace::slashed).filter(|d| !d.is_empty()).unwrap_or_else(|| "project folder".to_string());
         let taken = refs.is_some_and(|refs| refs.iter().any(|r| r.rel.as_ref() == Some(&item.rel)));
+        let shown = shown.children(stars(t, s.stars(&item.rel)));
         tiles = tiles.child(col().key(path_key("picture", &item.rel)).role("option").checked(taken).label(format!("{} {}", if refs.is_none() { "Insert" } else if taken { "Drop" } else { "Take" }, crate::workspace::slashed(&item.rel))).help(crate::workspace::slashed(&item.rel)).focusable(true)
             .w(side + 12.0).padding(6.0).gap(3.0).cut(if taken { t.selected } else { t.bg }, if taken { t.accent } else { t.line_dim }).hot(t).focus_ring(2.0, 2.0, t.focus)
             .child(shown)
@@ -242,14 +244,14 @@ fn picture(s: &State, t: &Theme) -> El {
     }
     let mut list = col().w_full().gap(10.0).child(tiles);
     if found.is_empty() {
-        let (title, about) = if s.pictures.is_empty() { ("No pictures yet", "The project has no pictures yet. Take one from the disk: it is copied into attachments/.") } else { ("Nothing found", "No picture has these words in its path.") };
+        let (title, about) = if s.pictures.is_empty() { ("No pictures yet", "The project has no pictures yet. Take one from the disk: it is copied into attachments/.") } else { ("Nothing found", "No picture in this folder has these words, tags and stars. The project folder at the left looks everywhere.") };
         list = list.child(empty(t, "pictures-none", title, about, false));
     }
     if found.len() > s.picture_shown {
         list = list.child(row().child(button(t, "pictures-more", &format!("More ({} left)", found.len() - s.picture_shown), false, false)
             .on_press(|s: &mut State| s.picture_shown += crate::app::PICTURE_PAGE)));
     }
-    let search = boxed_input(t, &s.picture_query, "picture-search", "Narrow the pictures by words of the path", "search by name or folder")
+    let search = boxed_input(t, &s.picture_query, "picture-search", "Narrow the pictures by words of the path and by tags", "name, folder or #tag")
         .on_edit(|s: &mut State| { let now = s.picture_query.text.clone(); if s.typed(&now) { s.picture_shown = crate::app::PICTURE_PAGE; } &mut s.picture_query });
     let mut sizes = segments(t, "Preview size").key("picture-tiles");
     for (id, label, help) in [("s", "S", "Small previews"), ("", "M", "Middle previews"), ("l", "L", "Large previews")] {
@@ -257,6 +259,7 @@ fn picture(s: &State, t: &Theme) -> El {
             .on_press(move |s: &mut State| s.set_media_tile(id)));
     }
     let (title, about, done) = match refs {
+        None if s.picture_use != crate::app::PictureUse::Text => ("Pick a picture", "A picture from the disk is first copied into attachments/ in the project; nothing is replaced.".to_string(), "Cancel"),
         None => ("Insert a picture", "It goes into the text at the caret as a Markdown image on its own line. A picture from the disk is first copied into attachments/ in the project; nothing is replaced.".to_string(), "Cancel"),
         Some(refs) => ("Reference pictures", format!("{} of {} taken. A press takes a picture or drops it again. Pictures are only read: one from the disk is not copied into the project.", refs.len(), crate::leonardo::MAX_REFS), "Done"),
     };
@@ -264,15 +267,62 @@ fn picture(s: &State, t: &Theme) -> El {
         (Some(crate::app::Notice::Error(e)), Some(_)) => Some(words(t, e.clone(), t.danger).key("picture-error")),
         _ => None,
     };
+    let mut rated = segments(t, "Stars").key("picture-stars");
+    for (n, id, label, help) in [(None, "any", "Any", "Pictures with any stars or none"), (Some(1), "1", "1+", "One star or more"), (Some(2), "2", "2+", "Two stars or more"), (Some(3), "3", "3", "Three stars"), (Some(0), "0", "None", "Without stars")] {
+        rated = rated.child(segment(t, &format!("picture-stars:{id}"), label, s.picture_stars == n).label(help.to_string()).help(help.to_string()).px(9.0)
+            .children(n.is_some_and(|n| n > 0).then(|| icon(icons::STAR, (7.0, 7.0), 1.5, t.warn)))
+            .on_press(move |s: &mut State| (s.picture_stars, s.picture_shown) = (n, crate::app::PICTURE_PAGE)));
+    }
+    // The tags of these pictures: a press puts one into the search, the next takes it out.
+    let counts = s.picture_tag_counts();
+    let words: Vec<String> = s.picture_query.text.split_whitespace().map(str::to_lowercase).collect();
+    let chips = (!counts.is_empty()).then(|| row().key("picture-tags").role("group").label("Tags of the pictures").w_full().gap(6.0).items_center().flex_wrap().children(counts.into_iter().take(14).map(|(name, count)| {
+        let (on, press) = (words.contains(&format!("#{name}")), name.clone());
+        row().key(format!("picture-tag:{name}")).role("checkbox").label(format!("Tag {name}, {count} pictures")).checked(on).focusable(true).gap(4.0).items_center().hot(t).focus_ring(2.0, 2.0, t.focus)
+            .opacity(if on || !words.iter().any(|w| w.starts_with('#')) { 1.0 } else { 0.5 })
+            .child(tag_chip(t, &name, s.file_tag_color(&name))).child(text(count.to_string()).font(t.small).color(t.muted))
+            .on_press(move |s: &mut State| s.picture_tag(&press))
+    })));
+    let high = tall(t, 380.0, 200.0, 1100.0);
+    let pictures = col().grow(1.0).w(0.0).min_w(0.0).gap(10.0).children(chips)
+        .child(col().key("pictures-scroll").w_full().h(high).scroll(ScrollSpec { stick_bottom: false }).child(list.pr(14.0)).scroll_bar_styled(bars(t, false)));
+    let tree = col().w(if t.window.0 < 1100.0 { 190.0 } else { 250.0 }).child(well(t, "picture-tree", high + 30.0, picture_tree(s, t)).h(high + 30.0));
     let body = col().w_full().gap(10.0)
-        .child(row().w_full().gap(10.0).items_center().child(in_box(t, search).grow(1.0)).child(sizes))
+        .child(row().w_full().gap(10.0).items_center().flex_wrap().child(in_box(t, search).grow(1.0).min_w(200.0)).child(rated).child(sizes))
         .children(failed)
-        .child(col().key("pictures-scroll").w_full().h(tall(t, 330.0, 220.0, 1100.0)).scroll(ScrollSpec { stick_bottom: false }).child(list.pr(14.0)).scroll_bar_styled(bars(t, false)));
+        .child(row().w_full().gap(14.0).items_start().child(tree).child(pictures));
     // As large as the window allows, with room around it.
     let disk = button(t, "picture-file", "From disk...", refs.is_none(), false).help(if refs.is_none() { "Pick a picture file on this computer; it is copied into the project" } else { "Pick picture files anywhere on this computer" }).on_press_tx(|s: &mut State, tx| s.ask_picture_file(tx));
     let done = button(t, "prompt-cancel", done, refs.is_some(), false).autofocus().on_press(|s: &mut State| s.prompt_cancel());
     Dialog::new(title, "media", (t.window.0 - 88.0).clamp(640.0, 1320.0)).about(about)
         .open(t, |s: &mut State| s.prompt_cancel(), body, if refs.is_none() { vec![done, gap(), disk] } else { vec![disk, gap(), done] })
+}
+
+/// The project's folders at the left of the picture picker, each with how many pictures lie in
+/// it and below. A press shows those.
+fn picture_tree(s: &State, t: &Theme) -> El {
+    let mut list = col().w_full().gap(1.0).role("tree").label("Folders of the project").focus_group();
+    for (rel, parent, count) in s.picture_tree() {
+        let (depth, on) = (rel.components().count(), s.picture_dir == rel);
+        let name = if depth == 0 { s.root.as_ref().map(|r| r.name()).unwrap_or_default() } else { rel.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+        let open = depth == 0 || s.picture_open.contains(rel);
+        let (go, fold) = (rel.to_path_buf(), rel.to_path_buf());
+        let chevron = if parent && depth > 0 {
+            el().key(path_key("picture-fold", rel)).role("button").label(format!("{} the folders in {name}", if open { "Hide" } else { "Show" })).focusable(true)
+                .size(18.0, 28.0).center().focus_ring(2.0, -2.0, t.focus)
+                .child(if open { icon(icons::CHEVRON_DOWN, (5.0, 3.0), 1.5, t.muted) } else { icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 1.5, t.muted) })
+                .on_press(move |s: &mut State| s.picture_fold(&fold))
+        } else {
+            el().size(18.0, 28.0)
+        };
+        list = list.child(pick(t, path_key("picture-dir", rel), format!("{name}, {count} pictures"), on).role("treeitem").min_h(28.0).pl(depth.saturating_sub(1) as f32 * 14.0).pr(8.0).gap(6.0)
+            .child(chevron)
+            .child(if crate::workspace::is_required(rel) { sprite(super::sprites::folder(rel), 16.0, t.scale) } else { layered(&[(icons::FOLDER, t.folder), (icons::FOLDER_SHADE, t.folder_shade)], (11.0, 8.0), 1.5) })
+            .child(el().grow(1.0).min_w(0.0).child(text(name).font(t.body).color(if count == 0 && !on { t.muted } else { t.text }).truncate()))
+            .children((count > 0).then(|| text(count.to_string()).font(t.mono_small).color(t.muted)))
+            .on_press(move |s: &mut State| s.picture_folder(&go)));
+    }
+    list
 }
 
 /// The palette (Cmd+K): one field, and under it the commands and what the project holds for

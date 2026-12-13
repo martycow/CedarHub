@@ -499,13 +499,14 @@ fn tags(s: &State, t: &Theme, task: &store::Task) -> El {
     col().w_full().gap(8.0).children((!task.tags.is_empty()).then_some(on)).child(picker)
 }
 
-/// The calendar of the open task's due date: one month, Monday first. A press on a day puts
+/// The calendar of the due date of the open task, or of a new one: one month, Monday first. A press on a day puts
 /// the date into the Due field.
 pub fn calendar(s: &State, t: &Theme) -> El {
     let Some((year, month)) = s.calendar else { return el() };
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let (days, first) = store::month_shape(year, month);
-    let picked = s.task_draft.as_ref().map(|d| d.extra.text.trim().to_string()).unwrap_or_default();
+    let fresh = s.prompt == Some(crate::app::Prompt::NewTask);
+    let picked = if fresh { s.new_task.due.text.trim().to_string() } else { s.task_draft.as_ref().map(|d| d.extra.text.trim().to_string()).unwrap_or_default() };
     let cell = 38.0;
     let step = |key: &str, path: &'static str, name: &str, by: i32| el().key(key.to_string()).role("button").label(name.to_string()).help(name.to_string()).focusable(true)
         .size(32.0, 32.0).center().cut(t.paper_inset, t.edge).hot(t).focus_ring(2.0, 2.0, t.focus)

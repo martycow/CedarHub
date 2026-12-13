@@ -242,6 +242,12 @@ pub fn tag_chip(t: &Theme, name: &str, color: i64) -> El {
     el().h(20.0).px(7.0).center().cut(fill, fill).child(text(name.to_string()).font(t.small).color(t.on_tag))
 }
 
+/// The stars of a file over the lower right corner of its small picture; nothing without any.
+pub fn stars(t: &Theme, n: i64) -> Option<El> {
+    (n > 0).then(|| row().key("stars").label(format!("{n} of 3 stars")).pin(None, None, Some(2.0), Some(2.0)).h(13.0).px(3.0).gap(2.0).items_center().fill(t.bar.alpha(0.86))
+        .children((0..n).map(|_| icon(icons::STAR, (7.0, 7.0), 1.0, rune::color::hex("#FFD170").expect("a colour of the code")))))
+}
+
 /// A key of the keyboard.
 pub fn keycap(t: &Theme, name: &str) -> El {
     el().h(18.0).px(5.0).center().cut(t.bar, t.line_dim).child(text(name.to_string()).font(t.mono_small).color(t.muted))

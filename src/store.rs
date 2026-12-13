@@ -1638,7 +1638,7 @@ impl Store {
     /// Puts a picture (`image`, target a file path), a note (`note`, body its text) or a block
     /// (`block`, target its id) on a board.
     pub fn add_board_item(&self, board: &str, kind: &str, target: &str, body: &str, x: f64, y: f64) -> Result<i64> {
-        one_of(kind, &[("image", ""), ("note", ""), ("text", ""), ("shape", ""), ("container", ""), ("block", "")])?;
+        one_of(kind, &[("image", ""), ("note", ""), ("text", ""), ("shape", ""), ("container", ""), ("block", ""), ("forest", ""), ("waterfall", ""), ("save", ""), ("resource", ""), ("npc", "")])?;
         if body.chars().count() > MAX_BOARD_NOTE {
             return Err(StoreError::Invalid(format!("A note is up to {MAX_BOARD_NOTE} characters")));
         }
@@ -1659,6 +1659,20 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Lets a mark of a map stand for another block (or for none), under the name `body`.
+    pub fn set_board_target(&self, id: i64, target: &str, body: &str) -> Result<()> {
+        let body: String = body.chars().take(MAX_BOARD_TEXT).collect();
+        self.conn.execute("UPDATE board_item SET target = ?2, body = ?3 WHERE id = ?1", params![id, target, body])?;
+        Ok(())
+    }
+
+    /// Where blocks stand on boards and maps, by the name of the board.
+    pub fn block_uses(&self) -> Result<Vec<crate::resources::Use>> {
+        let mut q = self.conn.prepare("SELECT i.target, b.id, b.kind, b.title, count(*), min(i.id) FROM board_item i JOIN board b ON b.id = i.board_id WHERE i.kind IN ('block', 'resource', 'npc') AND i.target <> '' GROUP BY i.target, b.id ORDER BY b.title, b.id")?;
+        let rows = q.query_map([], |r| Ok(crate::resources::Use { block: r.get(0)?, board: r.get(1)?, kind: r.get(2)?, title: r.get(3)?, count: r.get(4)?, item: r.get(5)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Puts a board back to what it held before: exactly these things, lines and paths, under

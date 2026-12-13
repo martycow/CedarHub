@@ -571,6 +571,7 @@ fn page_title(tab: Tab) -> &'static str {
         Tab::Log => "Dev log",
         Tab::Boards => "Boards",
         Tab::Maps => "World maps",
+        Tab::Resources => "Resources",
         Tab::Dialogues => "Dialogues",
         Tab::Data => "Data Tables",
         Tab::Texts => "Localization",
@@ -586,6 +587,7 @@ fn page_actions(s: &State, t: &Theme) -> Vec<El> {
         Tab::Tasks if s.root.is_some() => super::tasks::new_task(s, t),
         Tab::Blocks if s.root.is_some() => super::record::new_block(s, t),
         Tab::Boards | Tab::Maps if s.root.is_some() => super::boards::head(s, t),
+        Tab::Resources if s.root.is_some() => super::resources::head(s, t),
         Tab::Documents if s.root.is_some() => super::documents::new_document(s, t),
         Tab::Dialogues if s.root.is_some() => super::dialogues::head(s, t),
         Tab::Data if s.root.is_some() => super::sheets::head(s, t),
@@ -608,6 +610,7 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
         "board-put" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::add_menu(s, t)),
         "board-more" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::more_menu(s, t)),
         "board-shapes" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::shapes_menu(s, t)),
+        "board-elements" if s.board.is_some() && s.tab == Tab::Maps => Some(super::boards::elements_menu(s, t)),
         "board-arrange" if s.board_pick.is_some() && s.tab.canvas().is_some() => Some(super::boards::arrange_menu(s, t)),
         "block-status" if s.block_draft.is_some() => Some(super::record::status_menu(s, t)),
         "block-sort" if s.tab == Tab::Blocks => Some(super::record::sort_menu(s, t)),
@@ -646,6 +649,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Overview => (el(), super::overview::overview_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Dialogues => (super::dialogues::list(s, &t), super::dialogues::panel(s, &t)),
         None if s.tab == Tab::Data => (super::sheets::list(s, &t), super::sheets::panel(s, &t)),
+        None if s.tab == Tab::Resources => (el(), super::resources::page(s, &t)),
         None if s.tab == Tab::Texts => (el(), super::texts::page(s, &t)),
         None if s.tab == Tab::Music => (el(), super::music::page(s, &t)),
         None if s.tab == Tab::Tools => (el(), super::tools::page(s, &t)),
@@ -661,7 +665,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = row().w_full().grow(1.0).min_h(0.0).px(12.0).pb(12.0);
     // Some have no list beside them, and some give way to the text.
     let alone = match s.tab {
-        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps | Tab::Texts | Tab::Music | Tab::Tools => true,
+        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps | Tab::Resources | Tab::Texts | Tab::Music | Tab::Tools => true,
         Tab::Dialogues => s.talk.list.is_empty() || super::dialogues::narrow(s, &t),
         Tab::Data => s.sheets.list.is_empty() || super::sheets::narrow(s, &t),
         Tab::Tasks => s.task_draft.is_none() || !super::record::list_shown(s, &t, Kind::Task),
@@ -718,6 +722,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(prompt) = &s.prompt {
         root = root.child(super::dialogs::prompt(s, &t, prompt));
+        if *prompt == Prompt::NewTask && s.calendar.is_some() {
+            root = root.child(super::record::calendar(s, &t));
+        }
     } else if s.tree_menu.is_some() {
         root = root.child(tree_menu(s, &t, cx.window_size()));
     } else if s.calendar.is_some() && s.tab == Tab::Tasks && s.task_draft.is_some() {
@@ -733,6 +740,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.prompt == Some(Prompt::Palette) && !ev.mods.alt && !ev.mods.cmd && matches!(ev.key, Key::Up | Key::Down) {
         s.palette_step(if ev.key == Key::Up { -1 } else { 1 });
+        return true;
+    }
+    if s.prompt == Some(Prompt::NewTask) && s.calendar.is_none() && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+        s.new_task_create(false, tx);
         return true;
     }
     if s.prompt.is_some() || ev.mods.alt {
@@ -804,8 +815,8 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.save();
         true
     } else if ev.is_command('n') && !s.settings_open {
-        // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Tools) { tx.focus(match s.tab { Tab::Documents => "document-new", Tab::Dialogues => "talk-new", Tab::Data => "sheet-name", Tab::Texts => "text-new", Tab::Music => "piece-new", _ => "record-new" }, true) }
+        // A new file in Files, a new task in Tasks; elsewhere the caret goes to the "new block" field.
+        if s.tab == Tab::Files { s.ask_new_file() } else if s.tab == Tab::Tasks { s.ask_new_task(None, None) } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Tools) { tx.focus(match s.tab { Tab::Documents => "document-new", Tab::Dialogues => "talk-new", Tab::Data => "sheet-name", Tab::Texts => "text-new", Tab::Music => "piece-new", Tab::Resources => "resource-new", _ => "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

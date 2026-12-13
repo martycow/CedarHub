@@ -16,6 +16,8 @@ mod inbox;
 mod log;
 mod media;
 mod music;
+mod newtask;
+mod resources;
 pub use music::show_notes;
 mod overview;
 pub mod read;

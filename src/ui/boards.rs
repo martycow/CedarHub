@@ -7,6 +7,7 @@ use rune_kit::ScrollBar;
 use super::icons::{self, icon};
 use super::kit::{Item, boxed_input, button, caption, danger_button, divider, in_box, menu, menu_button, more_button, on_accent, segment, segments, small_button};
 use super::shell;
+use super::sprites;
 use super::theme::{Cut, Theme};
 use super::view::bars;
 use crate::app::{BOARD_SIZE, State};
@@ -123,6 +124,25 @@ fn shapes<'a>(s: &'a State, t: &'a Theme, key: &'a str) -> impl Iterator<Item = 
     }))
 }
 
+/// What a world map is made of: ways drawn by hand, land, and marks.
+pub fn elements_menu(s: &State, t: &Theme) -> El {
+    let glyph = |art: &str| el().size(20.0, 20.0).center().child(sprites::sprite(art, 16.0, t.scale));
+    let tool = |key: &str, tool: Tool, art: &str| Item::new(format!("board-element:{key}"), tool.name(), move |s, _| s.set_board_tool(tool)).mark(s.desk.tool == tool).glyph(glyph(art));
+    let mark = |key: &'static str, name: &str, art: &str| Item::new(format!("board-element:{key}"), name, move |s, tx| {
+        s.board_add_mark(key);
+        show_new(s, tx);
+        tx.focus("board-typing", true);
+    }).glyph(glyph(art));
+    menu(t, "board-elements", "Elements of the map", Align::Start, vec![
+        Item::head("Ways, drawn by hand"),
+        tool("road", Tool::Road, "road"), tool("sidewalk", Tool::Sidewalk, "sidewalk"), tool("trail", Tool::Trail, "trail"), tool("bridge", Tool::Bridge, "bridge"),
+        Item::head("Land"),
+        tool("forest", Tool::Forest, "woods"), tool("waterfall", Tool::Waterfall, "waterfall"),
+        Item::head("Marks with a name"),
+        mark("save", "Save point", "save"), mark("resource", "Resource", "resource"), mark("npc", "NPC", "npc"),
+    ])
+}
+
 pub fn shapes_menu(s: &State, t: &Theme) -> El {
     menu(t, "board-shapes", "Shapes", Align::Start, shapes(s, t, "board-tool").collect())
 }
@@ -195,7 +215,12 @@ fn tools(s: &State, t: &Theme) -> El {
         .child(tool(Tool::Eraser, icons::ERASER));
     if map(s) {
         let on = s.board_pick.is_some();
+        let (open, used) = (s.menu.as_deref() == Some("board-elements"), s.desk.tool.way().or(s.desk.tool.land()).is_some());
         bar = bar.child(divider(t.line_dim, 22.0).mx(4.0))
+            .child(row().key("menu:board-elements").role("button").label("Elements of the map").help("Road, sidewalk, woodland, forest trail, bridge, waterfall, save point, resource, NPC").focusable(true).expanded(open)
+                .h(34.0).px(8.0).gap(7.0).items_center().cut(if used || open { t.accent.alpha(0.18) } else { t.bar.alpha(0.0) }, if used || open { t.accent } else { t.bar.alpha(0.0) }).hot(t).focus_ring(2.0, 0.0, t.focus)
+                .child(sprites::sprite("woods", 16.0, t.scale)).child(text("Elements").font(t.body).color(t.text))
+                .on_press(|s: &mut State| s.toggle_menu("board-elements")))
             .child(tool_button(t, "board-path", "Path: joins the picked thing to another. Press Path, then the other thing; the same again removes the path.", icons::PATH, s.board_link.is_some()).role("button")
                 .focusable(on).disabled(!on).opacity(if on { 1.0 } else { 0.4 }).on_press(|s: &mut State| s.board_path()));
     }
@@ -244,7 +269,9 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
     let line = || row().gap(4.0).items_center().flex_wrap();
     let seg = |key: String, name: &str, help: &str, on: bool| segment(t, &key, name, on).px(9.0).help(help.to_string());
     let mut first = line();
-    if drawing || !texts.is_empty() || !places.is_empty() {
+    // A way and a piece of land have colours of their own.
+    let plain = s.desk.tool.way().is_none() && s.desk.tool.land().is_none();
+    if (drawing && plain) || !texts.is_empty() || !places.is_empty() {
         let mut colors = row().key("board-colors").role("radiogroup").label("Colour").items_center();
         for n in 0..board::COLORS {
             let name = if n == 0 { "The ink colour".to_string() } else { format!("Colour {n}") };
@@ -252,12 +279,15 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         }
         first = first.child(colors);
     }
-    if drawing {
+    if drawing && s.desk.tool.shape().is_none() && s.desk.tool.land().is_none() {
         let mut widths = segments(t, "Width of the line").key("board-widths");
         for (n, (name, _)) in board::WIDTHS.iter().enumerate() {
             widths = widths.child(seg(format!("board-width:{name}"), name, "The width of what is drawn next", s.desk.width.0 == n).on_press(move |s: &mut State| s.desk.width = board::Width(n)));
         }
         first = first.child(widths);
+    }
+    if drawing && !plain {
+        first = first.child(el().px(6.0).child(text(s.desk.tool.about()).font(t.small).color(t.muted)));
     }
     if !picks.is_empty() {
         if picks.len() > 1 {
@@ -265,7 +295,7 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         }
         let target = s.board_pick.and_then(|id| s.board_item(id)).and_then(|i| match i.kind.as_str() {
             "image" => Some(crate::find::Ref::File(std::path::PathBuf::from(&i.target))),
-            "block" => s.blocks.iter().any(|b| b.id == i.target).then(|| crate::find::Ref::Record(crate::store::Kind::Block, i.target.clone())),
+            "block" | "resource" | "npc" => s.blocks.iter().any(|b| b.id == i.target).then(|| crate::find::Ref::Record(crate::store::Kind::Block, i.target.clone())),
             _ => None,
         });
         if let Some(to) = target {
@@ -314,17 +344,27 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         }
         line().key("board-text-bar").role("toolbar").label("How the picked texts look").child(sizes).child(sides).child(looks).child(inks)
     });
-    Some(col().key("board-context").role("toolbar").label("What is picked").padding(6.0).gap(6.0).max_w(room).cut(t.bar, t.line_dim).child(first).children(marks).children(second))
+    // What a mark can stand for: the resources of the game, or its characters.
+    let offers = s.board_offers();
+    let offers = (!offers.is_empty()).then(|| {
+        let more = offers.len().saturating_sub(10);
+        let what = if s.board_pick.and_then(|id| s.board_item(id)).is_some_and(|i| i.kind == "npc") { "Character" } else { "Resource" };
+        line().key("board-offers").role("group").label(format!("{what}: pick what this mark stands for")).child(el().px(4.0).child(caption(t, what, t.muted)))
+            .children(offers.into_iter().take(10).map(|(id, name)| {
+                let pick = id.clone();
+                el().key(format!("board-offer:{id}")).role("button").label(format!("This is {name}")).focusable(true).h(28.0).px(9.0).max_w(200.0).center().cut(t.panel, t.line_dim).hot(t).focus_ring(2.0, 0.0, t.focus)
+                    .child(text(name).font(t.small).color(t.text).truncate())
+                    .on_press(move |s: &mut State| s.board_stand_for(&pick))
+            }))
+            .children((more > 0).then(|| text(format!("+{more}: type to narrow")).font(t.small).color(t.muted)))
+    });
+    Some(col().key("board-context").role("toolbar").label("What is picked").padding(6.0).gap(6.0).max_w(room).cut(t.bar, t.line_dim).child(first).children(marks).children(offers).children(second))
 }
 
 /// The picked path of a map: its name, where it leads and what it is.
 fn path_bar(s: &State, t: &Theme, name: &rune::TextEdit, path: &crate::store::BoardEdge, room: f32) -> El {
     let title = |id: i64| {
-        let name = s.board_item(id).map(|i| match i.kind.as_str() {
-            "block" => s.blocks.iter().find(|b| b.id == i.target).map_or(String::new(), |b| b.title.clone()),
-            "image" => i.target.rsplit('/').next().unwrap_or_default().to_string(),
-            _ => i.body.clone(),
-        }).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "the other end".to_string());
+        let name = s.board_item(id).map(|i| s.board_name(i)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "the other end".to_string());
         if name.chars().count() > 18 { name.chars().take(17).chain(['…']).collect() } else { name }
     };
     let seg = |key: String, name: &str, help: &str, on: bool| segment(t, &key, name, on).px(9.0).help(help.to_string());
@@ -451,6 +491,18 @@ fn dots(t: &Theme) -> Shape {
     grid
 }
 
+/// The field a text of the board is typed into, in its own place.
+fn typing(t: &Theme, edit: &rune::TextEdit, font: rune::TextStyle, ink: Color, align: Align, hint: &str) -> El {
+    text_input(edit, font).key("board-typing").label("The text on the board").color(ink).align(align)
+        .placeholder(hint.to_string(), ink.alpha(0.7)).w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+        .on_edit(|s: &mut State| match &mut s.desk.text {
+            Some((_, edit)) => edit,
+            None => &mut s.board_new,
+        })
+        .on_input_change(|s: &mut State, _| s.board_typed())
+        .on_escape(|s: &mut State, _| s.board_text_done())
+}
+
 /// What one thing of the board shows: its name for a screen reader, and its face.
 fn face(s: &State, t: &Theme, item: &BoardItem, scale: f32, ink: Color, filled: bool) -> (String, El) {
     let (id, [_, _, w, h]) = (item.id, s.board_rect(item));
@@ -465,11 +517,13 @@ fn face(s: &State, t: &Theme, item: &BoardItem, scale: f32, ink: Color, filled: 
             };
             let caption = s.settings.board_names.then(|| el().key(format!("board-name:{id}")).pin(Some(0.0), None, Some(0.0), Some(0.0)).h(20.0).px(6.0).justify_center().fill(t.bar.alpha(0.82))
                 .child(text(name.clone()).font(t.small).color(t.text).w_full().truncate()));
-            (name, el().w_full().h_full().child(face).children(caption))
+            // Over the caption, so that both can be read.
+            let stars = super::kit::stars(t, s.stars(&rel)).map(|row| if caption.is_some() { row.pin(None, None, Some(2.0), Some(22.0)) } else { row });
+            (name, el().w_full().h_full().child(face).children(caption).children(stars))
         }
         "block" => match s.blocks.iter().find(|b| b.id == item.target) {
             Some(block) => {
-                let about = block.body_md.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && !l.to_lowercase().starts_with("aliases:")).unwrap_or("").to_string();
+                let about = crate::resources::about(&block.body_md);
                 let mark = usize::try_from(item.mark - 1).ok().and_then(|n| board::MARKS.get(n)).map(|(name, color)| el().key(format!("board-marked:{id}")).h(18.0).px(6.0).center().cut(t.tags[color % t.tags.len()], t.tags[color % t.tags.len()])
                     .child(text(name.to_string()).font(t.small).color(t.on_tag)));
                 (block.title.clone(), col().w_full().gap(3.0)
@@ -480,19 +534,38 @@ fn face(s: &State, t: &Theme, item: &BoardItem, scale: f32, ink: Color, filled: 
             }
             None => ("block gone".to_string(), col().w_full().child(gone("block gone"))),
         },
+        kind if board::is_mark(kind) => {
+            let name = s.board_name(item);
+            let lost = !item.target.is_empty() && !s.blocks.iter().any(|b| b.id == item.target);
+            let shown = if lost { format!("{name} (gone)") } else if name.is_empty() { match kind { "save" => "Save point", "npc" => "NPC", _ => "Resource" }.to_string() } else { name.clone() };
+            let picture = s.block_picture(&item.target).and_then(|rel| s.board_image(rel, 60.0 * s.desk.zoom.0, scale));
+            let picture = match picture {
+                Some(image) => el().size(60.0, 60.0).padding(2.0).cut(t.bar, t.line).child(el().size(56.0, 56.0).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear))
+                    .child(el().pin(None, None, Some(-6.0), Some(-6.0)).child(sprites::sprite(kind, 16.0, scale))),
+                None => sprites::sprite(kind, 48.0, scale),
+            };
+            let plate = |inner: El| el().max_w(w).min_h(20.0).px(6.0).center().fill(t.bar.alpha(0.86)).child(inner);
+            let label = match &s.desk.text {
+                Some((open, edit)) if *open == id => plate(typing(t, edit, t.small, t.text, Align::Center, if kind == "resource" { "Which resource?" } else { "Name" })).w_full().border(1.0, t.accent),
+                _ => plate(text(shown.clone()).font(t.small).color(if lost { t.danger } else { t.text }).align(Align::Center).wrap_anywhere().max_lines(2)),
+            };
+            (shown, col().w_full().gap(3.0).items_center().child(picture).child(label))
+        }
+        kind if board::is_land(kind) => {
+            let plate = |inner: El| el().px(8.0).py(3.0).fill(t.bar.alpha(0.86)).child(inner);
+            let label = match &s.desk.text {
+                Some((open, edit)) if *open == id => Some(plate(typing(t, edit, t.body, t.text, Align::Center, "Name")).w((w - 12.0).min(220.0))),
+                _ => (!item.body.trim().is_empty()).then(|| plate(text(item.body.clone()).font(t.body).color(t.text).align(Align::Center).wrap_anywhere()).max_w(w - 12.0)),
+            };
+            (item.body.clone(), el().w_full().h_full().child(sprites::land(kind, w, h))
+                .children(label.map(|l| row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center().justify_center().child(l))))
+        }
         kind => {
             let font = [t.small, t.body, t.heading, t.display][item.text_size.clamp(0, 3) as usize];
             let align = [Align::Start, Align::Center, Align::End][item.align.clamp(0, 2) as usize];
             let area = kind == "container";
             (item.body.clone(), match &s.desk.text {
-                Some((open, edit)) if *open == id => col().w_full().child(text_input(edit, font).key("board-typing").label("The text on the board").color(ink).align(align)
-                    .placeholder(if area { "Subtitle" } else { "Type here" }.to_string(), ink.alpha(0.7)).w_full().caret(if filled { ink } else { t.accent_hi }, t.focus.alpha(0.45))
-                    .on_edit(|s: &mut State| match &mut s.desk.text {
-                        Some((_, edit)) => edit,
-                        None => &mut s.board_new,
-                    })
-                    .on_input_change(|s: &mut State, _| s.board_typed())
-                    .on_escape(|s: &mut State, _| s.board_text_done())),
+                Some((open, edit)) if *open == id => col().w_full().child(typing(t, edit, font, ink, align, if area { "Subtitle" } else { "Type here" }).caret(if filled { ink } else { t.accent_hi }, t.focus.alpha(0.45))),
                 _ if area && item.body.trim().is_empty() => el(),
                 _ => col().w_full().child(text(item.body.clone()).font(font).color(ink).align(align).w_full().wrap_anywhere()),
             })
@@ -518,7 +591,9 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
     };
     let (name, body) = face(s, t, item, scale, ink, filled);
     let clear = t.paper.alpha(0.0);
+    let (mark, land) = (board::is_mark(&item.kind), board::is_land(&item.kind));
     let line = match item.kind.as_str() {
+        _ if mark || land => clear,
         "shape" => clear,
         _ if writes && item.look == 2 => clear,
         _ if area && item.color == 0 => t.ink_muted,
@@ -529,6 +604,7 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
     };
     let fill = match item.kind.as_str() {
         "image" => t.paper_inset,
+        _ if mark || land => clear,
         "shape" => clear,
         _ if yellow => fixed(NOTE.0),
         _ if filled => own,
@@ -582,9 +658,11 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
         })
         .child(body)
         .children(locked.then(|| el().key(format!("board-locked:{id}")).label("Locked").pin(None, Some(4.0), Some(4.0), None).size(16.0, 16.0).center().fill(t.bar.alpha(0.82)).child(icon(icons::LOCK, (7.0, 8.0), 1.0, t.text))));
-    thing = if item.kind == "image" {
+    thing = if item.kind == "image" || land {
         // Nothing stands between two docked pictures.
         thing.h(h).fill(fill).clip_rounded(0.0)
+    } else if mark {
+        thing.min_h(44.0).on_layout(move |s: &mut State, r| { s.desk.heights.insert(id, r[3]); })
     } else {
         thing.min_h((item.h as f32).max(44.0)).padding(if writes && !slip { 6.0 } else { 10.0 }).cut(fill, line)
             .on_layout(move |s: &mut State, r| { s.desk.heights.insert(id, r[3]); })
@@ -599,13 +677,81 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
             Shape::new().stroke_with(board::outline(&which, [2.0, 2.0, w - 4.0, h - 4.0]), true, 4.0, LineCap::Butt, own)
         });
     }
-    if writes && !locked {
-        thing = thing.help(if area { "Double-click to give it a subtitle. What lies on it moves with it." } else { "Double-click to type in it" }).on_double_press_tx(move |s: &mut State, tx| {
+    if (writes || mark || land) && !locked {
+        thing = thing.help(if item.kind == "resource" {
+            "Double-click to name another resource. A name that is not there yet makes a new one."
+        } else if item.kind == "npc" {
+            "Double-click to name it. The name of a Character block joins it to that block."
+        } else if mark || land {
+            "Double-click to name it"
+        } else if area { "Double-click to give it a subtitle. What lies on it moves with it." } else { "Double-click to type in it" }).on_double_press_tx(move |s: &mut State, tx| {
             s.board_edit(id);
             tx.focus("board-typing", true);
         });
     }
     thing
+}
+
+/// The ways of a world map, from the lowest to the topmost.
+const WAYS: [&str; 4] = ["sidewalk", "trail", "road", "bridge"];
+
+/// Draws the ways. Those of one kind are laid together, edges first, so that they join where
+/// they meet. Their colours are the same in every skin, like those of the land.
+fn ways(all: Vec<(&str, f32, Vec<[f32; 2]>)>) -> Shape {
+    let mut out = Shape::new();
+    for kind in WAYS {
+        let these: Vec<(f32, Vec<[f32; 2]>)> = all.iter().filter(|w| w.0 == kind).map(|(_, wide, points)| (*wide, if kind == "bridge" { points.clone() } else { board::smooth(points) })).collect();
+        let mut lay = |more: f32, hex: &str, cap: LineCap| {
+            for (wide, points) in &these {
+                out = std::mem::take(&mut out).stroke_with(points.clone(), false, (wide + more).max(2.0), cap, fixed(hex));
+            }
+        };
+        match kind {
+            "sidewalk" => {
+                lay(4.0, "#77738F", LineCap::Round);
+                lay(0.0, "#CFCBDD", LineCap::Round);
+            }
+            "trail" => lay(0.0, "#8A5236", LineCap::Round),
+            "road" => {
+                lay(6.0, "#9A93B8", LineCap::Round);
+                lay(0.0, "#4A4663", LineCap::Round);
+            }
+            _ => {
+                lay(8.0, "#3A2026", LineCap::Butt);
+                lay(0.0, "#A06A45", LineCap::Butt);
+            }
+        }
+        for (wide, points) in &these {
+            let across = |out: Shape, step: f32, half: f32, thick: f32, hex: &str| board::along(points, step).into_iter().fold(out, |out, (p, d)| {
+                out.stroke_with(vec![[p[0] - d[1] * half, p[1] + d[0] * half], [p[0] + d[1] * half, p[1] - d[0] * half]], false, thick, LineCap::Butt, fixed(hex))
+            });
+            out = match kind {
+                // Slabs.
+                "sidewalk" => across(out, 22.0, wide / 2.0, 2.0, "#9A93B8"),
+                // Trodden earth: light spots to and fro.
+                "trail" => board::along(points, 9.0).into_iter().enumerate().fold(out, |out, (n, (p, d))| {
+                    let side = [0.22, -0.28, 0.05, -0.12][n % 4] * wide;
+                    out.rect([(p[0] - d[1] * side).round() - 1.5, (p[1] + d[0] * side).round() - 1.5, 3.0, 3.0], fixed(if n % 3 == 0 { "#D9A066" } else { "#B57B4E" }))
+                }),
+                // The broken line in the middle.
+                "road" => board::along(points, 34.0).into_iter().fold(out, |out, (p, d)| {
+                    out.stroke_with(vec![[p[0] - d[0] * 8.0, p[1] - d[1] * 8.0], [p[0] + d[0] * 8.0, p[1] + d[1] * 8.0]], false, (wide / 14.0).max(2.0), LineCap::Butt, fixed("#FFD070"))
+                }),
+                // Planks, and a rail at each side.
+                _ => {
+                    let out = across(out, 9.0, wide / 2.0, 2.0, "#6E4230");
+                    [-1.0, 1.0].into_iter().fold(out, |out, side| {
+                        let off = (wide / 2.0 + 1.0) * side;
+                        let Some(([a, b], d)) = points.first().zip(points.last()).map(|(a, b)| ([*a, *b], [b[0] - a[0], b[1] - a[1]])) else { return out };
+                        let long = d[0].hypot(d[1]).max(1.0);
+                        let off = [-d[1] / long * off, d[0] / long * off];
+                        out.stroke_with(vec![[a[0] + off[0], a[1] + off[1]], [b[0] + off[0], b[1] + off[1]]], false, 4.0, LineCap::Round, fixed("#D99A3C"))
+                    })
+                }
+            };
+        }
+    }
+    out
 }
 
 fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
@@ -624,8 +770,14 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     // From the lowest to the topmost. The paths lie over the containers and over what was sent to
     // the back, and under the rest.
     let order = s.board_order();
-    let ground = order.iter().take_while(|i| i.level < 0 || i.kind == "container").count();
+    let ground = order.iter().take_while(|i| i.level < 0 || board::is_area(&i.kind)).count();
     canvas = canvas.children(order[..ground].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
+    let drawing = match &desk.hand {
+        Some(Hand::Draw(points)) if points.len() > 1 => desk.tool.way().map(|way| (way, board::way_width(way, desk.width), points.clone())),
+        _ => None,
+    };
+    let laid = desk.lines.iter().filter(|l| WAYS.contains(&l.kind.as_str())).map(|l| (l.kind.as_str(), l.width as f32, l.points.clone())).chain(drawing);
+    canvas = canvas.child(el().key("board-ways").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(ways(laid.collect())).a11y_hidden());
     for (n, edge) in s.board_edges.iter().enumerate() {
         let Some((from, to)) = s.board_way(edge) else { continue };
         let on = s.desk.path.as_ref().is_some_and(|(ends, _)| *ends == (edge.a, edge.b));
@@ -669,13 +821,13 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
         }
         drawn = shape;
     };
-    for line in &desk.lines {
+    for line in desk.lines.iter().filter(|l| !WAYS.contains(&l.kind.as_str())) {
         draw(&line.kind, &s.board_route(line), line.width as f32, line_of(t, line.color));
     }
     if let Some(Hand::Draw(points)) = &desk.hand
-        && points.len() > 1
+        && points.len() > 1 && desk.tool.way().is_none()
     {
-        let shape = desk.tool.shape().map(|shape| {
+        let shape = desk.tool.shape().or(desk.tool.land().map(|_| "rectangle")).map(|shape| {
             let mut round = board::outline(shape, board::spanned(points[0], points[1]));
             round.push(round[0]);
             round
@@ -705,12 +857,12 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     if !matches!(desk.tool, Tool::Move | Tool::Pan) {
         return canvas.child(el().key("board-sheet").label(desk.tool.about()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).cursor(Cursor::Crosshair).on_drag(hand));
     }
-    let ([id], Some(item)) = (&picks[..], s.board_pick.and_then(|id| s.board_item(id)).filter(|i| !i.locked)) else { return canvas };
+    let ([id], Some(item)) = (&picks[..], s.board_pick.and_then(|id| s.board_item(id)).filter(|i| !i.locked && !board::is_mark(&i.kind))) else { return canvas };
     // The sides and corners that resize the one picked thing. A picture keeps its shape, so it
     // has only corners. What is as high as its text has no upper ones: that edge would not hold
     // still.
     let (id, [x, y, w, h], knob) = (*id, s.board_rect(item), 12.0 / z);
-    let (picture, all) = (item.kind == "image", matches!(item.kind.as_str(), "image" | "shape" | "container"));
+    let (picture, all) = (item.kind == "image", matches!(item.kind.as_str(), "image" | "shape") || board::is_area(&item.kind));
     let sides: [(&str, i8, i8); 8] = [
         ("board-side:left", -1, 0), ("board-side:right", 1, 0), ("board-side:up", 0, -1), ("board-side:down", 0, 1),
         ("board-corner", 1, 1), ("board-corner:left", -1, 1), ("board-corner:up", 1, -1), ("board-corner:up-left", -1, -1),

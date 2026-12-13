@@ -51,6 +51,8 @@ impl Fixture {
             "board-arrange"
         } else if starts(&["board-names", "board-grid", "board-rename", "board-delete"]) {
             "board-more"
+        } else if starts(&["board-element:"]) {
+            "board-elements"
         } else if starts(&["board-tool:"]) {
             "board-shapes"
         } else if starts(&["document-ai-", "document-picture"]) {
@@ -739,11 +741,22 @@ fn images_open_in_the_viewer_and_show_in_the_live_preview() {
 }
 
 impl Fixture {
-    /// Types `title` into the "new task / block" field of the current section and adds it.
+    /// Makes a task in its dialog, or a block from the field of its section, and opens it.
     fn add(&mut self, title: &str) -> String {
-        self.click("record-new");
-        self.enter(title);
-        self.click("record-add");
+        if self.rt.state.tab == Tab::Tasks {
+            if self.rt.state.task_draft.is_some() && self.rt.find("task-new").is_none() {
+                self.cmd('n');
+            } else {
+                self.click("task-new");
+            }
+            self.click("new-task-title");
+            self.enter(title);
+            self.click("new-task-open");
+        } else {
+            self.click("record-new");
+            self.enter(title);
+            self.click("record-add");
+        }
         let s = &self.rt.state;
         let kind = s.tab.kind().unwrap();
         s.draft(kind).map(|d| d.id.clone()).expect("the new record opens")
@@ -769,8 +782,12 @@ fn the_project_database_appears_with_the_first_record_only() {
     assert!(!f.root().join(".cedarhub").exists(), "browsing creates no database");
 
     f.click("tab:Tasks");
-    f.click("record-add");
-    assert!(f.rt.state.tasks.is_empty(), "a press with no title only puts the caret into the field");
+    f.click("task-new");
+    f.click("new-task-create");
+    assert!(f.rt.state.tasks.is_empty() && f.rt.find("new-task-error").is_some(), "a task needs a title");
+    assert!(!f.root().join(".cedarhub").exists(), "the dialog writes nothing before Create");
+    f.key(Key::Escape);
+    assert!(f.rt.state.prompt.is_none());
     f.add("Record wind");
     assert!(f.root().join(".cedarhub/cedarhub.db").is_file());
     assert_eq!(f.db().tasks().unwrap()[0].title, "Record wind");
@@ -5579,7 +5596,7 @@ fn the_wizard_is_left_without_a_trace() {
 fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
     let mut f = fixture();
     let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Dialogues", "Data Tables", "Localization", "Music", "Media", "Log", "Stats", "Tools", "AI Concepts"]);
+    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "Resources", "GDD", "Dialogues", "Data Tables", "Localization", "Music", "Media", "Log", "Stats", "Tools", "AI Concepts"]);
     f.click("tab:Overview");
     assert!(f.rt.state.game_shown());
     f.click("tab:Generate");
@@ -5766,7 +5783,7 @@ fn a_milestone_shows_its_tasks_and_what_is_in_its_way_and_closes_when_they_are_d
     let goal = f.rt.state.tasks[0].id.clone();
     assert!(f.rt.state.tasks[0].milestone && f.rt.find(&format!("goal-card:{goal}")).is_some());
     f.click(&format!("goal-add:{goal}"));
-    f.click("goal-task-new");
+    f.click("new-task-title");
     f.enter("Walk");
     f.key(Key::Enter);
     let walk = f.rt.state.tasks.iter().find(|t| t.title == "Walk").unwrap().clone();
@@ -6834,4 +6851,183 @@ fn a_macro_does_its_steps_one_after_another() {
     f.rt.update(|s, _| { s.set_tab(Tab::Log); s.run_macro("Morning"); });
     f.settle("the stop", |s| s.shelf.march.is_none());
     assert!(f.error().unwrap_or_default().contains('4') && !f.rt.state.settings_open);
+}
+
+#[test]
+fn a_new_task_is_filled_in_in_a_dialog_of_its_own() {
+    let mut f = fixture();
+    f.click("tab:Tasks");
+    f.click("column-add:doing");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::NewTask));
+    f.click("new-task-title");
+    f.enter("Light the lamp");
+    f.click("new-task-notes");
+    f.enter("With oil");
+    f.click("new-task-priority:3");
+    f.click("new-task-tag");
+    f.enter("night");
+    f.key(Key::Enter);
+    assert_eq!(f.rt.state.new_task.tags, ["night"]);
+    // The calendar stands over the dialog and fills its date.
+    f.click("due-calendar");
+    assert!(f.rt.find("calendar-close").is_some());
+    f.rt.update(|s, _| s.pick_due("2027-01-15"));
+    f.rt.frame(0.0);
+    assert!(f.rt.state.calendar.is_none() && f.rt.state.new_task.due.text == "2027-01-15");
+    // Closed by mistake, it keeps what was typed; nothing was written.
+    f.key(Key::Escape);
+    assert!(f.rt.state.prompt.is_none() && f.rt.state.tasks.is_empty());
+    f.cmd('n');
+    assert_eq!((f.rt.state.new_task.title.text.as_str(), f.rt.state.new_task.status), ("Light the lamp", "doing"));
+    // A wrong date is said in the dialog.
+    f.set_field("new-task-due", "soon");
+    f.click("new-task-create");
+    assert!(f.rt.find("new-task-error").is_some() && f.rt.state.tasks.is_empty());
+    f.set_field("new-task-due", "2027-01-15");
+    f.click("new-task-create");
+    assert_eq!(f.error(), None);
+    let t = f.db().tasks().unwrap()[0].clone();
+    assert_eq!((t.title.as_str(), t.notes_md.as_str(), t.status.as_str(), t.priority, t.due_date.as_deref(), t.tags.clone()), ("Light the lamp", "With oil", "doing", 3, Some("2027-01-15"), vec!["night".to_string()]));
+    assert!(f.rt.state.prompt.is_none() && f.rt.state.task_draft.is_none(), "Create leaves the board in sight");
+    f.cmd('n');
+    assert!(f.rt.state.new_task.title.text.is_empty() && f.rt.state.new_task.tags.is_empty());
+}
+
+#[test]
+fn the_picture_picker_shows_the_folders_and_narrows_by_tags_and_stars() {
+    let mut f = gallery();
+    f.rt.update(|s, _| s.rebuild_rows());
+    f.rt.frame(0.0);
+    f.click("tab:Tasks");
+    f.add("Draw the gate");
+    let db = f.db();
+    let (gate, lamp, keeper) = (Path::new("art/b gate.png"), Path::new("art/c lamp.png"), Path::new("refs/russell.png"));
+    db.set_file_rating(gate, 3).unwrap();
+    db.set_file_rating(keeper, 1).unwrap();
+    db.tag_file(lamp, "Night").unwrap();
+    db.tag_file(keeper, "night").unwrap();
+    f.rt.update(|s, _| s.ask_picture());
+    f.rt.frame(0.0);
+    let shown = |f: &Fixture| f.rt.state.picture_choices().iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+    let has = |f: &Fixture, names: &[&str]| { let mut a = shown(f); a.sort(); a == names };
+    assert_eq!(shown(&f).len(), 4);
+    let count = |f: &Fixture, dir: &str| f.rt.state.picture_tree().iter().find(|(rel, ..)| *rel == Path::new(dir)).map(|t| t.2);
+    assert_eq!((count(&f, ""), count(&f, "art"), count(&f, "refs")), (Some(4), Some(3), Some(1)));
+    f.click(&path_key("picture-dir", Path::new("art")));
+    assert!(has(&f, &["a dock.png", "b gate.png", "c lamp.png"]));
+    // Stars and a tag inside the folder, then in the whole project.
+    f.click("picture-stars:1");
+    assert!(has(&f, &["b gate.png"]));
+    f.click("picture-stars:any");
+    f.click("picture-tag:night");
+    assert!(f.rt.state.picture_query.text == "#night" && has(&f, &["c lamp.png"]));
+    f.click(&path_key("picture-dir", Path::new("")));
+    assert!(has(&f, &["c lamp.png", "russell.png"]));
+    f.click("picture-tag:night");
+    assert!(f.rt.state.picture_query.text.is_empty() && shown(&f).len() == 4);
+    f.click("picture-stars:0");
+    assert!(has(&f, &["a dock.png", "c lamp.png"]));
+    f.click(&path_key("picture", lamp));
+    assert!(f.rt.state.task_draft.as_ref().unwrap().body.text.contains("c%20lamp.png"));
+}
+
+#[test]
+fn a_world_map_has_ways_land_and_marks_and_resources_are_used_again() {
+    let mut f = fixture();
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("Harbour");
+    f.key(Key::Enter);
+    let drag = |f: &mut Fixture, points: &[(f32, f32)]| {
+        let c = f.rt.presented("board-canvas").unwrap().0;
+        let at = |p: (f32, f32)| (c[0] + p.0, c[1] + p.1);
+        let a = at(points[0]);
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.pointer_down(a.0, a.1);
+        for p in &points[1..] {
+            let p = at(*p);
+            f.rt.pointer_move(p.0, p.1);
+            f.rt.frame(0.0);
+        }
+        let b = at(points[points.len() - 1]);
+        f.rt.pointer_up(b.0, b.1);
+        f.rt.frame(0.0);
+    };
+    // Ways are drawn one after another; the land comes once, and the hand is back.
+    f.click("board-element:road");
+    drag(&mut f, &[(40.0, 100.0), (200.0, 110.0), (330.0, 180.0)]);
+    f.click("board-element:bridge");
+    drag(&mut f, &[(60.0, 200.0), (200.0, 200.0)]);
+    f.click("board-element:forest");
+    drag(&mut f, &[(350.0, 40.0), (520.0, 160.0)]);
+    let s = &f.rt.state;
+    assert_eq!(s.desk.lines.iter().map(|l| (l.kind.as_str(), l.width, l.points.len())).collect::<Vec<_>>(), [("road", 44.0, 3), ("bridge", 38.0, 2)]);
+    assert!(s.board_items.len() == 1 && s.board_items[0].kind == "forest" && s.desk.tool == cedarhub::board::Tool::Move);
+
+    // A resource that is not there yet is made by its name; the next mark finds it.
+    let mark = |f: &mut Fixture, kind: &str, name: &str| {
+        f.click(&format!("board-element:{kind}"));
+        f.enter(name);
+        f.rt.frame(0.0);
+        f.rt.update(|s, _| s.board_text_done());
+        f.rt.frame(0.0);
+        f.rt.state.board_item(f.rt.state.board_pick.unwrap()).unwrap().clone()
+    };
+    let first = mark(&mut f, "resource", "Lamp oil");
+    let second = mark(&mut f, "resource", "lamp OIL");
+    assert!(first.target == second.target && !first.target.is_empty());
+    assert_eq!(f.rt.state.resources().iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Lamp oil"]);
+    assert_eq!(mark(&mut f, "save", "Pier").body, "Pier");
+    let npc = mark(&mut f, "npc", "Guard");
+    assert!(npc.target.is_empty() && f.rt.state.blocks.len() == 1, "an NPC needs no block");
+    assert_eq!(f.error(), None);
+    let count = f.rt.state.board_items.len();
+    f.cmd('z');
+    f.cmd('z');
+    assert!(f.rt.state.board_items.len() < count);
+
+    // The page tells where it is used and leads there.
+    f.click("tab:Resources");
+    let id = first.target.clone();
+    assert_eq!(f.rt.state.stock.uses.iter().map(|u| (u.title.as_str(), u.count)).collect::<Vec<_>>(), [("Harbour", 2)]);
+    f.click("resource-new");
+    f.enter("Copper wire");
+    f.key(Key::Enter);
+    assert_eq!(f.rt.state.resources().len(), 2);
+    f.click("resource-new");
+    f.enter("copper WIRE");
+    f.key(Key::Enter);
+    assert!(f.rt.state.resources().len() == 2 && f.error().is_some(), "one resource of a name");
+    f.click(&format!("resource-use:{id}:0"));
+    assert!(f.rt.state.tab == Tab::Maps && f.rt.state.board_item(f.rt.state.board_pick.unwrap()).unwrap().target == id);
+    // A mark is given another resource, and one is put on the map from the page.
+    let wire = f.rt.state.resources().iter().find(|b| b.title == "Copper wire").unwrap().id.clone();
+    f.click(&format!("board-offer:{wire}"));
+    assert_eq!(f.rt.state.board_item(f.rt.state.board_pick.unwrap()).unwrap().target, wire);
+    f.click("tab:Resources");
+    f.click(&format!("resource-put:{wire}"));
+    assert!(f.rt.state.tab == Tab::Maps && f.rt.state.board_items.iter().filter(|i| i.target == wire).count() == 2);
+    assert_eq!(f.db().board_items(f.rt.state.board.as_ref().unwrap()).unwrap(), f.rt.state.board_items);
+    // The eraser takes a way and leaves the land.
+    f.click("board-tool:Eraser");
+    drag(&mut f, &[(130.0, 190.0), (130.0, 210.0)]);
+    assert!(f.rt.state.desk.lines.iter().all(|l| l.kind == "road") && f.rt.state.board_items.iter().any(|i| i.kind == "forest"));
+}
+
+#[test]
+fn a_resource_is_given_a_picture_of_the_project() {
+    let mut f = gallery();
+    f.click("tab:Resources");
+    f.click("resource-new");
+    f.enter("Dock plank");
+    f.key(Key::Enter);
+    let id = f.rt.state.resources()[0].id.clone();
+    for name in ["art/a dock.png", "art/b gate.png"] {
+        f.click(&format!("resource-picture:{id}"));
+        assert_eq!(f.rt.state.prompt, Some(Prompt::Picture));
+        f.click(&path_key("picture", Path::new(name)));
+        assert_eq!(f.error(), None);
+        assert_eq!(f.rt.state.block_picture(&id).map(|p| p.as_path()), Some(Path::new(name)));
+    }
+    assert!(f.root().join("art/a dock.png").is_file(), "the file stays");
 }

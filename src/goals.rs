@@ -95,15 +95,6 @@ impl State {
         self.reload_records();
     }
 
-    /// Makes a task under the milestone whose field is typed in.
-    pub fn add_goal_task(&mut self) {
-        let Some((goal, title)) = self.goal_task.as_ref().map(|(id, edit)| (id.clone(), edit.text.clone())) else { return };
-        let Some(id) = self.create_record(Kind::Task, &title) else { return };
-        self.db(|store| store.set_goal(&id, Some(&goal)));
-        self.goal_task = Some((goal, rune::TextEdit::new("")));
-        self.reload_records();
-    }
-
     /// Puts the open task under a milestone, or under none.
     pub fn pick_goal(&mut self, goal: Option<String>) {
         let Some(id) = self.task_draft.as_ref().map(|d| d.id.clone()) else { return };
