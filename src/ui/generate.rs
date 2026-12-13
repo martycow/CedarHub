@@ -1,4 +1,4 @@
-//! Concepts Only: what can be generated, the form that asks for it, its result, and the files
+//! AI Concepts: what can be generated, the form that asks for it, its result, and the files
 //! that were kept.
 
 use rune::{Color, El, ImageFilter, ScrollSpec, SurfaceFit, TextEdit, col, el, row, spacer, text, text_input};
@@ -12,7 +12,7 @@ use super::shell;
 use super::sprites::sprite;
 use super::theme::{Cut, Theme};
 use super::view::{bars, busy, path_key};
-use crate::app::{Busy, GenJob, GenStage, Source, State};
+use crate::app::{Busy, GENERATED_THUMB, GenJob, GenStage, Source, State};
 use crate::find::Ref;
 use crate::generate::{IMAGE_SIZES, Via, What};
 use crate::leonardo;
@@ -73,7 +73,9 @@ pub fn list(s: &State, t: &Theme, scale: f32) -> El {
             series = words;
         }
         let on = open.as_deref() == Some(item.rel.as_path());
-        let picture = match matches!(item.kind, crate::media::Kind::Image | crate::media::Kind::Model).then(|| s.thumb(&item.rel, scale)).flatten() {
+        let model = (item.kind == crate::media::Kind::Model).then(|| super::media::model_face(s, &item.rel, el().size(GENERATED_THUMB, GENERATED_THUMB).center().fill(t.bar), GENERATED_THUMB, &s.turn_row, scale)).flatten();
+        let picture = match (item.kind == crate::media::Kind::Image).then(|| s.thumb(&item.rel, scale)).flatten() {
+            _ if model.is_some() => el().children(model),
             Some(image) => el().size(44.0, 44.0).fill(t.bar).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear),
             None => el().size(44.0, 44.0).center().fill(t.bar).child(sprite(match item.kind { crate::media::Kind::Model => "cube", crate::media::Kind::Sound => "note", crate::media::Kind::Video => "film", _ => "media" }, 24.0, t.scale)),
         };

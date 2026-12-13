@@ -47,7 +47,7 @@ impl Fixture {
             "media-sort"
         } else if starts(&["media-stars:"]) {
             "media-stars"
-        } else if starts(&["board-size:", "board-move:", "board-row", "board-column", "board-join"]) {
+        } else if starts(&["board-size:", "board-move:", "board-row", "board-column", "board-join", "board-front", "board-back"]) {
             "board-arrange"
         } else if starts(&["board-names", "board-grid", "board-rename", "board-delete"]) {
             "board-more"
@@ -2320,10 +2320,11 @@ fn fake_blender(f: &Fixture) -> PathBuf {
     fs::write(&fake, format!(r#"#!/bin/sh
 for a; do list=$a; done
 echo run >> '{0}/runs'
-paths() {{ grep -o "\"$1\":\"[^\"]*" "$list" | cut -c8-; }}
+paths() {{ grep -o "\"$1\":\"[^\"]*" "$list" | cut -d'"' -f4; }}
 paths glb | while read p; do cp '{0}/tri.glb' "$p"; done
 n=0
 paths png | while read p; do cp '{0}/shot.png' "$p"; echo "CEDARHUB done $n"; n=$((n+1)); done
+paths turn | while read p; do echo turn >> '{0}/turns'; cp '{0}/shot.png' "$p"; echo "CEDARHUB done $n"; n=$((n+1)); done
 "#, dir.display())).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     fake
@@ -2383,7 +2384,7 @@ fn models_get_pictures_from_blender_once() {
         fs::write(f.root().join("models").join(name), name).unwrap();
     }
     fs::write(f.root().join("models/d.dae"), "<COLLADA/>").unwrap();
-    f.rt.update(|s, _| s.blender = Some(fake));
+    f.rt.update(|s, _| { s.blender = Some(fake); s.settings.model_turn = false; });
     f.click("tab:Media");
     f.rt.update(|s, _| s.open_media_dir(Path::new("models")));
     f.rt.frame(0.0);
@@ -2415,6 +2416,51 @@ fn models_get_pictures_from_blender_once() {
     f.rt.update(|s, _| { s.refresh_media(); s.poll(); });
     f.rt.frame(0.0);
     assert!(!f.rt.state.preview_waits(Path::new("moved/y.fbx")) && runs(&f) == 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn models_turn_on_their_tiles_after_one_more_run_of_blender() {
+    let mut f = fixture();
+    let fake = fake_blender(&f);
+    let lines = |f: &Fixture, name: &str| fs::read_to_string(f.tmp.path().join(name)).unwrap_or_default().lines().count();
+    fs::create_dir_all(f.root().join("models")).unwrap();
+    for name in ["a.fbx", "b.obj"] {
+        fs::write(f.root().join("models").join(name), name).unwrap();
+    }
+    f.rt.update(|s, _| s.blender = Some(fake));
+    assert!(f.rt.state.settings.model_turn, "on unless it is switched off");
+    f.click("tab:Media");
+    f.rt.update(|s, _| s.open_media_dir(Path::new("models")));
+    let turns = |s: &State| ["models/a.fbx", "models/b.obj"].iter().all(|rel| s.turntable(Path::new(rel), s.tile(), 1.0).is_some());
+    f.settle("the turntables", |s| turns(s) && s.busy(cedarhub::app::Busy::Previews).is_none());
+    // The pictures first, then a turntable for each, in one start or in two: the first model may
+    // be ready before the second one is.
+    let runs = lines(&f, "runs");
+    assert!(matches!(runs, 2 | 3) && lines(&f, "turns") == 2, "{runs} starts");
+    assert!(f.rt.find(&path_key("media-model", Path::new("models/a.fbx"))).is_some());
+    assert_eq!(fs::read_dir(f.root().join("models")).unwrap().count(), 2, "nothing is written into the project");
+
+    // The sheet moves behind the tile, frame by frame, without the window being drawn anew.
+    let at = f.rt.state.turn_tile.get();
+    f.rt.update(|s, _| {
+        assert!(s.turn_tick().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(cedarhub::previews::TURN_MS + 10));
+        s.turn_tick();
+    });
+    assert_ne!(f.rt.state.turn_tile.get(), at);
+
+    // Another section stops it; back again, what was drawn is read and Blender is not asked.
+    f.click("tab:Tasks");
+    f.rt.update(|s, _| assert!(s.turn_tick().is_none()));
+    f.click("tab:Media");
+    f.settle("the kept turntables", turns);
+    assert_eq!(lines(&f, "runs"), runs);
+
+    // Switched off, the models stand still.
+    f.rt.update(|s, _| s.toggle_model_turn());
+    assert!(!Settings::load(&f.settings()).model_turn && !turns(&f.rt.state));
+    f.rt.update(|s, _| assert!(s.turn_tick().is_none()));
 }
 
 #[test]
@@ -4643,6 +4689,189 @@ fn a_board_is_drawn_larger_and_smaller_is_moved_by_the_hand_and_resized_by_each_
 }
 
 #[test]
+fn a_board_thing_is_stretched_by_each_side_locked_and_put_over_or_under_others() {
+    let mut f = fixture();
+    f.click("tab:Boards");
+    f.click("board-new");
+    f.enter("Wall");
+    f.click("board-add");
+    f.rt.update(|s, _| s.board_add_container());
+    f.rt.frame(0.5);
+    let frame = f.rt.state.board_pick.expect("a new container is picked");
+    f.rt.update(|s, _| { s.board_move(frame, 88.0, 88.0); s.board_pick_only(Some(frame)); });
+    f.rt.frame(0.5);
+    let rect = |f: &Fixture, id: i64| f.rt.state.board_rect(f.rt.state.board_item(id).unwrap());
+    let pull = |f: &mut Fixture, key: &str, dx: f32, dy: f32| {
+        let [x, y, w, h] = f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+        let a = (x + w / 2.0, y + h / 2.0);
+        f.rt.pointer_move(a.0, a.1);
+        f.rt.pointer_down(a.0, a.1);
+        for k in 1..=4 {
+            f.rt.pointer_move(a.0 + dx * k as f32 / 4.0, a.1 + dy * k as f32 / 4.0);
+            f.rt.frame(0.0);
+        }
+        f.rt.pointer_up(a.0 + dx, a.1 + dy);
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+    };
+    // A side changes only itself, whatever the hand does across it.
+    let [x, y, w, h] = rect(&f, frame);
+    pull(&mut f, "board-side:right", 88.0, 60.0);
+    assert_eq!(rect(&f, frame), [x, y, w + 88.0, h]);
+    pull(&mut f, "board-side:down", 50.0, 44.0);
+    assert_eq!(rect(&f, frame), [x, y, w + 88.0, h + 44.0]);
+    pull(&mut f, "board-side:left", -44.0, 0.0);
+    assert_eq!(rect(&f, frame), [x - 44.0, y, w + 132.0, h + 44.0]);
+    pull(&mut f, "board-side:up", 0.0, 22.0);
+    assert_eq!(rect(&f, frame), [x - 44.0, y + 22.0, w + 132.0, h + 22.0]);
+    // There is no largest size but the canvas.
+    f.rt.update(|s, _| s.board_stretch(frame, (1, 1), 3000.0, 2000.0));
+    assert!(rect(&f, frame)[2] > 2500.0 && rect(&f, frame)[3] > 1800.0, "{:?}", rect(&f, frame));
+    f.rt.update(|s, _| { s.board_stretch(frame, (1, 1), 90000.0, 90000.0); s.board_drop(false); });
+    let r = rect(&f, frame);
+    assert_eq!((r[0] + r[2], r[1] + r[3]), cedarhub::app::BOARD_SIZE);
+    f.click("board-undo");
+    f.rt.update(|s, _| s.board_pick_only(Some(frame)));
+    f.rt.frame(0.5);
+
+    // Held at the edge of the window, a side goes on while the board moves under it.
+    let before = rect(&f, frame)[2];
+    let [x, y, w, h] = f.rt.presented("board-side:right").unwrap().0;
+    let (a, edge) = ((x + w / 2.0, y + h / 2.0), f.rt.presented("board-scroll").unwrap().0);
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(edge[0] + edge[2] - 60.0, a.1);
+    f.rt.frame(0.0);
+    f.rt.pointer_move(edge[0] + edge[2] - 6.0, a.1);
+    for _ in 0..30 {
+        f.rt.frame(0.02);
+        f.rt.update(|s, tx| if s.desk.pulling { s.board_held(tx) });
+    }
+    assert!(f.rt.state.desk.pulling && rect(&f, frame)[2] > before + (edge[0] + edge[2] - 6.0 - a.0) + 200.0, "{:?}", rect(&f, frame));
+    f.rt.pointer_up(edge[0] + edge[2] - 6.0, a.1);
+    f.rt.frame(0.5);
+    assert!(!f.rt.state.desk.pulling && f.rt.state.desk.held.is_none());
+    f.click("board-undo");
+    f.rt.update(|s, tx| { s.board_pick_only(Some(frame)); tx.scroll_to_instant("board-scroll", 0.0, 0.0); });
+    f.rt.frame(0.5);
+
+    // Locked: it is picked, but not moved, resized or taken off, until it is unlocked.
+    f.click("board-lock");
+    assert!(f.rt.state.board_item(frame).unwrap().locked);
+    assert!(f.rt.find("board-corner").is_none() && f.rt.find("board-remove").is_none() && f.rt.find(&format!("board-locked:{frame}")).is_some());
+    let still = rect(&f, frame);
+    f.rt.update(|s, _| { s.board_nudge(1.0, 0.0); s.board_drag(frame, 50.0, 50.0, false); s.board_drop(false); s.board_stretch(frame, (1, 1), 50.0, 50.0); s.set_board_color(3); });
+    assert_eq!((rect(&f, frame), f.rt.state.board_item(frame).unwrap().color), (still, 0));
+    f.rt.update(|s, _| { s.board_pick_only(Some(frame)); s.board_remove(); });
+    assert!(f.error().is_some() && f.rt.state.board_items.len() == 1, "it says why nothing happened");
+    // A drag on it picks what stands over it.
+    f.rt.update(|s, _| s.board_add_note());
+    f.rt.frame(0.5);
+    let note = f.rt.state.board_pick.unwrap();
+    f.rt.update(|s, _| { s.desk.text = Some((note, rune::TextEdit::new("Cold light"))); s.board_typed(); s.board_text_done(); s.board_move(note, still[0] + 66.0, still[1] + 66.0); s.board_pick_only(None); });
+    f.rt.frame(0.5);
+    let [x, y, _, _] = f.rt.presented(&format!("board-item:{frame}")).unwrap().0;
+    f.rt.pointer_move(x + 30.0, y + 40.0);
+    f.rt.pointer_down(x + 30.0, y + 40.0);
+    for k in 1..=4 {
+        f.rt.pointer_move(x + 30.0 + 30.0 * k as f32, y + 40.0 + 20.0 * k as f32);
+        f.rt.frame(0.0);
+    }
+    f.rt.pointer_up(x + 150.0, y + 120.0);
+    f.rt.frame(0.5);
+    assert_eq!((f.rt.state.board_picks(), rect(&f, frame)), (vec![note], still));
+    // The keyboard locks and unlocks too, and the choice is kept with the board.
+    f.rt.update(|s, _| s.board_pick_only(Some(frame)));
+    f.cmd('l');
+    assert!(!f.rt.state.board_item(frame).unwrap().locked);
+
+    // Over and under: a new note lies over the older one until that is brought to the front.
+    f.rt.update(|s, _| s.board_add_note());
+    f.rt.frame(0.5);
+    let newer = f.rt.state.board_pick.unwrap();
+    f.rt.update(|s, _| { s.desk.text = Some((newer, rune::TextEdit::new("Fog"))); s.board_typed(); s.board_text_done(); s.board_pick_only(Some(note)); });
+    f.rt.frame(0.5);
+    let order = |f: &Fixture| f.rt.state.board_order().iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(order(&f), [frame, note, newer]);
+    f.click("board-front");
+    assert_eq!(order(&f), [frame, newer, note]);
+    f.click("board-back");
+    assert_eq!(order(&f), [note, frame, newer]);
+    f.click("board-undo");
+    assert_eq!(order(&f), [frame, newer, note]);
+}
+
+#[test]
+fn a_map_names_its_paths_marks_its_places_and_tells_what_cannot_be_reached() {
+    let mut f = fixture();
+    fs::create_dir_all(f.root().join("art")).unwrap();
+    image::RgbaImage::from_pixel(80, 40, image::Rgba([40, 80, 60, 255])).save(f.root().join("art/ground.png")).unwrap();
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("The station");
+    f.click("board-add");
+    for (n, name) in ["Gate", "Yard", "Tower"].iter().enumerate() {
+        f.click("board-place");
+        f.enter(name);
+        f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        f.rt.frame(0.0);
+        f.rt.update(|s, _| s.board_move(s.board_pick.unwrap(), 44.0 + 286.0 * n as f32, 198.0));
+        f.rt.frame(0.5);
+    }
+    let [gate, yard, tower] = f.rt.state.board_items.iter().map(|i| i.id).collect::<Vec<_>>()[..] else { panic!("three places") };
+    f.click(&format!("board-item:{gate}"));
+    f.click("board-path");
+    f.click(&format!("board-item:{yard}"));
+    f.click(&format!("board-item:{yard}"));
+    f.click("board-path");
+    f.click(&format!("board-item:{tower}"));
+    assert_eq!(f.rt.state.board_edges.len(), 2);
+
+    // A mark on a place. From Start on, the map says what no way leads to.
+    assert!(f.rt.state.board_lost().is_empty() && f.rt.find("board-lost").is_none());
+    f.click(&format!("board-item:{gate}"));
+    f.click("board-mark:Start");
+    assert!(f.rt.find(&format!("board-marked:{gate}")).is_some() && f.rt.state.board_lost().is_empty());
+
+    // The path between the yard and the tower: a name, one way, locked.
+    f.click(&format!("board-path-knob:{yard}-{tower}"));
+    f.enter("Ladder");
+    f.click("board-path-way:2");
+    f.click("board-path-look:1");
+    let edge = f.rt.state.board_picked_path().cloned().expect("it stays picked");
+    assert_eq!((edge.name.as_str(), edge.way, edge.look), ("Ladder", 2, 1));
+    assert_eq!(f.rt.state.board_lost(), [tower], "one way down only");
+    assert!(f.rt.find("board-lost").is_some());
+    // A press on a thing lets go of the path; a name typed last is kept.
+    f.click("board-path-name");
+    f.cmd('a');
+    f.enter("Old ladder");
+    f.click(&format!("board-item:{yard}"));
+    assert!(f.rt.state.desk.path.is_none());
+    assert_eq!(f.rt.state.board_edges.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["", "Old ladder"]);
+    f.click("board-undo");
+    assert_eq!(f.rt.state.board_edges[1].name, "Ladder");
+
+    // A picture as the ground: under everything, locked.
+    f.rt.update(|s, _| s.ask_board_ground());
+    f.rt.frame(0.5);
+    f.click(&path_key("picture", Path::new("art/ground.png")));
+    assert_eq!(f.error(), None);
+    let ground = f.rt.state.board_order()[0].clone();
+    assert_eq!((ground.kind.as_str(), ground.locked, ground.w, ground.h), ("image", true, 1760.0, 880.0));
+
+    // Removed by its own button. Boards and maps each come back to what was open in them.
+    f.click(&format!("board-path-knob:{yard}-{tower}"));
+    f.click("board-path-remove");
+    assert_eq!(f.rt.state.board_edges.len(), 1);
+    let map = f.rt.state.board.clone();
+    f.click("tab:Boards");
+    assert!(f.rt.state.board.is_none() && f.rt.find("board-empty").is_some());
+    f.click("tab:Maps");
+    assert_eq!((f.rt.state.board.clone(), f.rt.state.board_items.len()), (map, 4));
+}
+
+#[test]
 fn a_board_undoes_holds_shapes_and_containers_and_takes_another_name() {
     let mut f = fixture();
     fs::write(f.root().join("art/gate.png"), TINY_PNG).unwrap();
@@ -4843,8 +5072,7 @@ fn a_map_joins_places_by_paths_the_lore_is_checked_and_the_duck_gives_tasks() {
     f.cmd('s');
     let store = cedarhub::store::Store::open_existing(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().unwrap();
     let yard = store.add_block_with("Yard", "Place", "## What it is\n\nA yard of gravel.\n").unwrap();
-    f.click("tab:Boards");
-    f.click("board-kind:map");
+    f.click("tab:Maps");
     assert!(f.rt.find("board-empty").is_some());
     f.click("board-new");
     f.enter("The station");
@@ -4872,7 +5100,7 @@ fn a_map_joins_places_by_paths_the_lore_is_checked_and_the_duck_gives_tasks() {
     f.click("board-path");
     assert_eq!(f.rt.state.board_link, Some(items[2].id));
     f.click(&format!("board-item:{}", items[0].id));
-    assert_eq!(f.rt.state.board_edges, [(items[0].id, items[2].id)]);
+    assert_eq!(f.rt.state.board_edges.iter().map(|e| (e.a, e.b)).collect::<Vec<_>>(), [(items[0].id, items[2].id)]);
     assert!(f.rt.find("board-edge:0").is_some() && f.rt.state.board_link.is_none());
     f.click("board-path");
     f.click(&format!("board-item:{}", items[0].id));
@@ -4884,7 +5112,7 @@ fn a_map_joins_places_by_paths_the_lore_is_checked_and_the_duck_gives_tasks() {
     f.click("board-remove");
     assert!(f.rt.state.board_edges.is_empty() && f.rt.state.board_items.len() == 2 && f.rt.state.blocks.iter().any(|b| b.id == tower.id));
     // Moodboards are a list of their own.
-    f.click("board-kind:mood");
+    f.click("tab:Boards");
     assert!(f.rt.state.boards.is_empty());
 
     // The lore check of a design document: confirmed, read, kept as a file.
@@ -5261,8 +5489,7 @@ fn the_wizard_is_left_without_a_trace() {
 fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
     let mut f = fixture();
     let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-    assert_eq!(labels[..10], ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "GDD", "Media", "Log", "Stats"]);
-    assert_eq!(labels[10..], ["Concepts Only"]);
+    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Media", "Log", "Stats", "AI Concepts"]);
     f.click("tab:Overview");
     assert!(f.rt.state.game_shown());
     f.click("tab:Generate");

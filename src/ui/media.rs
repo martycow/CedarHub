@@ -551,12 +551,28 @@ pub fn gallery(s: &State, t: &Theme, scale: f32) -> El {
 }
 
 /// One file of the gallery: its picture, its name, its size and stars, and a box to tick it.
+/// The face of a model: its picture, or, while its tile is in sight, the model turning. The
+/// turntable lies behind the frame as one sheet, and only its place changes.
+pub fn model_face(s: &State, rel: &Path, frame: El, wide: f32, live: &rune::Live<[f32; 2]>, scale: f32) -> Option<El> {
+    let seen = rel.to_path_buf();
+    let frame = frame.on_visible(move |s: &mut State, on, _| s.turn_visible(&seen, on));
+    let high = wide * 0.75;
+    if let Some(sheet) = s.turntable(rel, wide, scale) {
+        let (columns, rows) = crate::previews::TURN;
+        let sheet = el().w(wide * columns as f32).h(high * rows as f32).pin(Some(0.0), Some(0.0), None, None).live_offset(live).pixels_fit(sheet.pixels(), SurfaceFit::Fill).image_filter(ImageFilter::Linear);
+        return Some(frame.child(el().size(wide, high).clip_rounded(0.0).child(sheet)));
+    }
+    let image = s.thumb(rel, scale)?;
+    Some(frame.child(el().size(wide, high).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear)))
+}
+
 fn tile(s: &State, t: &Theme, item: &crate::media::Item, locked: bool, scale: f32) -> El {
     let size = s.tile();
-    let thumb = matches!(item.kind, Kind::Image | Kind::Model).then(|| s.thumb(&item.rel, scale)).flatten();
+    let thumb = (item.kind == Kind::Image).then(|| s.thumb(&item.rel, scale)).flatten();
     let frame = el().size(size, size * 0.75).center().fill(t.paper_inset);
+    let model = (item.kind == Kind::Model).then(|| model_face(s, &item.rel, el().size(size, size * 0.75).center().fill(t.paper_inset).key(path_key("media-model", &item.rel)), size, &s.turn_tile, scale)).flatten();
     let picture = match (item.kind, thumb) {
-        (Kind::Model, Some(image)) => frame.key(path_key("media-model", &item.rel)).child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear)),
+        _ if model.is_some() => el().children(model),
         (_, Some(image)) => frame.child(el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fit)),
         (kind, None) => {
             let (word, art) = match kind {

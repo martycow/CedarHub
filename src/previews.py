@@ -79,7 +79,11 @@ def bones():
             bpy.context.scene.collection.objects.link(bpy.data.objects.new("CedarHub bones", mesh))
 
 
-def picture(png):
+# A turntable: the frames of one turn, in rows of one picture (src/previews.rs knows the same).
+COLS, ROWS, FRAME = 6, 6, (528, 396)
+
+
+def picture(png, turn):
     scene = bpy.context.scene
     for ob in scene.objects:
         shown = ob.type in SOLID and ob.visible_get() and ob.display_type not in {"WIRE", "BOUNDS"}
@@ -108,6 +112,7 @@ def picture(png):
     radius = max(float(np.linalg.norm(hi - lo)) / 2, 1e-6)
 
     # The same side the viewer starts from.
+    middle = Vector(((lo + hi) / 2).tolist())
     yaw, pitch = 0.6, 0.35
     back = Vector((-math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch), math.sin(pitch)))
     cam = bpy.data.objects.new("CedarHub camera", bpy.data.cameras.new("CedarHub camera"))
@@ -116,14 +121,29 @@ def picture(png):
     cam.rotation_euler = back.to_track_quat("Z", "Y").to_euler()
     scene.camera = cam
     r = scene.render
-    r.resolution_x, r.resolution_y, r.resolution_percentage = 792, 594, 100
+    r.resolution_x, r.resolution_y, r.resolution_percentage = (*(FRAME if turn else (792, 594)), 100)
     r.pixel_aspect_x = r.pixel_aspect_y = 1
     r.use_border = False
+    if turn:
+        # The frame holds the model at every angle: what it sweeps as it turns round its middle.
+        flat = points - np.array(middle)
+        flat = flat[:: max(1, len(flat) // 4000)]
+        swept = []
+        for n in range(COLS * ROWS):
+            c, d = math.cos(2 * math.pi * n / (COLS * ROWS)), math.sin(2 * math.pi * n / (COLS * ROWS))
+            swept.append(np.stack([flat[:, 0] * c - flat[:, 1] * d, flat[:, 0] * d + flat[:, 1] * c, flat[:, 2]], axis=1))
+        points = np.concatenate(swept) + np.array(middle)
     bpy.context.view_layer.update()
     at, _ = cam.camera_fit_coords(bpy.context.evaluated_depsgraph_get(), points.ravel().tolist())
     cam.location = Vector(at) + back * radius * 0.12
-    far = (Vector(at) - Vector(((lo + hi) / 2).tolist())).length
+    far = (Vector(at) - middle).length
     cam.data.clip_start, cam.data.clip_end = max(far - radius * 3, radius * 0.001), far + radius * 4
+    # What looks at the model hangs on one arm, which a turntable swings round the model.
+    arm = bpy.data.objects.new("CedarHub arm", None)
+    scene.collection.objects.link(arm)
+    arm.location = middle
+    bpy.context.view_layer.update()
+    cam.parent, cam.matrix_parent_inverse = arm, arm.matrix_world.inverted()
 
     def sun(energy, yaw, pitch):
         light = bpy.data.lights.new("CedarHub sun", "SUN")
@@ -131,6 +151,7 @@ def picture(png):
         ob = bpy.data.objects.new("CedarHub sun", light)
         ob.rotation_euler = Vector((math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch), math.sin(pitch))).to_track_quat("Z", "Y").to_euler()
         scene.collection.objects.link(ob)
+        ob.parent = arm
 
     sun(2.1, 0.0, 0.8)
     sun(0.8, -1.9, 0.3)
@@ -148,7 +169,7 @@ def picture(png):
             break
         except TypeError:
             pass
-    scene.eevee.taa_render_samples = 16
+    scene.eevee.taa_render_samples = 8 if turn else 16
     scene.use_nodes = False
     r.use_compositing = r.use_sequencer = r.use_freestyle = r.use_stamp = False
     r.use_simplify = True
@@ -165,7 +186,29 @@ def picture(png):
     for layer in scene.view_layers:
         layer.use = layer == bpy.context.view_layer
         layer.material_override = None
-    bpy.ops.render.render(write_still=True)
+    if not turn:
+        bpy.ops.render.render(write_still=True)
+        return
+    w, h = FRAME
+    sheet = np.zeros((ROWS * h, COLS * w, 4), dtype=np.float32)
+    for n in range(COLS * ROWS):
+        # The arm goes one way, so the model is seen to turn the other.
+        arm.rotation_euler = (0, 0, -2 * math.pi * n / (COLS * ROWS))
+        r.filepath = png + ".frame"
+        bpy.ops.render.render(write_still=True)
+        shot = bpy.data.images.load(r.filepath, check_existing=False)
+        px = np.empty(w * h * 4, dtype=np.float32)
+        shot.pixels.foreach_get(px)
+        bpy.data.images.remove(shot)
+        os.remove(r.filepath)
+        # Pictures stand with their feet first in Blender; the first frame is at the top left.
+        row, col = ROWS - 1 - n // COLS, n % COLS
+        sheet[row * h:(row + 1) * h, col * w:(col + 1) * w] = px.reshape(h, w, 4)
+    out = bpy.data.images.new("CedarHub turn", COLS * w, ROWS * h, alpha=True)
+    out.alpha_mode = "STRAIGHT"
+    out.pixels.foreach_set(sheet.ravel())
+    out.filepath_raw, out.file_format = png, "PNG"
+    out.save()
 
 
 def said(*words):
@@ -190,9 +233,12 @@ for n, job in enumerate(jobs):
             os.replace(job["glb"] + part + ".glb", job["glb"])
         except Exception as e:
             why = str(e)
-    try:
-        picture(job["png"] + part)
-        os.replace(job["png"] + part, job["png"])
-    except Exception as e:
-        why = why or str(e)
+    for name in ("png", "turn"):
+        if not job.get(name):
+            continue
+        try:
+            picture(job[name] + part, name == "turn")
+            os.replace(job[name] + part, job[name])
+        except Exception as e:
+            why = why or str(e)
     said("done", n, why.replace("\n", " ")[:300])

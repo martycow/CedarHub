@@ -19,7 +19,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -68,7 +68,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 12] = ["
+const MIGRATIONS: [&str; 13] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -276,6 +276,16 @@ ALTER TABLE board_item ADD COLUMN text_size INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE board_item ADD COLUMN align INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE board_item ADD COLUMN look INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE board_item ADD COLUMN ink INTEGER NOT NULL DEFAULT 0;
+", "
+-- Version 14: a thing on a board can be locked, has a level (the lower ones lie under the higher
+-- ones) and, on a world map, a mark that says what a place is; a path of a map has a name, a
+-- direction (0 both ways, 1 from a to b, 2 from b to a) and a look (0 open, 1 locked, 2 secret).
+ALTER TABLE board_item ADD COLUMN locked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE board_item ADD COLUMN level INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE board_item ADD COLUMN mark INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE board_edge ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE board_edge ADD COLUMN way INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE board_edge ADD COLUMN look INTEGER NOT NULL DEFAULT 0;
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -452,7 +462,7 @@ pub struct Board {
 }
 
 /// One thing on a board, by its top left corner in points.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BoardItem {
     pub id: i64,
     /// `image` (`target` is a file path), `note` or `text` (`body` is the text; a `text` is
@@ -477,7 +487,28 @@ pub struct BoardItem {
     pub look: i64,
     /// The colour of its text: 0 for what reads on the fill, else a colour's number plus one.
     pub ink: i64,
+    /// It stays as it is until it is unlocked.
+    pub locked: bool,
+    /// Things of a higher level lie over those of a lower one.
+    pub level: i64,
+    /// What a place of a world map is: 0 for nothing in particular, else one of `board::MARKS`.
+    pub mark: i64,
 }
+
+/// A path of a world map between two things, `a` the one with the smaller id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardEdge {
+    pub a: i64,
+    pub b: i64,
+    pub name: String,
+    /// 0 both ways, 1 from `a` to `b`, 2 from `b` to `a`.
+    pub way: i64,
+    /// 0 open, 1 locked, 2 secret.
+    pub look: i64,
+}
+
+/// The longest name of a path, in characters.
+pub const MAX_PATH_NAME: usize = 60;
 
 /// Something drawn on a board: a brush stroke (`pen`), a `line` or an `arrow` (from the first
 /// point to the last).
@@ -1481,8 +1512,8 @@ impl Store {
     }
 
     pub fn board_items(&self, board: &str) -> Result<Vec<BoardItem>> {
-        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y, w, h, color, text_size, align, look, ink FROM board_item WHERE board_id = ?1 ORDER BY id")?;
-        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)?, w: r.get(6)?, h: r.get(7)?, color: r.get(8)?, text_size: r.get(9)?, align: r.get(10)?, look: r.get(11)?, ink: r.get(12)? }))?;
+        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y, w, h, color, text_size, align, look, ink, locked, level, mark FROM board_item WHERE board_id = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)?, w: r.get(6)?, h: r.get(7)?, color: r.get(8)?, text_size: r.get(9)?, align: r.get(10)?, look: r.get(11)?, ink: r.get(12)?, locked: r.get(13)?, level: r.get(14)?, mark: r.get(15)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1506,7 +1537,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         for i in items {
             let body: String = i.body.chars().take(MAX_BOARD_TEXT).collect();
-            tx.execute("UPDATE board_item SET x = ?2, y = ?3, w = ?4, h = ?5, color = ?6, body = ?7, text_size = ?8, align = ?9, look = ?10, ink = ?11 WHERE id = ?1", params![i.id, i.x, i.y, i.w, i.h, i.color, body, i.text_size, i.align, i.look, i.ink])?;
+            tx.execute("UPDATE board_item SET x = ?2, y = ?3, w = ?4, h = ?5, color = ?6, body = ?7, text_size = ?8, align = ?9, look = ?10, ink = ?11, locked = ?12, level = ?13, mark = ?14 WHERE id = ?1", params![i.id, i.x, i.y, i.w, i.h, i.color, body, i.text_size, i.align, i.look, i.ink, i.locked, i.level, i.mark])?;
         }
         tx.commit()?;
         Ok(())
@@ -1514,19 +1545,19 @@ impl Store {
 
     /// Puts a board back to what it held before: exactly these things, lines and paths, under
     /// the ids they had.
-    pub fn restore_board(&self, board: &str, items: &[BoardItem], lines: &[BoardLine], edges: &[(i64, i64)]) -> Result<()> {
+    pub fn restore_board(&self, board: &str, items: &[BoardItem], lines: &[BoardLine], edges: &[BoardEdge]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         // The lines and paths of the things go with them.
         tx.execute("DELETE FROM board_line WHERE board_id = ?1", params![board])?;
         tx.execute("DELETE FROM board_item WHERE board_id = ?1", params![board])?;
         for i in items {
-            tx.execute("INSERT INTO board_item (id, board_id, kind, target, body, x, y, w, h, color, text_size, align, look, ink) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", params![i.id, board, i.kind, i.target, i.body, i.x, i.y, i.w, i.h, i.color, i.text_size, i.align, i.look, i.ink])?;
+            tx.execute("INSERT INTO board_item (id, board_id, kind, target, body, x, y, w, h, color, text_size, align, look, ink, locked, level, mark) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)", params![i.id, board, i.kind, i.target, i.body, i.x, i.y, i.w, i.h, i.color, i.text_size, i.align, i.look, i.ink, i.locked, i.level, i.mark])?;
         }
         for l in lines {
             tx.execute("INSERT INTO board_line (id, board_id, kind, points, color, width, a, b) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![l.id, board, l.kind, points_text(&l.points), l.color, l.width, l.a, l.b])?;
         }
-        for (a, b) in edges {
-            tx.execute("INSERT INTO board_edge (a, b) VALUES (?1, ?2)", params![a, b])?;
+        for e in edges {
+            tx.execute("INSERT INTO board_edge (a, b, name, way, look) VALUES (?1, ?2, ?3, ?4, ?5)", params![e.a, e.b, e.name, e.way, e.look])?;
         }
         tx.commit()?;
         Ok(())
@@ -1566,11 +1597,18 @@ impl Store {
         Ok(())
     }
 
-    /// The lines of a board: pairs of item ids, the smaller first.
-    pub fn board_edges(&self, board: &str) -> Result<Vec<(i64, i64)>> {
-        let mut q = self.conn.prepare("SELECT e.a, e.b FROM board_edge e JOIN board_item i ON i.id = e.a WHERE i.board_id = ?1 ORDER BY e.a, e.b")?;
-        let rows = q.query_map(params![board], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    /// The paths of a board.
+    pub fn board_edges(&self, board: &str) -> Result<Vec<BoardEdge>> {
+        let mut q = self.conn.prepare("SELECT e.a, e.b, e.name, e.way, e.look FROM board_edge e JOIN board_item i ON i.id = e.a WHERE i.board_id = ?1 ORDER BY e.a, e.b")?;
+        let rows = q.query_map(params![board], |r| Ok(BoardEdge { a: r.get(0)?, b: r.get(1)?, name: r.get(2)?, way: r.get(3)?, look: r.get(4)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Writes the name, the direction and the look of a path.
+    pub fn save_board_edge(&self, e: &BoardEdge) -> Result<()> {
+        let name: String = e.name.trim().chars().take(MAX_PATH_NAME).collect();
+        self.conn.execute("UPDATE board_edge SET name = ?3, way = ?4, look = ?5 WHERE a = ?1 AND b = ?2", params![e.a, e.b, name, e.way, e.look])?;
+        Ok(())
     }
 
     /// Draws a line between two items of one board, or removes the one there is. Returns

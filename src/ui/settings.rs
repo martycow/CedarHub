@@ -285,6 +285,8 @@ fn generation(s: &State, t: &Theme) -> El {
             in_box(t, command(&s.blender_mcp_edit, "blender-mcp", "Blender MCP server command", crate::blender::MCP_COMMAND).on_edit(|s: &mut State| &mut s.blender_mcp_edit)).w_full()))
         .child(setting(t, "Previews of 3D models", if s.blender.is_some() { "Blender draws a picture of every model once, in the background and without a window. The pictures are kept outside the project." } else { "Needs Blender, which was not found on this computer." },
             row().child(switch(t, "model-previews", "Previews of 3D models by Blender", s.settings.model_previews).on_press(|s: &mut State| s.toggle_model_previews()))))
+        .child(setting(t, "Models turn on their tiles", "In Media and in the list of generated files. Blender draws the views of one turn, about three seconds of its work per model, once.",
+            row().child(switch(t, "model-turn", "Models turn on their tiles", s.settings.model_turn).on_press(|s: &mut State| s.toggle_model_turn()))))
         .child(setting(t, "Unity MCP relay", "The command that starts it. Empty takes the relay Unity installed.",
             in_box(t, command(&s.unity_mcp_edit, "unity-mcp", "Unity MCP relay command", "the relay Unity installed (~/.unity/relay)").on_edit(|s: &mut State| &mut s.unity_mcp_edit)).w_full()))
         .child(text(format!("OpenAI pictures use the key of the AI provider section. Keys are kept in {}, and a prompt is sent only when you press Send.", crate::paths::KEY_STORE)).font(t.small).color(t.muted).w_full().wrap_anywhere().pt(14.0))

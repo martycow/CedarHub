@@ -1,16 +1,16 @@
-//! The Boards tab: moodboards and world maps. One board fills the page; its tools float over
+//! The sections Boards (moodboards) and World Maps. One board fills the page; its tools float over
 //! the canvas, and what can be done with the picked things stands at its foot.
 
 use rune::{Align, Color, Cursor, Drag, El, ImageFilter, Key, KeyEvent, LineCap, Phase, Shape, SurfaceFit, Tx, WheelEvent, col, el, row, text, text_input};
 use rune_kit::ScrollBar;
 
-use super::icons;
+use super::icons::{self, icon};
 use super::kit::{Item, boxed_input, button, caption, danger_button, divider, in_box, menu, menu_button, more_button, on_accent, segment, segments, small_button};
 use super::shell;
 use super::theme::{Cut, Theme};
 use super::view::bars;
 use crate::app::{BOARD_SIZE, State};
-use crate::board::{self, Hand, MARGIN, Tool};
+use crate::board::{self, Grip, Hand, MARGIN, Tool};
 use crate::store::BoardItem;
 
 /// A note is a slip of yellow paper with dark ink in every skin.
@@ -34,11 +34,10 @@ fn map(s: &State) -> bool {
     s.board_kind == "map"
 }
 
-/// What stands at the right of the page's head: the kind of boards, the open one, what can be
-/// put on it, and the rest.
+/// What stands at the right of the page's head: the open board, what can be put on it, and the
+/// rest.
 pub fn head(s: &State, t: &Theme) -> Vec<El> {
-    let kind = |id: &'static str, name: &str| segment(t, &format!("board-kind:{id}"), name, s.board_kind == id).on_press(move |s: &mut State| s.set_board_kind(id));
-    let mut out = vec![segments(t, "Kind of board").key("board-kinds").child(kind("mood", "Moodboards")).child(kind("map", "World maps"))];
+    let mut out = Vec::new();
     let Some(open) = s.board.as_ref().and_then(|id| s.boards.iter().find(|b| &b.id == id)) else { return out };
     if let Some(edit) = &s.desk.title {
         out.push(in_box(t, boxed_input(t, edit, "board-rename-field", "The new name of the board", "Name")
@@ -57,8 +56,8 @@ pub fn head(s: &State, t: &Theme) -> Vec<El> {
         return out;
     }
     let short: String = if open.title.chars().count() > 22 { open.title.chars().take(21).chain(['…']).collect() } else { open.title.clone() };
-    out.push(menu_button(s, t, "boards", &short, "The open board; press to open another or to make one", false));
-    out.push(menu_button(s, t, "board-put", "+ Add", "Put something on the board", false).cut(t.accent.alpha(0.12), t.accent));
+    out.push(menu_button(s, t, "boards", &short, if map(s) { "The open map; press to open another or to make one" } else { "The open board; press to open another or to make one" }, false));
+    out.push(menu_button(s, t, "board-put", "+ Add", if map(s) { "Put something on the map" } else { "Put something on the board" }, false).cut(t.accent.alpha(0.12), t.accent));
     out.push(more_button(s, t, "board-more", "More for this board", false));
     out
 }
@@ -84,7 +83,7 @@ pub fn list_menu(s: &State, t: &Theme) -> El {
         s.desk.making = true;
         tx.focus("board-new", true);
     }).glyph(icons::icon(icons::PLUS, (5.0, 5.0), 2.0, t.text)));
-    menu(t, "boards", "Boards", Align::End, items)
+    menu(t, "boards", if map(s) { "World maps" } else { "Boards" }, Align::End, items)
 }
 
 /// Shows the thing that was just put on the board.
@@ -106,10 +105,11 @@ pub fn add_menu(s: &State, t: &Theme) -> El {
         Item::new("board-add-picture", "Picture of the project...", |s, _| s.ask_board_picture()).glyph(glyph(icons::PICTURE)),
         Item::new("board-add-text", "Text", |s, tx| write_new(s, tx, false)).glyph(glyph(icons::LETTER)),
         Item::new("board-add-note", "Note", |s, tx| write_new(s, tx, true)).glyph(glyph(icons::NOTE)),
-        Item::new("board-add-container", "Container", |s, tx| { s.board_add_container(); show_new(s, tx) }).glyph(glyph(icons::CONTAINER)),
+        Item::new("board-add-container", if map(s) { "Region" } else { "Container" }, |s, tx| { s.board_add_container(); show_new(s, tx) }).glyph(glyph(icons::CONTAINER)),
     ];
     if map(s) {
         items.insert(0, Item::new("board-add-place", "Place...", |_, tx| tx.focus("board-place", true)).glyph(glyph(icons::PATH)));
+        items.insert(1, Item::new("board-add-ground", "Ground: a picture under the map...", |s, _| s.ask_board_ground()).glyph(glyph(icons::PICTURE)));
     }
     items.push(Item::head("Shapes"));
     items.extend(shapes(s, t, "board-add-shape"));
@@ -143,10 +143,12 @@ pub fn more_menu(s: &State, t: &Theme) -> El {
 
 /// What can be done with the place and size of the picked things.
 pub fn arrange_menu(s: &State, t: &Theme) -> El {
-    let count = s.board_picks().len();
+    let count = s.board_free().len();
     let mut items = vec![
         Item::new("board-size:more", "Larger", |s, _| s.board_grow(1.0)),
         Item::new("board-size:less", "Smaller", |s, _| s.board_grow(-1.0)),
+        Item::new("board-front", "Bring to front", |s, _| s.board_raise(true)),
+        Item::new("board-back", "Send to back", |s, _| s.board_raise(false)),
         Item::head("Several things"),
         Item::new("board-row", "Dock in a row", |s, _| s.board_line_up(true)).on(count > 1),
         Item::new("board-column", "Dock in a column", |s, _| s.board_line_up(false)).on(count > 1),
@@ -232,14 +234,17 @@ fn swatch(t: &Theme, key: String, name: String, face: El, on: bool) -> El {
 fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
     let picks = s.board_picks();
     let drawing = !matches!(s.desk.tool, Tool::Move | Tool::Pan | Tool::Eraser);
+    if let (Some((_, name)), Some(path)) = (&s.desk.path, s.board_picked_path()) {
+        return Some(path_bar(s, t, name, path, room));
+    }
     if picks.is_empty() && !drawing {
         return None;
     }
-    let texts = s.board_texts();
+    let (texts, places, free) = (s.board_texts(), s.board_marked(), s.board_free());
     let line = || row().gap(4.0).items_center().flex_wrap();
     let seg = |key: String, name: &str, help: &str, on: bool| segment(t, &key, name, on).px(9.0).help(help.to_string());
     let mut first = line();
-    if drawing || !texts.is_empty() {
+    if drawing || !texts.is_empty() || !places.is_empty() {
         let mut colors = row().key("board-colors").role("radiogroup").label("Colour").items_center();
         for n in 0..board::COLORS {
             let name = if n == 0 { "The ink colour".to_string() } else { format!("Colour {n}") };
@@ -266,9 +271,25 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         if let Some(to) = target {
             first = first.child(small_button(t, "board-open".to_string(), "Open", "Open the picked picture or block").on_press_tx(move |s: &mut State, tx| s.go(&to, tx)));
         }
-        first = first.child(menu_button(s, t, "board-arrange", "Arrange", "Size, order and place of the picked things", false).h(32.0))
-            .child(small_button(t, "board-remove".to_string(), "Remove", "Take the picked things off the board; the files of pictures stay (Delete)").on_press(|s: &mut State| s.board_remove()));
+        if !free.is_empty() {
+            first = first.child(menu_button(s, t, "board-arrange", "Arrange", "Size, order and place of the picked things", false).h(32.0));
+        }
+        first = first.child(if free.is_empty() {
+            small_button(t, "board-lock".to_string(), "Unlock", "Let it be moved and changed again (Cmd+L)")
+        } else {
+            small_button(t, "board-lock".to_string(), "Lock", "Keep it as it is: it cannot be moved, resized, changed or removed until it is unlocked (Cmd+L)")
+        }.on_press(|s: &mut State| s.board_lock()));
+        if !free.is_empty() {
+            first = first.child(small_button(t, "board-remove".to_string(), "Remove", "Take the picked things off the board; the files of pictures stay (Delete)").on_press(|s: &mut State| s.board_remove()));
+        }
     }
+    let marks = places.first().filter(|_| map(s)).map(|item| {
+        let mut marks = segments(t, "What the place is").key("board-marks");
+        for (n, name) in std::iter::once("Place").chain(board::MARKS.iter().map(|m| m.0)).enumerate() {
+            marks = marks.child(seg(format!("board-mark:{name}"), name, if n == 0 { "A place like any other" } else { "Mark the place on the map" }, item.mark == n as i64).on_press(move |s: &mut State| s.board_mark(n as i64)));
+        }
+        line().child(marks)
+    });
     let second = texts.first().map(|item| {
         let mut sizes = segments(t, "Size of the text");
         for (n, (name, help)) in [("S", "Small text"), ("M", "Middle text"), ("L", "Large text"), ("XL", "The largest text")].into_iter().enumerate() {
@@ -293,7 +314,38 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         }
         line().key("board-text-bar").role("toolbar").label("How the picked texts look").child(sizes).child(sides).child(looks).child(inks)
     });
-    Some(col().key("board-context").role("toolbar").label("What is picked").padding(6.0).gap(6.0).max_w(room).cut(t.bar, t.line_dim).child(first).children(second))
+    Some(col().key("board-context").role("toolbar").label("What is picked").padding(6.0).gap(6.0).max_w(room).cut(t.bar, t.line_dim).child(first).children(marks).children(second))
+}
+
+/// The picked path of a map: its name, where it leads and what it is.
+fn path_bar(s: &State, t: &Theme, name: &rune::TextEdit, path: &crate::store::BoardEdge, room: f32) -> El {
+    let title = |id: i64| {
+        let name = s.board_item(id).map(|i| match i.kind.as_str() {
+            "block" => s.blocks.iter().find(|b| b.id == i.target).map_or(String::new(), |b| b.title.clone()),
+            "image" => i.target.rsplit('/').next().unwrap_or_default().to_string(),
+            _ => i.body.clone(),
+        }).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "the other end".to_string());
+        if name.chars().count() > 18 { name.chars().take(17).chain(['…']).collect() } else { name }
+    };
+    let seg = |key: String, name: &str, help: &str, on: bool| segment(t, &key, name, on).px(9.0).help(help.to_string());
+    let mut ways = segments(t, "Where the path leads");
+    for (way, name, help) in [(0, "Both ways".to_string(), "It can be walked there and back"), (1, format!("To {}", title(path.b)), "It leads only there"), (2, format!("To {}", title(path.a)), "It leads only there")] {
+        ways = ways.child(seg(format!("board-path-way:{way}"), &name, help, path.way == way).on_press(move |s: &mut State| s.board_set_path(|e| e.way = way)));
+    }
+    let mut looks = segments(t, "What the path is");
+    for (look, name, help) in [(0, "Open", "Anyone can walk it"), (1, "Locked", "It needs a key, an ability or an event"), (2, "Secret", "The player has to find it")] {
+        looks = looks.child(seg(format!("board-path-look:{look}"), name, help, path.look == look).on_press(move |s: &mut State| s.board_set_path(|e| e.look = look)));
+    }
+    let field = boxed_input(t, name, "board-path-name", "The name of the path", "Name of the path")
+        .on_edit(|s: &mut State| match &mut s.desk.path {
+            Some((_, edit)) => edit,
+            None => &mut s.board_new,
+        })
+        .on_submit(|s: &mut State, _| s.board_set_path(|_| {}))
+        .on_escape(|s: &mut State, _| s.desk.path = None);
+    row().key("board-context").role("toolbar").label("The picked path").padding(6.0).gap(6.0).max_w(room).items_center().flex_wrap().cut(t.bar, t.line_dim)
+        .child(in_box(t, field).w(200.0)).child(ways).child(looks)
+        .child(small_button(t, "board-path-remove".to_string(), "Remove", "Take the path off the map").on_press(|s: &mut State| s.board_cut_path()))
 }
 
 /// A world map: the field for a place, and the places that are not on the map yet.
@@ -309,6 +361,12 @@ fn places(s: &State, t: &Theme, room: f32) -> El {
             .h(28.0).px(9.0).center().cut(t.panel, t.line_dim).hot(t).focus_ring(2.0, 0.0, t.focus)
             .child(text(format!("+ {}", block.title)).font(t.small).color(t.text))
             .on_press(move |s: &mut State| s.board_add_block(&id)));
+    }
+    let lost: Vec<String> = s.board_lost().into_iter().filter_map(|id| s.board_item(id)).filter_map(|i| s.blocks.iter().find(|b| b.id == i.target)).map(|b| b.title.clone()).collect();
+    if !lost.is_empty() {
+        let more = lost.len().saturating_sub(4);
+        let names = lost[..lost.len() - more].join(", ");
+        line = line.child(text(if more > 0 { format!("No way from Start: {names} and {more} more") } else { format!("No way from Start: {names}") }).key("board-lost").font(t.small).color(t.warn).wrap_anywhere());
     }
     line
 }
@@ -412,8 +470,10 @@ fn face(s: &State, t: &Theme, item: &BoardItem, scale: f32, ink: Color, filled: 
         "block" => match s.blocks.iter().find(|b| b.id == item.target) {
             Some(block) => {
                 let about = block.body_md.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && !l.to_lowercase().starts_with("aliases:")).unwrap_or("").to_string();
+                let mark = usize::try_from(item.mark - 1).ok().and_then(|n| board::MARKS.get(n)).map(|(name, color)| el().key(format!("board-marked:{id}")).h(18.0).px(6.0).center().cut(t.tags[color % t.tags.len()], t.tags[color % t.tags.len()])
+                    .child(text(name.to_string()).font(t.small).color(t.on_tag)));
                 (block.title.clone(), col().w_full().gap(3.0)
-                    .child(caption(t, if block.category.is_empty() { "Block" } else { &block.category }, t.paper_violet))
+                    .child(row().w_full().h(18.0).items_center().justify_between().child(caption(t, if block.category.is_empty() { "Block" } else { &block.category }, t.paper_violet)).children(mark))
                     .child(text(block.title.clone()).font(t.strong).color(t.ink).w_full().wrap_anywhere().max_lines(2))
                     .children((!about.is_empty()).then(|| text(about).font(t.small).color(t.ink_muted).w_full().wrap_anywhere().max_lines(3))))
             }
@@ -463,6 +523,7 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
         _ if area && item.color == 0 => t.ink_muted,
         _ if area || writes && item.look == 1 => own,
         "note" => clear,
+        "block" if item.color > 0 => own,
         _ => t.edge,
     };
     let fill = match item.kind.as_str() {
@@ -473,8 +534,10 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
         "container" if item.look == 0 => if item.color > 0 { own.alpha(0.16) } else { t.paper_inset },
         "container" => clear,
         _ if writes && item.look == 2 => clear,
+        "block" if item.color > 0 => t.paper_inset.mix(own, 0.18),
         _ => t.paper_inset,
     };
+    let locked = item.locked;
     let mut thing = col().key(format!("board-item:{id}")).role("button").label(format!("{}: {name}", item.kind)).checked(on).focusable(true)
         .pin(Some(x), Some(y), None, None).w(w).focus_ring(2.0, 3.0, t.focus)
         .on_press_tx(move |s: &mut State, tx| {
@@ -499,15 +562,25 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
             }
             true
         })
-        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => s.desk.dragged = false,
-            Phase::Move => {
-                let z = s.desk.zoom.0;
-                s.board_drag(id, d.dx / z, d.dy / z, tx.mods().shift || tx.mods().cmd || tx.mods().ctrl)
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            let more = tx.mods().shift || tx.mods().cmd || tx.mods().ctrl;
+            match d.phase {
+                Phase::Down => s.board_grip(Grip::Thing(id, more), [x + d.x, y + d.y]),
+                // A locked thing is ground for the hand: a drag on it picks what lies over it.
+                Phase::Move if locked => {
+                    let (z, at) = (s.desk.zoom.0, [x + d.x, y + d.y]);
+                    if s.desk.hand.is_none() && d.dx.hypot(d.dy) > 4.0 {
+                        s.board_hand_down([at[0] - d.dx / z, at[1] - d.dy / z], more);
+                        s.desk.dragged = true;
+                    }
+                    s.board_hand_move(at);
+                }
+                Phase::Move => s.board_held_move([d.dx, d.dy], tx),
+                Phase::Up => s.board_drop(d.cancelled()),
             }
-            Phase::Up => s.board_drop(d.cancelled()),
         })
-        .child(body);
+        .child(body)
+        .children(locked.then(|| el().key(format!("board-locked:{id}")).label("Locked").pin(None, Some(4.0), Some(4.0), None).size(16.0, 16.0).center().fill(t.bar.alpha(0.82)).child(icon(icons::LOCK, (7.0, 8.0), 1.0, t.text))));
     thing = if item.kind == "image" {
         // Nothing stands between two docked pictures.
         thing.h(h).fill(fill).clip_rounded(0.0)
@@ -525,7 +598,7 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
             Shape::new().stroke_with(board::outline(&which, [2.0, 2.0, w - 4.0, h - 4.0]), true, 4.0, LineCap::Butt, own)
         });
     }
-    if writes {
+    if writes && !locked {
         thing = thing.help(if area { "Double-click to give it a subtitle. What lies on it moves with it." } else { "Double-click to type in it" }).on_double_press_tx(move |s: &mut State, tx| {
             s.board_edit(id);
             tx.focus("board-typing", true);
@@ -547,23 +620,45 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     if s.settings.board_grid {
         canvas = canvas.shape(dots(t));
     }
-    // Containers come first: they always lie under the other things, and under the paths.
-    let (areas, things): (Vec<_>, Vec<_>) = s.board_items.iter().partition(|i| i.kind == "container");
-    canvas = canvas.children(areas.into_iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
-    // Paths: a row of dots from the middle of one thing to the middle of the other, under the things.
-    let middle = |id: i64| s.board_item(id).map(|i| { let [x, y, w, h] = s.board_rect(i); (x + w / 2.0, y + h / 2.0) });
-    for (n, (a, b)) in s.board_edges.iter().enumerate() {
-        let (Some(from), Some(to)) = (middle(*a), middle(*b)) else { continue };
-        let length = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
-        let steps = (length / 11.0).floor().max(1.0) as usize;
+    // From the lowest to the topmost. The paths lie over the containers and over what was sent to
+    // the back, and under the rest.
+    let order = s.board_order();
+    let ground = order.iter().take_while(|i| i.level < 0 || i.kind == "container").count();
+    canvas = canvas.children(order[..ground].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
+    for (n, edge) in s.board_edges.iter().enumerate() {
+        let Some((from, to)) = s.board_way(edge) else { continue };
+        let on = s.desk.path.as_ref().is_some_and(|(ends, _)| *ends == (edge.a, edge.b));
+        let color = if on { t.accent_hi } else { match edge.look { 1 => t.paper_danger, 2 => t.ink_muted, _ => t.accent } };
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let long = dx.hypot(dy);
+        let steps = (long / if edge.look == 2 { 22.0 } else { 11.0 }).floor().max(1.0) as usize;
         let mut dots = Shape::new();
         for k in 0..=steps {
             let f = k as f32 / steps as f32;
-            dots = dots.rect([(from.0 + (to.0 - from.0) * f).round() - 2.0, (from.1 + (to.1 - from.1) * f).round() - 2.0, 4.0, 4.0], t.accent);
+            dots = dots.rect([(from[0] + dx * f).round() - 2.0, (from[1] + dy * f).round() - 2.0, 4.0, 4.0], color);
+        }
+        // A path that leads one way has a head at its end.
+        if edge.way != 0 {
+            let (tail, tip) = if edge.way == 1 { (from, to) } else { (to, from) };
+            dots = dots.stroke_with(board::head(tail, tip, 3.0).to_vec(), false, 4.0, LineCap::Round, color);
         }
         canvas = canvas.child(el().key(format!("board-edge:{n}")).role("img").label("A path").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(dots));
+        // The middle of the path is what picks it: its name, or a knob.
+        let (ends, locked) = ((edge.a, edge.b), edge.look == 1);
+        let knob = row().key(format!("board-path-knob:{}-{}", edge.a, edge.b)).role("button").label(if edge.name.is_empty() { "Path without a name".to_string() } else { format!("Path {}", edge.name) }).checked(on)
+            .help("Name this path, lead it one way, lock it or hide it").focusable(true).min_w(16.0).h(20.0).px(if edge.name.is_empty() { 2.0 } else { 8.0 }).gap(5.0).items_center().justify_center().cut(t.paper, color).hot(t).focus_ring(2.0, 2.0, t.focus)
+            .children(locked.then(|| icon(icons::LOCK, (7.0, 8.0), 1.0, color)))
+            .children((edge.name.is_empty() && !locked).then(|| el().size(6.0, 6.0).fill(color)))
+            .children((!edge.name.is_empty()).then(|| text(edge.name.clone()).font(t.small).color(t.ink)))
+            .on_press_tx(move |s: &mut State, tx| {
+                s.board_pick_path(ends);
+                if s.desk.path.is_some() {
+                    tx.focus("board-path-name", true);
+                }
+            });
+        canvas = canvas.child(row().pin(Some((from[0] + dx / 2.0 - 200.0).round()), Some((from[1] + dy / 2.0 - 10.0).round()), None, None).size(400.0, 20.0).justify_center().child(knob));
     }
-    canvas = canvas.children(things.into_iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
+    canvas = canvas.children(order[ground..].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
     // Strokes, lines and arrows stand over the things.
     let mut drawn = Shape::new();
     let mut draw = |kind: &str, points: &[[f32; 2]], width: f32, color: Color| {
@@ -609,26 +704,40 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     if !matches!(desk.tool, Tool::Move | Tool::Pan) {
         return canvas.child(el().key("board-sheet").label(desk.tool.about()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).cursor(Cursor::Crosshair).on_drag(hand));
     }
-    let ([id], Some(item)) = (&picks[..], s.board_pick.and_then(|id| s.board_item(id))) else { return canvas };
-    // The corners that resize the one picked thing. What is as high as its text has only the
-    // lower ones: its upper edge would not hold still.
-    let (id, [x, y, w, h], side) = (*id, s.board_rect(item), 12.0 / z);
-    let all = matches!(item.kind.as_str(), "image" | "shape" | "container");
-    for (key, right, low) in [("board-corner", true, true), ("board-corner:left", false, true), ("board-corner:up", true, false), ("board-corner:up-left", false, false)] {
-        if !low && !all {
+    let ([id], Some(item)) = (&picks[..], s.board_pick.and_then(|id| s.board_item(id)).filter(|i| !i.locked)) else { return canvas };
+    // The sides and corners that resize the one picked thing. A picture keeps its shape, so it
+    // has only corners. What is as high as its text has no upper ones: that edge would not hold
+    // still.
+    let (id, [x, y, w, h], knob) = (*id, s.board_rect(item), 12.0 / z);
+    let (picture, all) = (item.kind == "image", matches!(item.kind.as_str(), "image" | "shape" | "container"));
+    let sides: [(&str, i8, i8); 8] = [
+        ("board-side:left", -1, 0), ("board-side:right", 1, 0), ("board-side:up", 0, -1), ("board-side:down", 0, 1),
+        ("board-corner", 1, 1), ("board-corner:left", -1, 1), ("board-corner:up", 1, -1), ("board-corner:up-left", -1, -1),
+    ];
+    for (key, across, down) in sides {
+        let edge = across == 0 || down == 0;
+        if (down < 0 && !all) || (edge && picture) {
             continue;
         }
-        let at = (x + if right { w } else { 0.0 } - side / 2.0, y + if low { h } else { 0.0 } - side / 2.0);
-        canvas = canvas.child(el().key(key).label("Drag to resize").help("Drag to resize; a picture keeps its shape").pin(Some(at.0), Some(at.1), None, None).size(side, side)
-            .fill(t.accent).border(2.0 / z, on_accent(t)).cursor(if right == low { Cursor::ResizeNwse } else { Cursor::ResizeNesw })
-            .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
-                Phase::Down => {}
-                Phase::Move => {
-                    let z = s.desk.zoom.0;
-                    s.board_stretch(id, (right, low), d.dx / z, d.dy / z)
-                }
+        // A side is taken hold of anywhere along it; the bar in its middle shows that.
+        let place = |side: i8, from: f32, long: f32| match side {
+            0 => (from + knob / 2.0, (long - knob).max(knob)),
+            side => (from + if side > 0 { long } else { 0.0 } - knob / 2.0, knob),
+        };
+        let ((left, wide), (top, high)) = (place(across, x, w), place(down, y, h));
+        let grip = el().key(key).label("Drag to resize").help(if edge { "Drag to change only this side" } else { "Drag to resize; a picture keeps its shape" }).pin(Some(left), Some(top), None, None).size(wide, high)
+            .cursor(match (across, down) { (_, 0) => Cursor::ResizeEw, (0, _) => Cursor::ResizeNs, (a, b) if a == b => Cursor::ResizeNwse, _ => Cursor::ResizeNesw })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => s.board_grip(Grip::Side(id, (across, down)), [left + d.x, top + d.y]),
+                Phase::Move => s.board_held_move([d.dx, d.dy], tx),
                 Phase::Up => s.board_drop(d.cancelled()),
-            }));
+            });
+        canvas = canvas.child(if edge {
+            let bar = (22.0 / z).min(wide.max(high) / 3.0);
+            grip.center().child(el().size(if down == 0 { 6.0 / z } else { bar }, if down == 0 { bar } else { 6.0 / z }).fill(t.accent))
+        } else {
+            grip.fill(t.accent).border(2.0 / z, on_accent(t))
+        });
     }
     canvas
 }

@@ -146,6 +146,28 @@ fn previews_scene(s: &mut State) {
     }
 }
 
+/// Waits for the turntables of the models on the tiles, and turns them by a few frames.
+fn turning_scene(s: &mut State) {
+    previews_scene(s);
+    let models: Vec<_> = s.shown_media().map(|i| i.rel.clone()).filter(|rel| media::kind(&rel.to_string_lossy()) == Some(media::Kind::Model)).collect();
+    let started = std::time::Instant::now();
+    for rel in &models {
+        s.turn_visible(rel, true);
+    }
+    loop {
+        let missing = models.iter().filter(|rel| s.turntable(rel, s.tile(), 2.0).is_none()).count();
+        if missing == 0 || started.elapsed().as_secs() > 120 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        s.poll();
+    }
+    for _ in 0..14 {
+        s.turn_tick();
+        std::thread::sleep(std::time::Duration::from_millis(previews::TURN_MS + 5));
+    }
+}
+
 /// Snapshot scenes of Tasks and Blocks. They write sample records to the project database of
 /// the folder given on the command line when it has none, so point them at a scratch folder.
 fn records_scene(s: &mut State, tab: app::Tab) {
@@ -357,6 +379,15 @@ pub fn build() -> App<State> {
             }),
             ("media-picked", |s| { s.set_tab(app::Tab::Media); s.pick_all() }),
             // The gallery once Blender has drawn its models, and the first model Blender converts.
+            // The same with the models in the middle of their turn.
+            ("turning", |s| {
+                s.set_tab(app::Tab::Media);
+                let dir = s.media_folders.iter().map(|f| f.rel.clone()).find(|d| d.ends_with("Models"));
+                if let Some(dir) = dir {
+                    s.open_media_dir(&dir);
+                }
+                turning_scene(s);
+            }),
             ("models", |s| {
                 s.set_tab(app::Tab::Media);
                 let dir = s.media_folders.iter().map(|f| f.rel.clone()).find(|d| d.ends_with("Models"));
@@ -644,11 +675,11 @@ pub fn build() -> App<State> {
                         let _ = image.wait();
                     }
                 }
+                pictures_ready(s);
             }),
             // A world map of five places joined by paths (written into `<folder>` when it has no map).
             ("map", |s| {
-                s.set_tab(app::Tab::Boards);
-                s.set_board_kind("map");
+                s.set_tab(app::Tab::Maps);
                 if s.boards.is_empty() {
                     s.board_new = rune::TextEdit::new("Cedar Station");
                     s.add_board();
@@ -675,6 +706,33 @@ pub fn build() -> App<State> {
                     s.board_text_done();
                     if let Some(id) = s.board_pick {
                         s.board_move(id, 902.0, 330.0);
+                    }
+                    // The heights a window measures in its first frame; a picture has only that one.
+                    for (n, id) in ids.iter().enumerate() {
+                        s.desk.heights.insert(*id, if n == 3 { 98.0 } else { 63.0 });
+                    }
+                    // What the places are, what the paths are, and one path open.
+                    for (n, mark) in [(0, 1), (1, 2), (2, 5), (3, 4)] {
+                        s.board_pick_only(ids.get(n).copied());
+                        s.board_mark(mark);
+                        s.set_board_color(n as i64 + 1);
+                    }
+                    for (ends, name, way, look) in [((0, 1), "Main road", 0, 0), ((1, 2), "Ladder", 1, 1), ((2, 3), "", 0, 0)] {
+                        if let (Some(a), Some(b)) = (ids.get(ends.0), ids.get(ends.1)) {
+                            s.board_pick_path((*a.min(b), *a.max(b)));
+                            if let Some((_, text)) = &mut s.desk.path {
+                                *text = rune::TextEdit::new(name);
+                            }
+                            s.board_set_path(|e| (e.way, e.look) = (way, look));
+                        }
+                    }
+                    s.board_place = rune::TextEdit::new("Old pier");
+                    s.board_add_place();
+                    if let Some(id) = s.board_pick {
+                        s.board_move(id, 44.0, 484.0);
+                    }
+                    if let (Some(a), Some(b)) = (ids.get(1), ids.get(2)) {
+                        s.board_pick_path((*a.min(b), *a.max(b)));
                     }
                 }
             }),
@@ -722,7 +780,15 @@ pub fn build() -> App<State> {
             if std::mem::take(&mut s.game_moved) {
                 tx.animated();
             }
-            changed
+            // A thing held at the edge of the window goes on over the board.
+            let pulled = s.desk.pulling;
+            if pulled {
+                s.board_held(tx);
+            }
+            if let Some(next) = s.turn_tick() {
+                tx.wake_after(next);
+            }
+            changed | pulled
         }),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };

@@ -560,8 +560,9 @@ fn page_title(tab: Tab) -> &'static str {
         Tab::Stats => "Statistics",
         Tab::Log => "Dev log",
         Tab::Boards => "Boards",
+        Tab::Maps => "World maps",
         Tab::Media => "Media",
-        Tab::Generate => "Concepts and prototypes only",
+        Tab::Generate => "AI concepts",
     }
 }
 
@@ -570,7 +571,7 @@ fn page_actions(s: &State, t: &Theme) -> Vec<El> {
     match s.tab {
         Tab::Tasks if s.root.is_some() => super::tasks::new_task(s, t),
         Tab::Blocks if s.root.is_some() => super::record::new_block(s, t),
-        Tab::Boards if s.root.is_some() => super::boards::head(s, t),
+        Tab::Boards | Tab::Maps if s.root.is_some() => super::boards::head(s, t),
         Tab::Documents if s.root.is_some() => super::documents::new_document(s, t),
         Tab::Inbox if s.root.is_some() => super::inbox::head(t),
         Tab::Log if s.root.is_some() => super::log::head(s, t),
@@ -584,11 +585,11 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
     match s.menu.as_deref()? {
         "project" => Some(shell::project_menu(s, t)),
         "ai-text" if s.ai_place().is_some() => Some(super::editor::ai_menu(s, t)),
-        "boards" if s.tab == Tab::Boards => Some(super::boards::list_menu(s, t)),
-        "board-put" if s.board.is_some() && s.tab == Tab::Boards => Some(super::boards::add_menu(s, t)),
-        "board-more" if s.board.is_some() && s.tab == Tab::Boards => Some(super::boards::more_menu(s, t)),
-        "board-shapes" if s.board.is_some() && s.tab == Tab::Boards => Some(super::boards::shapes_menu(s, t)),
-        "board-arrange" if s.board_pick.is_some() && s.tab == Tab::Boards => Some(super::boards::arrange_menu(s, t)),
+        "boards" if s.tab.canvas().is_some() => Some(super::boards::list_menu(s, t)),
+        "board-put" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::add_menu(s, t)),
+        "board-more" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::more_menu(s, t)),
+        "board-shapes" if s.board.is_some() && s.tab.canvas().is_some() => Some(super::boards::shapes_menu(s, t)),
+        "board-arrange" if s.board_pick.is_some() && s.tab.canvas().is_some() => Some(super::boards::arrange_menu(s, t)),
         "block-status" if s.block_draft.is_some() => Some(super::record::status_menu(s, t)),
         "block-sort" if s.tab == Tab::Blocks => Some(super::record::sort_menu(s, t)),
         "document-ai" if s.tab == Tab::Documents => Some(super::documents::ai_menu(s, t)),
@@ -607,6 +608,7 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut t = Theme::of(cx.env().scale, &s.settings.skin, &s.palette_live());
     t.window = cx.window_size();
+    s.turns_begin(cx.system_reduced_motion());
     cx.focus_ring(2.0, 2.0, t.focus);
     let inset = cx.titlebar_inset();
     let (side, main) = match s.tab.kind() {
@@ -615,7 +617,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Overview => (el(), super::overview::overview_panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Stats => (el(), super::stats::page(s, &t)),
         None if s.tab == Tab::Log => (el(), super::log::page(s, &t)),
-        None if s.tab == Tab::Boards => (el(), super::boards::panel(s, &t, cx.env().scale)),
+        None if s.tab.canvas().is_some() => (el(), super::boards::panel(s, &t, cx.env().scale)),
         None if s.tab == Tab::Media => (super::media::folders(s, &t), super::media::gallery(s, &t, cx.env().scale)),
         None if s.tab == Tab::Generate => (super::generate::list(s, &t, cx.env().scale), super::generate::panel(s, &t)),
         None => (tree_panel(s, &t), if let Some(asset) = &s.asset { super::media::asset_panel(s, asset, &t) } else { super::editor::file_panel(s, &t) }),
@@ -625,7 +627,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = row().w_full().grow(1.0).min_h(0.0).px(12.0).pb(12.0);
     // Some have no list beside them, and some give way to the text.
     let alone = match s.tab {
-        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards => true,
+        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps => true,
         Tab::Tasks => s.task_draft.is_none() || !super::record::list_shown(s, &t, Kind::Task),
         Tab::Blocks => !super::record::list_shown(s, &t, Kind::Block),
         Tab::Files => s.wide_text && s.doc.is_some(),
@@ -712,8 +714,12 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // On a board too, unless a text is being typed: a field undoes its own typing.
-    if ev.is_command('z') && s.tab == Tab::Boards && !s.settings_open && !tx.focused().is_some_and(|key| ["board-typing", "board-new", "board-place", "board-rename-field"].iter().any(|k| key.ends_with(k))) {
+    if ev.is_command('z') && s.tab.canvas().is_some() && !s.settings_open && !tx.focused().is_some_and(|key| ["board-typing", "board-new", "board-place", "board-rename-field", "board-path-name"].iter().any(|k| key.ends_with(k))) {
         s.board_undo(ev.mods.shift);
+        return true;
+    }
+    if ev.is_command('l') && !ev.mods.shift && s.tab.canvas().is_some() && !s.settings_open && s.board_pick.is_some() {
+        s.board_lock();
         return true;
     }
     if ev.mods.shift {
@@ -728,7 +734,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps) { tx.focus(if s.tab == Tab::Documents { "document-new" } else { "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

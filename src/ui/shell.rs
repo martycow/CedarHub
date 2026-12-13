@@ -11,7 +11,7 @@ use crate::app::{Busy, Intent, State, Tab};
 /// The groups of the sidebar.
 const GROUPS: [(&str, &[Tab]); 3] = [
     ("Workspace", &[Tab::Overview, Tab::Tasks, Tab::Inbox, Tab::Files]),
-    ("Design", &[Tab::Blocks, Tab::Boards, Tab::Documents, Tab::Media]),
+    ("Design", &[Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Media]),
     ("Project", &[Tab::Log, Tab::Stats, Tab::Generate]),
 ];
 
@@ -32,6 +32,7 @@ pub fn glyph(tab: Tab) -> &'static str {
         Tab::Files => "files",
         Tab::Blocks => "blocks",
         Tab::Boards => "boards",
+        Tab::Maps => "maps",
         Tab::Documents => "gdd",
         Tab::Media => "media",
         Tab::Log => "log",

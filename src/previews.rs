@@ -21,7 +21,15 @@ pub const TIMEOUT: Duration = Duration::from_secs(120);
 /// How many models one start of Blender draws at most.
 pub const BATCH: usize = 8;
 /// The kept files take at most this much; the oldest go first.
-const MAX_KEPT: u64 = 1024 * 1024 * 1024;
+const MAX_KEPT: u64 = 2 * 1024 * 1024 * 1024;
+/// How many models one start of Blender draws from all sides: fewer, so that a model that has no
+/// picture yet does not wait long for its turn.
+pub const TURN_BATCH: usize = 3;
+/// A turntable is one picture: the frames of a whole turn in this many columns and rows, each
+/// frame 4 wide and 3 high (`previews.py` knows the same numbers).
+pub const TURN: (usize, usize) = (6, 6);
+/// How long a frame of a turntable stands, in milliseconds: a turn takes four seconds.
+pub const TURN_MS: u64 = 110;
 /// What Blender runs.
 const SCRIPT: &str = include_str!("previews.py");
 
@@ -55,9 +63,25 @@ pub fn model(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.glb"))
 }
 
+/// The model seen from all sides: the frames of a turntable in one picture ([`TURN`]).
+pub fn turntable(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.turn.png"))
+}
+
 /// Why this model has no picture, when an earlier run failed on it.
 pub fn failed(dir: &Path, key: &str) -> Option<String> {
     fs::read_to_string(dir.join(format!("{key}.txt"))).ok()
+}
+
+/// Whether an earlier run failed on the turntable of this model.
+pub fn turn_failed(dir: &Path, key: &str) -> bool {
+    dir.join(format!("{key}.turn.txt")).is_file()
+}
+
+/// Where in a turntable the frame `n` stands: its column and row.
+pub fn turn_frame(n: usize) -> (usize, usize) {
+    let n = n % (TURN.0 * TURN.1);
+    (n % TURN.0, n / TURN.0)
 }
 
 /// One model to draw.
@@ -65,12 +89,19 @@ pub fn failed(dir: &Path, key: &str) -> Option<String> {
 pub struct Job {
     pub key: String,
     pub src: PathBuf,
+    /// The turntable is drawn, not the picture.
+    pub turn: bool,
 }
 
 impl Job {
+    /// The file this job makes.
+    fn makes(&self, dir: &Path) -> PathBuf {
+        if self.turn { turntable(dir, &self.key) } else { picture(dir, &self.key) }
+    }
+
     /// Whether the viewer needs a GLB copy of this model.
     fn converts(&self) -> bool {
-        self.src.file_name().is_some_and(|name| crate::blender::converts(&name.to_string_lossy()))
+        !self.turn && self.src.file_name().is_some_and(|name| crate::blender::converts(&name.to_string_lossy()))
     }
 }
 
@@ -79,10 +110,10 @@ impl Job {
 /// and the rest goes on in a new Blender. Blocks; call it off the UI thread.
 pub fn run(blender: &Path, dir: &Path, jobs: &[Job], timeout: Duration, done: &mut dyn FnMut(usize, Result<(), String>)) {
     let mut finish = |n: usize, why: Option<String>| {
-        let key = &jobs[n].key;
-        let note = dir.join(format!("{key}.txt"));
+        let job = &jobs[n];
+        let note = dir.join(format!("{}{}.txt", job.key, if job.turn { ".turn" } else { "" }));
         let result = match why {
-            None if picture(dir, key).is_file() => {
+            None if job.makes(dir).is_file() => {
                 let _ = fs::remove_file(note);
                 Ok(())
             }
@@ -127,7 +158,7 @@ fn round(blender: &Path, dir: &Path, tmp: &Path, jobs: &[Job], timeout: Duration
     let (script, list) = (tmp.join("previews.py"), tmp.join("jobs.json"));
     let jobs_json: Vec<_> = jobs.iter().map(|job| {
         let glb = job.converts().then(|| model(dir, &job.key));
-        serde_json::json!({ "src": job.src, "png": picture(dir, &job.key), "glb": glb })
+        serde_json::json!({ "src": job.src, "png": (!job.turn).then(|| picture(dir, &job.key)), "turn": job.turn.then(|| turntable(dir, &job.key)), "glb": glb })
     }).collect();
     if let Err(e) = fs::write(&script, SCRIPT).and_then(|()| fs::write(&list, serde_json::Value::from(jobs_json).to_string())) {
         return Some(format!("Cannot write the Blender script: {e}"));
@@ -179,7 +210,8 @@ fn trim(dir: &Path, max: u64) {
         Some((meta.modified().ok()?, meta.len(), path))
     }).collect();
     let mut total: u64 = kept.iter().map(|(_, bytes, _)| bytes).sum();
-    kept.sort();
+    // Turntables go before pictures and copies: a model without one stands still.
+    kept.sort_by_key(|(at, _, path)| (!path.to_string_lossy().contains(".turn."), *at));
     for (_, bytes, path) in kept {
         if total <= max {
             break;
@@ -233,7 +265,7 @@ mod tests {
         // It draws the first model of its list, unless that is "bad" (it ends) or "slow" (it hangs).
         fs::write(&fake, "#!/bin/sh\nfor a; do list=$a; done\nsrc=$(grep -o '\"src\":\"[^\"]*' \"$list\" | head -1)\npng=$(grep -o '\"png\":\"[^\"]*' \"$list\" | head -1 | cut -c8-)\necho 'CEDARHUB start 0'\ncase $src in *bad*) exit 1;; *slow*) exec sleep 30;; esac\necho PNG > \"$png\"\necho 'CEDARHUB done 0'\n").unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-        let jobs: Vec<Job> = ["bad", "slow", "good"].iter().enumerate().map(|(n, name)| Job { key: format!("{n:032x}"), src: tmp.path().join(format!("{name}.glb")) }).collect();
+        let jobs: Vec<Job> = ["bad", "slow", "good"].iter().enumerate().map(|(n, name)| Job { key: format!("{n:032x}"), src: tmp.path().join(format!("{name}.glb")), turn: false }).collect();
         let mut said = Vec::new();
         run(&fake, &dir, &jobs, Duration::from_secs(1), &mut |n, result| said.push((n, result)));
         assert_eq!(said.iter().map(|(n, r)| (*n, r.is_ok())).collect::<Vec<_>>(), [(0, false), (1, false), (2, true)], "{said:?}");
@@ -252,7 +284,7 @@ mod tests {
         let src = PathBuf::from(std::env::var_os("CEDARHUB_BLENDER_SAMPLE").expect("CEDARHUB_BLENDER_SAMPLE names a model"));
         let before = fs::read(&src).unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let job = Job { key: key(&src).unwrap(), src: src.clone() };
+        let job = Job { key: key(&src).unwrap(), src: src.clone(), turn: false };
         run(&crate::blender::find().expect("Blender is installed"), tmp.path(), std::slice::from_ref(&job), TIMEOUT, &mut |_, result| result.unwrap());
         let png = image::open(picture(tmp.path(), &job.key)).unwrap().to_rgba8();
         assert!(png.pixels().any(|p| p.0[3] == 255) && png.pixels().any(|p| p.0[3] == 0), "a model on a clear ground");

@@ -97,6 +97,8 @@ pub enum Tab {
     Log,
     /// Boards: free canvases of pictures and notes (moodboards).
     Boards,
+    /// World maps: places of the game joined by paths.
+    Maps,
 }
 
 /// The size of a board's canvas, in points, and the grid its items snap to.
@@ -104,7 +106,7 @@ pub enum Tab {
 /// category's name in lower case.
 pub const CATEGORY_PAGE: &str = "category:";
 
-pub const BOARD_SIZE: (f32, f32) = (2640.0, 1760.0);
+pub const BOARD_SIZE: (f32, f32) = (5280.0, 3520.0);
 pub const BOARD_GRID: f32 = 11.0;
 /// The size of a thing on a board.
 pub const BOARD_ITEM: (f32, f32) = (176.0, 154.0);
@@ -262,7 +264,7 @@ pub const TIMELINE_DAYS: i64 = 126;
 impl Tab {
     /// The sections in the order of the strip (user request 2026-12-12), the first one shown
     /// when the app starts.
-    pub const ALL: [Tab; 11] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Documents, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
+    pub const ALL: [Tab; 12] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
 
     /// The name on the strip.
     pub fn label(self) -> &'static str {
@@ -273,12 +275,13 @@ impl Tab {
             Tab::Inbox => "Inbox",
             Tab::Blocks => "Blocks",
             Tab::Boards => "Boards",
+            Tab::Maps => "World Maps",
             Tab::Documents => "GDD",
             Tab::Media => "Media",
             Tab::Log => "Log",
             Tab::Stats => "Stats",
             // What is made here is for concepts and prototypes, never the final game's assets.
-            Tab::Generate => "Concepts Only",
+            Tab::Generate => "AI Concepts",
         }
     }
 
@@ -287,19 +290,29 @@ impl Tab {
         match self {
             Tab::Files => "Files",
             Tab::Generate => "Generate",
+            Tab::Maps => "Maps",
             other => other.label(),
         }
     }
 
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps)
+    }
+
+    /// The kind of boards a section shows: moodboards (`mood`) or world maps (`map`).
+    pub fn canvas(self) -> Option<&'static str> {
+        match self {
+            Tab::Boards => Some("mood"),
+            Tab::Maps => Some("map"),
+            _ => None,
+        }
     }
 
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
+            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -821,6 +834,8 @@ pub enum PictureUse {
     #[default]
     Text,
     Board,
+    /// Lays it under everything on the open board.
+    Ground,
     /// Takes it as a reference of the picture form, or drops it again.
     Reference,
 }
@@ -1053,6 +1068,9 @@ impl MediaKeySlot {
     }
 }
 
+/// The width of a thumbnail in the list of generated files.
+pub const GENERATED_THUMB: f32 = 44.0;
+
 /// The folder generated media was saved into before every project had `Concept`. A project
 /// that has it goes on with it.
 pub const GENERATED_DIR: &str = "generated";
@@ -1164,7 +1182,7 @@ pub struct State {
     pub boards: Vec<crate::store::Board>,
     pub board: Option<String>,
     pub board_items: Vec<crate::store::BoardItem>,
-    pub board_edges: Vec<(i64, i64)>,
+    pub board_edges: Vec<crate::store::BoardEdge>,
     pub board_pick: Option<i64>,
     pub board_new: TextEdit,
     pub board_armed: bool,
@@ -1172,6 +1190,8 @@ pub struct State {
     pub desk: crate::board::Desk,
     /// Which boards the tab shows: `mood` (moodboards) or `map` (world maps).
     pub board_kind: &'static str,
+    /// The board that was open in the other section.
+    board_other: Option<String>,
     /// A world map: the field a place is named in, and the place a path is being drawn from
     /// (the next thing pressed is its other end).
     pub board_place: TextEdit,
@@ -1439,6 +1459,20 @@ pub struct State {
     /// has finished with since the last look.
     preview_want: RefCell<BTreeMap<PathBuf, crate::previews::Job>>,
     preview_now: Vec<PathBuf>,
+    /// The same for turntables, which wait until every picture is there.
+    turn_want: RefCell<BTreeMap<PathBuf, crate::previews::Job>>,
+    /// The models whose tiles are on the screen: only these hold a turntable in memory.
+    turn_seen: BTreeSet<PathBuf>,
+    turn_still: std::cell::Cell<bool>,
+    turns: RefCell<HashMap<PathBuf, Option<Image>>>,
+    /// Which of them the window drew last.
+    turn_drawn: RefCell<BTreeSet<PathBuf>>,
+    /// The frame every turntable shows, since when, and where that puts the sheet behind a tile
+    /// and behind a row of the list.
+    turn_frame: usize,
+    turn_at: Option<std::time::Instant>,
+    pub turn_tile: rune::Live<[f32; 2]>,
+    pub turn_row: rune::Live<[f32; 2]>,
     preview_landed: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     preview_done: Latest<()>,
     key_reply: Latest<KeyState>,
@@ -1511,6 +1545,7 @@ impl State {
             gen_sources: Vec::new(),
             source_query: TextEdit::new(""),
             board_kind: "mood",
+            board_other: None,
             board_place: TextEdit::new(""),
             board_link: None,
             duck: TextEdit::new(""),
@@ -1668,6 +1703,15 @@ impl State {
             blender_reply: Latest::default(),
             preview_want: RefCell::default(),
             preview_now: Vec::new(),
+            turn_want: RefCell::default(),
+            turn_seen: BTreeSet::new(),
+            turn_still: std::cell::Cell::new(false),
+            turns: RefCell::default(),
+            turn_drawn: RefCell::default(),
+            turn_frame: 0,
+            turn_at: None,
+            turn_tile: rune::Live::new([0.0, 0.0]),
+            turn_row: rune::Live::new([0.0, 0.0]),
             preview_landed: Arc::default(),
             preview_done: Latest::default(),
             key_reply: Latest::default(),
@@ -1741,12 +1785,15 @@ impl State {
                 self.menu = None;
                 self.thumbs.borrow_mut().clear();
                 self.preview_want.borrow_mut().clear();
+                self.turn_want.borrow_mut().clear();
+                self.turns_drop();
                 self.game_dirs = crate::unity::project_dirs(&root);
                 self.root = Some(root);
                 self.gen_sources.clear();
                 self.git_status.cancel();
                 self.commit_desk = CommitDesk { days: self.commit_desk.days, ..CommitDesk::default() };
                 self.media_view = false;
+                self.board_other = None;
                 (self.board, self.board_pick, self.desk) = (None, None, Default::default());
                 self.media_return = None;
                 self.image_peers.clear();
@@ -2260,7 +2307,7 @@ impl State {
                 let copy = crate::previews::model(&dir, &key);
                 if !copy.is_file() {
                     let mut result = Ok(());
-                    let job = crate::previews::Job { key, src: src.clone() };
+                    let job = crate::previews::Job { key, src: src.clone(), turn: false };
                     crate::previews::run(&blender, &dir, &[job], crate::previews::TIMEOUT, &mut |_, r| result = r);
                     // A model without a picture (nothing in it is shown) may still have a copy.
                     if !copy.is_file() {
@@ -2295,12 +2342,99 @@ impl State {
             return Some(self.images.load_scaled(bytes, self.tile().max(THUMB), scale));
         }
         if self.settings.model_previews && self.blender.is_some() && crate::previews::failed(&dir, &key).is_none() {
-            self.preview_want.borrow_mut().insert(rel.to_path_buf(), crate::previews::Job { key, src: path });
+            self.preview_want.borrow_mut().insert(rel.to_path_buf(), crate::previews::Job { key, src: path, turn: false });
             if let Some(waker) = &self.waker {
                 waker();
             }
         }
         None
+    }
+
+    /// A model's tile came on the screen or left it. Its turntable is in memory only while it
+    /// is there.
+    pub fn turn_visible(&mut self, rel: &Path, on: bool) {
+        if on {
+            self.turn_seen.insert(rel.to_path_buf());
+        } else {
+            self.turn_seen.remove(rel);
+            self.turns.borrow_mut().remove(rel);
+        }
+    }
+
+    fn turns_drop(&mut self) {
+        self.turn_seen.clear();
+        self.turns.borrow_mut().clear();
+    }
+
+    /// The window is drawn anew: what turns in it is counted again. With `still` (the system
+    /// asks for less motion) nothing turns.
+    pub(crate) fn turns_begin(&self, still: bool) {
+        self.turn_still.set(still);
+        self.turn_drawn.borrow_mut().clear();
+    }
+
+    /// The turntable of the model `rel`, for a tile `wide` points wide: `None` while the tile is
+    /// out of sight, or until Blender has drawn it ([`State::previews_sync`]).
+    pub fn turntable(&self, rel: &Path, wide: f32, scale: f32) -> Option<Image> {
+        if !self.settings.model_turn || self.turn_still.get() || !self.turn_seen.contains(rel) {
+            return None;
+        }
+        self.turn_drawn.borrow_mut().insert(rel.to_path_buf());
+        if let Some(known) = self.turns.borrow().get(rel) {
+            return known.clone().filter(|image| image.intrinsic_size().is_some());
+        }
+        let find = || {
+            let path = self.root.as_ref()?.file_path(rel).ok()?;
+            let dir = self.previews_dir()?;
+            let key = crate::previews::key(&path).filter(|_| crate::previews::draws(&path.to_string_lossy()))?;
+            if let Ok(bytes) = std::fs::read(crate::previews::turntable(&dir, &key)) {
+                // A large tile on a fine screen takes the sheet at three quarters: memory counts.
+                let sheet = wide * crate::previews::TURN.0 as f32;
+                return Some(self.images.load_scaled(bytes, sheet, scale.min(2400.0 / sheet)));
+            }
+            if self.settings.model_previews && self.blender.is_some() && crate::previews::picture(&dir, &key).is_file() && !crate::previews::turn_failed(&dir, &key) {
+                self.turn_want.borrow_mut().insert(rel.to_path_buf(), crate::previews::Job { key, src: path, turn: true });
+                if let Some(waker) = &self.waker {
+                    waker();
+                }
+            }
+            None
+        };
+        let image = find();
+        self.turns.borrow_mut().insert(rel.to_path_buf(), image.clone());
+        image.filter(|image| image.intrinsic_size().is_some())
+    }
+
+    /// Moves the turntables on when their frame has stood long enough, without drawing the
+    /// window anew. Returns when to look again; `None` while nothing turns.
+    pub fn turn_tick(&mut self) -> Option<std::time::Duration> {
+        if !self.settings.model_turn || self.turn_still.get() || self.turn_seen.is_empty() || !matches!(self.tab, Tab::Media | Tab::Generate) {
+            self.turn_at = None;
+            return None;
+        }
+        let stands = std::time::Duration::from_millis(crate::previews::TURN_MS);
+        let now = std::time::Instant::now();
+        let gone = now - *self.turn_at.get_or_insert(now);
+        if gone < stands {
+            return Some(stands - gone);
+        }
+        self.turn_at = Some(now);
+        self.turn_frame += 1;
+        let (column, row) = crate::previews::turn_frame(self.turn_frame);
+        for (live, wide) in [(&self.turn_tile, self.tile()), (&self.turn_row, GENERATED_THUMB)] {
+            live.set([-(column as f32) * wide, -(row as f32) * wide * 0.75]);
+        }
+        let drawn = self.turn_drawn.borrow();
+        self.turns.borrow_mut().retain(|rel, _| drawn.contains(rel));
+        Some(stands)
+    }
+
+    /// Settings: the models on tiles turn, or stand still.
+    pub fn toggle_model_turn(&mut self) {
+        self.settings.model_turn = !self.settings.model_turn;
+        self.turn_want.borrow_mut().clear();
+        self.turns.borrow_mut().clear();
+        self.persist_settings();
     }
 
     /// Whether the picture of the model `rel` is being made, or waits for its turn.
@@ -2315,6 +2449,7 @@ impl State {
         let mut changed = !landed.is_empty();
         for rel in landed {
             self.thumbs.borrow_mut().remove(&rel);
+            self.turns.borrow_mut().remove(&rel);
             self.preview_now.retain(|r| *r != rel);
         }
         if self.preview_done.take().is_some() {
@@ -2325,14 +2460,15 @@ impl State {
         if let Some(rel) = &self.blender_busy {
             self.preview_want.borrow_mut().remove(rel);
         }
-        if self.preview_done.is_pending() || self.preview_want.borrow().is_empty() {
+        if self.preview_done.is_pending() || (self.preview_want.borrow().is_empty() && self.turn_want.borrow().is_empty()) {
             return changed;
         }
         let (Some(blender), Some(dir), true) = (self.blender.clone(), self.previews_dir(), self.settings.model_previews) else {
             self.preview_want.borrow_mut().clear();
+            self.turn_want.borrow_mut().clear();
             return changed;
         };
-        let (mut rels, mut jobs) = (Vec::new(), Vec::new());
+        let (mut rels, mut turning, mut jobs) = (Vec::new(), Vec::new(), Vec::new());
         while jobs.len() < crate::previews::BATCH && let Some((rel, job)) = self.preview_want.borrow_mut().pop_first() {
             // Asked for again while Blender was drawing it: it is there by now.
             if crate::previews::picture(&dir, &job.key).is_file() || crate::previews::failed(&dir, &job.key).is_some() {
@@ -2343,6 +2479,12 @@ impl State {
             rels.push(rel);
             jobs.push(job);
         }
+        // Turntables come when every picture is there.
+        while rels.is_empty() && jobs.len() < crate::previews::TURN_BATCH && let Some((rel, job)) = self.turn_want.borrow_mut().pop_first() {
+            jobs.push(job);
+            turning.push(rel);
+        }
+        rels.append(&mut turning);
         if jobs.is_empty() {
             return changed;
         }
@@ -2364,7 +2506,9 @@ impl State {
     pub fn toggle_model_previews(&mut self) {
         self.settings.model_previews = !self.settings.model_previews;
         self.preview_want.borrow_mut().clear();
+        self.turn_want.borrow_mut().clear();
         self.thumbs.borrow_mut().clear();
+        self.turns.borrow_mut().clear();
         self.persist_settings();
     }
 
@@ -3146,8 +3290,15 @@ impl State {
         if tab != self.tab && self.media_view && (tab == Tab::Generate || self.tab == Tab::Generate) {
             self.close_asset();
         }
-        if self.tab == Tab::Boards {
+        if self.tab.canvas().is_some() {
             self.board_text_done();
+            self.board_drop(true);
+        }
+        if let Some(kind) = tab.canvas() {
+            self.set_board_kind(kind);
+        }
+        if tab != self.tab {
+            self.turns_drop();
         }
         self.tab = tab;
         self.menu = None;
@@ -3176,7 +3327,7 @@ impl State {
             self.reload_records();
             self.refresh_log();
         }
-        if tab == Tab::Boards {
+        if tab.canvas().is_some() {
             // Files may have changed since the boards were looked at.
             self.desk.pictures.borrow_mut().clear();
             self.desk.ratios.borrow_mut().clear();
@@ -3348,6 +3499,33 @@ impl State {
         self.prompt = Some(Prompt::Picture);
     }
 
+    /// The same for the ground of a world map.
+    pub fn ask_board_ground(&mut self) {
+        self.ask_board_picture();
+        if self.prompt == Some(Prompt::Picture) {
+            self.picture_use = PictureUse::Ground;
+        }
+    }
+
+    /// Lays the project picture `rel` under everything on the open board, large and locked: a
+    /// drawn map the places stand on.
+    pub fn board_add_ground(&mut self, rel: &Path) {
+        let Some(board) = self.board.clone() else { return };
+        let target = workspace::slashed(rel);
+        let ratio = self.board_ratio(&target).unwrap_or(4.0 / 3.0);
+        let w = 1760.0_f32.min(BOARD_SIZE.1 * ratio);
+        let level = self.board_items.iter().map(|i| i.level).min().unwrap_or(0).min(0) - 1;
+        let id = self.db(|store| {
+            let id = store.add_board_item(&board, "image", &target, "", 0.0, 0.0)?;
+            store.save_board_items(&[crate::store::BoardItem { id, w: w as f64, h: (w / ratio) as f64, text_size: 1, level, locked: true, ..Default::default() }])?;
+            Ok(id)
+        });
+        if id.is_some() {
+            self.refresh_boards();
+            self.board_pick_only(id);
+        }
+    }
+
     /// Puts the project picture `rel` on the open board.
     pub fn board_add_picture(&mut self, rel: &Path) {
         let Some(board) = self.board.clone() else { return };
@@ -3375,15 +3553,13 @@ impl State {
     }
 
     /// Shows moodboards (`mood`) or world maps (`map`).
-    pub fn set_board_kind(&mut self, kind: &'static str) {
+    fn set_board_kind(&mut self, kind: &'static str) {
         if self.board_kind != kind {
             self.board_pick_only(None);
             (self.desk.title, self.desk.making) = (None, false);
-            (self.board_kind, self.board, self.board_link, self.board_armed) = (kind, None, None, false);
-            if kind == "map" {
-                self.reload_records();
-            }
-            self.refresh_boards();
+            // The board of the other section is open again when that is opened.
+            let left = std::mem::replace(&mut self.board, self.board_other.take());
+            (self.board_kind, self.board_other, self.board_link, self.board_armed) = (kind, left, None, false);
         }
     }
 
@@ -3490,7 +3666,11 @@ impl State {
     /// Takes the picked things off the board. The files they showed stay.
     pub fn board_remove(&mut self) {
         self.desk.text = None;
-        for id in self.board_picks() {
+        let ids = self.board_free();
+        if ids.is_empty() && self.board_pick.is_some() {
+            return self.error("What is picked is locked. Unlock it first.");
+        }
+        for id in ids {
             self.db(|store| store.delete_board_item(id));
         }
         self.board_pick_only(None);
@@ -4155,6 +4335,7 @@ impl State {
             self.persist_settings();
             // Thumbnails are decoded for the size they are shown at.
             self.thumbs.borrow_mut().clear();
+            self.turns.borrow_mut().clear();
         }
     }
 
@@ -4184,6 +4365,9 @@ impl State {
         }
         (self.media_found, self.media_query) = (None, TextEdit::new(""));
         self.media_picked.clear();
+        if self.media_dir != dir {
+            self.turns_drop();
+        }
         self.media_dir = dir.to_path_buf();
         self.media_shown = MEDIA_PAGE;
         self.thumbs.borrow_mut().clear();
@@ -5996,8 +6180,10 @@ impl State {
         if picking {
             self.prompt = None;
         }
-        if std::mem::take(&mut self.picture_use) == PictureUse::Board {
-            return self.board_add_picture(rel);
+        match std::mem::take(&mut self.picture_use) {
+            PictureUse::Board => return self.board_add_picture(rel),
+            PictureUse::Ground => return self.board_add_ground(rel),
+            _ => {}
         }
         if !self.can_insert_picture() {
             return;
@@ -6368,7 +6554,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards => None,
+            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }
