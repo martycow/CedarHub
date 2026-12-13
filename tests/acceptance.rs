@@ -7018,6 +7018,109 @@ fn a_world_map_has_ways_land_and_marks_and_resources_are_used_again() {
 }
 
 #[test]
+fn ways_are_drawn_from_point_to_point_or_by_hand() {
+    use cedarhub::board::{Tool, smooth};
+    let mut f = fixture();
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("Valley");
+    f.key(Key::Enter);
+    let at = |f: &Fixture, p: (f32, f32)| { let c = f.rt.presented("board-canvas").unwrap().0; (c[0] + p.0, c[1] + p.1) };
+    let press = |f: &mut Fixture, p: (f32, f32)| {
+        let p = at(f, p);
+        f.rt.pointer_move(p.0, p.1);
+        f.rt.frame(0.0);
+        f.rt.pointer_down(p.0, p.1);
+        f.rt.pointer_up(p.0, p.1);
+        f.rt.frame(0.0);
+    };
+    let points = |f: &Fixture| f.rt.state.desk.run.as_ref().map_or(0, |r| r.points.len());
+    let kinds = |f: &Fixture| f.rt.state.desk.lines.iter().map(|l| l.kind.clone()).collect::<Vec<_>>();
+
+    // By hand at first; the switch is kept.
+    f.click("board-element:road");
+    assert!(!f.rt.state.board_by_points());
+    f.click("board-by:points");
+    assert!(f.rt.state.board_by_points() && Settings::load(&f.tmp.path().join("config/settings.toml")).board_line);
+
+    // Presses lay points, the way follows the pointer, a press on the last point ends it.
+    press(&mut f, (60.0, 100.0));
+    press(&mut f, (260.0, 100.0));
+    press(&mut f, (260.0, 240.0));
+    let p = at(&f, (400.0, 240.0));
+    f.rt.pointer_move(p.0, p.1);
+    f.rt.frame(0.0);
+    assert!(points(&f) == 3 && f.rt.state.desk.run.as_ref().unwrap().aim == Some([400.0, 240.0]) && f.rt.state.desk.lines.is_empty());
+    press(&mut f, (260.0, 240.0));
+    assert!(points(&f) == 0 && kinds(&f) == ["road"]);
+    // Straight but for the corner, also as it is drawn.
+    let road = smooth(&f.rt.state.desk.lines[0].points);
+    assert!(road.contains(&[60.0, 100.0]) && road.contains(&[260.0, 240.0]));
+    assert!(road.iter().all(|p| p[1] == 100.0 || p[0] == 260.0 || (p[0] > 215.0 && p[1] < 145.0)), "{road:?}");
+    assert_eq!(f.db().board_lines(f.rt.state.board.as_ref().unwrap()).unwrap(), f.rt.state.desk.lines);
+
+    // Backspace and Cmd+Z take a point back, Return ends, Esc drops.
+    f.click("board-element:river");
+    press(&mut f, (60.0, 200.0));
+    press(&mut f, (160.0, 200.0));
+    press(&mut f, (200.0, 260.0));
+    press(&mut f, (240.0, 200.0));
+    f.key(Key::Backspace);
+    f.cmd('z');
+    assert!(points(&f) == 2 && kinds(&f) == ["road"]);
+    f.key(Key::Enter);
+    assert!(kinds(&f) == ["road", "river"] && f.rt.state.desk.lines[1].points.len() == 2);
+    press(&mut f, (60.0, 260.0));
+    press(&mut f, (160.0, 260.0));
+    f.key(Key::Escape);
+    assert!(points(&f) == 0 && kinds(&f) == ["road", "river"] && f.rt.state.desk.tool == Tool::River);
+    // Shift keeps it level.
+    press(&mut f, (60.0, 160.0));
+    f.rt.update(|s, _| s.board_run_aim([260.0, 175.0], true));
+    let aim = f.rt.state.desk.run.as_ref().unwrap().aim.unwrap();
+    assert!((aim[1] - 160.0).abs() < 0.01 && (aim[0] - 260.0).abs() < 0.01);
+    f.key(Key::Escape);
+
+    // A drag lays both its ends; another tool keeps what was drawn; one point is no way.
+    f.click("board-element:stream");
+    let (a, b) = (at(&f, (60.0, 280.0)), at(&f, (200.0, 280.0)));
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(b.0, b.1);
+    f.rt.frame(0.0);
+    f.rt.pointer_up(b.0, b.1);
+    f.rt.frame(0.0);
+    assert_eq!(points(&f), 2);
+    f.click("board-element:cliff");
+    assert_eq!(kinds(&f), ["road", "river", "stream"]);
+    press(&mut f, (300.0, 100.0));
+    f.click("board-by:hand");
+    assert!(points(&f) == 0 && kinds(&f).len() == 3);
+
+    // By hand again, and undo takes a whole way.
+    f.rt.pointer_move(a.0, a.1 - 100.0);
+    f.rt.pointer_down(a.0, a.1 - 100.0);
+    for k in 1..8 {
+        f.rt.pointer_move(a.0 + k as f32 * 20.0, a.1 - 100.0 + (k % 3) as f32 * 8.0);
+        f.rt.frame(0.0);
+    }
+    f.rt.pointer_up(a.0 + 140.0, a.1 - 92.0);
+    f.rt.frame(0.0);
+    assert!(kinds(&f).len() == 4 && kinds(&f)[3] == "cliff");
+    f.cmd('z');
+    assert_eq!(kinds(&f), ["road", "river", "stream"]);
+
+    // Lakes, hills and mountains come at a press and are stored.
+    for kind in ["lake", "hills", "mountains"] {
+        f.click(&format!("board-element:{kind}"));
+        press(&mut f, (420.0, 120.0));
+        assert!(f.rt.state.desk.tool == Tool::Move && f.rt.state.board_items.last().unwrap().kind == kind);
+    }
+    assert_eq!(f.db().board_items(f.rt.state.board.as_ref().unwrap()).unwrap().len(), 3);
+    assert_eq!(f.error(), None);
+}
+
+#[test]
 fn a_resource_is_given_a_picture_of_the_project() {
     let mut f = gallery();
     f.click("tab:Resources");

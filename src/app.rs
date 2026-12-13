@@ -3518,6 +3518,7 @@ impl State {
         }
         if self.tab.canvas().is_some() {
             self.board_text_done();
+            self.board_run_done();
             self.board_drop(true);
         }
         if let Some(kind) = tab.canvas() {
@@ -3685,6 +3686,7 @@ impl State {
         if title.is_empty() || self.root.is_none() {
             return;
         }
+        self.board_run_done();
         let kind = self.board_kind;
         if let Some(id) = self.db(|store| store.add_board(kind, &title)) {
             self.board_new = TextEdit::new("");
@@ -3695,6 +3697,7 @@ impl State {
     }
 
     pub fn open_board(&mut self, id: &str) {
+        self.board_run_done();
         self.board_pick_only(None);
         (self.desk.title, self.desk.making) = (None, false);
         (self.board, self.board_armed, self.board_link) = (Some(id.to_string()), false, None);

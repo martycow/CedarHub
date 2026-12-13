@@ -134,10 +134,12 @@ pub fn elements_menu(s: &State, t: &Theme) -> El {
         tx.focus("board-typing", true);
     }).glyph(glyph(art));
     menu(t, "board-elements", "Elements of the map", Align::Start, vec![
-        Item::head("Ways, drawn by hand"),
+        Item::head("Ways, by hand or by points"),
         tool("road", Tool::Road, "road"), tool("sidewalk", Tool::Sidewalk, "sidewalk"), tool("trail", Tool::Trail, "trail"), tool("bridge", Tool::Bridge, "bridge"),
+        Item::head("Water"),
+        tool("river", Tool::River, "river"), tool("stream", Tool::Stream, "stream"), tool("lake", Tool::Lake, "lake"), tool("waterfall", Tool::Waterfall, "waterfall"),
         Item::head("Land"),
-        tool("forest", Tool::Forest, "woods"), tool("waterfall", Tool::Waterfall, "waterfall"),
+        tool("forest", Tool::Forest, "woods"), tool("hills", Tool::Hills, "hills"), tool("mountains", Tool::Mountains, "mountains"), tool("cliff", Tool::Cliff, "cliff"),
         Item::head("Marks with a name"),
         mark("save", "Save point", "save"), mark("resource", "Resource", "resource"), mark("npc", "NPC", "npc"),
     ])
@@ -217,7 +219,7 @@ fn tools(s: &State, t: &Theme) -> El {
         let on = s.board_pick.is_some();
         let (open, used) = (s.menu.as_deref() == Some("board-elements"), s.desk.tool.way().or(s.desk.tool.land()).is_some());
         bar = bar.child(divider(t.line_dim, 22.0).mx(4.0))
-            .child(row().key("menu:board-elements").role("button").label("Elements of the map").help("Road, sidewalk, woodland, forest trail, bridge, waterfall, save point, resource, NPC").focusable(true).expanded(open)
+            .child(row().key("menu:board-elements").role("button").label("Elements of the map").help("Road, sidewalk, forest trail, bridge, river, stream, lake, waterfall, woodland, hills, mountains, cliff, save point, resource, NPC").focusable(true).expanded(open)
                 .h(34.0).px(8.0).gap(7.0).items_center().cut(if used || open { t.accent.alpha(0.18) } else { t.bar.alpha(0.0) }, if used || open { t.accent } else { t.bar.alpha(0.0) }).hot(t).focus_ring(2.0, 0.0, t.focus)
                 .child(sprites::sprite("woods", 16.0, t.scale)).child(text("Elements").font(t.body).color(t.text))
                 .on_press(|s: &mut State| s.toggle_menu("board-elements")))
@@ -286,8 +288,23 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         }
         first = first.child(widths);
     }
+    if s.desk.tool.way().is_some() {
+        let line = s.settings.board_line;
+        let by_hand = if s.desk.tool == Tool::Bridge { "Drag" } else { "Brush" };
+        first = first.child(segments(t, "How the way is drawn").key("board-ways-by")
+            .child(seg("board-by:hand".to_string(), by_hand, "Draw it in one go, with the button held", !line).on_press(|s: &mut State| s.set_board_line(false)))
+            .child(seg("board-by:points".to_string(), "Line", "Press from point to point; the way runs straight between them", line).on_press(|s: &mut State| s.set_board_line(true))));
+    }
     if drawing && !plain {
-        first = first.child(el().px(6.0).child(text(s.desk.tool.about()).font(t.small).color(t.muted)));
+        let about = match &s.desk.run {
+            Some(run) => format!("{}: {}. Return or the last point ends it, Backspace takes one back, Esc drops it", s.desk.tool.name(), if run.points.len() == 1 { "1 point".to_string() } else { format!("{} points", run.points.len()) }),
+            None if s.board_by_points() => format!("{}: press from point to point; Shift keeps it straight", s.desk.tool.name()),
+            None => s.desk.tool.about().to_string(),
+        };
+        if s.desk.run.is_some() {
+            first = first.child(button(t, "board-run-done", "Done", true, false).h(28.0).help("End the way here and keep it (Return)").on_press(|s: &mut State| s.board_run_done()));
+        }
+        first = first.child(el().px(6.0).child(text(about).key("board-about").font(t.small).color(t.muted)));
     }
     if !picks.is_empty() {
         if picks.len() > 1 {
@@ -693,20 +710,23 @@ fn thing(s: &State, t: &Theme, item: &BoardItem, scale: f32, on: bool) -> El {
 }
 
 /// The ways of a world map, from the lowest to the topmost.
-const WAYS: [&str; 4] = ["sidewalk", "trail", "road", "bridge"];
+const WAYS: [&str; 7] = ["stream", "river", "cliff", "sidewalk", "trail", "road", "bridge"];
 
 /// Draws the ways. Those of one kind are laid together, edges first, so that they join where
 /// they meet. Their colours are the same in every skin, like those of the land.
 fn ways(all: Vec<(&str, f32, Vec<[f32; 2]>)>) -> Shape {
     let mut out = Shape::new();
     for kind in WAYS {
-        let these: Vec<(f32, Vec<[f32; 2]>)> = all.iter().filter(|w| w.0 == kind).map(|(_, wide, points)| (*wide, if kind == "bridge" { points.clone() } else { board::smooth(points) })).collect();
+        let these: Vec<(f32, Vec<[f32; 2]>)> = all.iter().filter(|w| w.0 == kind).map(|(_, wide, points)| (*wide, board::smooth(points))).collect();
         let mut lay = |more: f32, hex: &str, cap: LineCap| {
             for (wide, points) in &these {
                 out = std::mem::take(&mut out).stroke_with(points.clone(), false, (wide + more).max(2.0), cap, fixed(hex));
             }
         };
         match kind {
+            // The banks lie under the land (see `banks`).
+            "stream" | "river" => lay(0.0, "#3E6FB8", LineCap::Round),
+            "cliff" => lay(0.0, "#5E5A7C", LineCap::Butt),
             "sidewalk" => {
                 lay(4.0, "#77738F", LineCap::Round);
                 lay(0.0, "#CFCBDD", LineCap::Round);
@@ -726,6 +746,24 @@ fn ways(all: Vec<(&str, f32, Vec<[f32; 2]>)>) -> Shape {
                 out.stroke_with(vec![[p[0] - d[1] * half, p[1] + d[0] * half], [p[0] + d[1] * half, p[1] - d[0] * half]], false, thick, LineCap::Butt, fixed(hex))
             });
             out = match kind {
+                // Light on the water, in strips that go with it.
+                "stream" | "river" => {
+                    let (step, half) = if kind == "river" { (15.0, 7.0) } else { (17.0, 4.0) };
+                    board::along(points, step).into_iter().enumerate().fold(out, |out, (n, (p, d))| {
+                        let side = [0.30, -0.18, 0.06, -0.34, 0.20, -0.05][n % 6] * wide;
+                        let p = [p[0] - d[1] * side, p[1] + d[0] * side];
+                        out.stroke_with(vec![[p[0] - d[0] * half, p[1] - d[1] * half], [p[0] + d[0] * half, p[1] + d[1] * half]], false, 2.0, LineCap::Butt, fixed(if n % 3 == 0 { "#A8D8FA" } else { "#6FB6F0" }))
+                    })
+                }
+                // Rock that breaks off under an edge of grass. It falls to the right.
+                "cliff" => {
+                    let out = board::along(points, 7.0).into_iter().enumerate().fold(out, |out, (n, (p, d))| {
+                        let (from, to) = ([-0.3, 0.0, -0.2, 0.15][n % 4] * wide, [0.5, 0.35, 0.62, 0.5][n % 4] * wide);
+                        out.stroke_with(vec![[p[0] - d[1] * from, p[1] + d[0] * from], [p[0] - d[1] * to, p[1] + d[0] * to]], false, 2.0, LineCap::Butt, fixed(if n % 3 == 0 { "#9A93B8" } else { "#3B3954" }))
+                    });
+                    let out = out.stroke_with(board::beside(points, wide * -0.5), false, 6.0, LineCap::Round, fixed("#27503F"));
+                    out.stroke_with(board::beside(points, wide * -0.5 - 1.0), false, 3.0, LineCap::Round, fixed("#6FBF8A"))
+                }
                 // Slabs.
                 "sidewalk" => across(out, 22.0, wide / 2.0, 2.0, "#9A93B8"),
                 // Trodden earth: light spots to and fro.
@@ -742,13 +780,22 @@ fn ways(all: Vec<(&str, f32, Vec<[f32; 2]>)>) -> Shape {
                     let out = across(out, 9.0, wide / 2.0, 2.0, "#6E4230");
                     [-1.0, 1.0].into_iter().fold(out, |out, side| {
                         let off = (wide / 2.0 + 1.0) * side;
-                        let Some(([a, b], d)) = points.first().zip(points.last()).map(|(a, b)| ([*a, *b], [b[0] - a[0], b[1] - a[1]])) else { return out };
-                        let long = d[0].hypot(d[1]).max(1.0);
-                        let off = [-d[1] / long * off, d[0] / long * off];
-                        out.stroke_with(vec![[a[0] + off[0], a[1] + off[1]], [b[0] + off[0], b[1] + off[1]]], false, 4.0, LineCap::Round, fixed("#D99A3C"))
+                        out.stroke_with(board::beside(points, off), false, 4.0, LineCap::Round, fixed("#D99A3C"))
                     })
                 }
             };
+        }
+    }
+    out
+}
+
+/// The banks of rivers and streams. They lie under the land, so that a river that ends on a lake
+/// flows into it.
+fn banks(all: &[(&str, f32, Vec<[f32; 2]>)]) -> Shape {
+    let mut out = Shape::new();
+    for (more, hex) in [(12.0, "#7A5A3C"), (8.0, "#C99A5C")] {
+        for (kind, wide, points) in all.iter().filter(|w| matches!(w.0, "river" | "stream")) {
+            out = out.stroke_with(board::smooth(points), false, wide + if *kind == "river" { more } else { more / 2.0 }, LineCap::Round, fixed(hex));
         }
     }
     out
@@ -759,6 +806,7 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     // What the hand does on the canvas itself, or on the sheet over it while a tool draws.
     let hand = |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
         Phase::Down => s.board_hand_down([d.x, d.y], tx.mods().shift || tx.mods().cmd || tx.mods().ctrl),
+        Phase::Move if s.desk.run.is_some() => s.board_run_aim([d.x, d.y], tx.mods().shift),
         Phase::Move => s.board_hand_move([d.x, d.y]),
         Phase::Up => s.board_drop(d.cancelled()),
     };
@@ -771,13 +819,22 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     // the back, and under the rest.
     let order = s.board_order();
     let ground = order.iter().take_while(|i| i.level < 0 || board::is_area(&i.kind)).count();
-    canvas = canvas.children(order[..ground].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
-    let drawing = match &desk.hand {
-        Some(Hand::Draw(points)) if points.len() > 1 => desk.tool.way().map(|way| (way, board::way_width(way, desk.width), points.clone())),
-        _ => None,
-    };
-    let laid = desk.lines.iter().filter(|l| WAYS.contains(&l.kind.as_str())).map(|l| (l.kind.as_str(), l.width as f32, l.points.clone())).chain(drawing);
-    canvas = canvas.child(el().key("board-ways").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(ways(laid.collect())).a11y_hidden());
+    let back = order.iter().take_while(|i| i.level < 0).count();
+    let drawing = desk.tool.way().and_then(|way| {
+        let wide = board::way_width(way, desk.width);
+        let points = match (&desk.hand, &desk.run) {
+            (Some(Hand::Draw(points)), _) => points.clone(),
+            (_, Some(run)) => board::cornered(&run.points.iter().copied().chain(run.aim).collect::<Vec<_>>(), board::reach(wide)),
+            _ => return None,
+        };
+        (points.len() > 1).then_some((way, wide, points))
+    });
+    let laid = desk.lines.iter().filter(|l| WAYS.contains(&l.kind.as_str())).map(|l| (l.kind.as_str(), l.width as f32, l.points.clone())).chain(drawing).collect::<Vec<_>>();
+    let sheet = |key: &str, shape: Shape| el().key(key.to_string()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(shape).a11y_hidden();
+    canvas = canvas.children(order[..back].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))))
+        .child(sheet("board-banks", banks(&laid)))
+        .children(order[back..ground].iter().map(|i| thing(s, t, i, scale, picks.contains(&i.id))));
+    canvas = canvas.child(el().key("board-ways").pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).shape(ways(laid)).a11y_hidden());
     for (n, edge) in s.board_edges.iter().enumerate() {
         let Some((from, to)) = s.board_way(edge) else { continue };
         let on = s.desk.path.as_ref().is_some_and(|(ends, _)| *ends == (edge.a, edge.b));
@@ -844,6 +901,13 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
     // The frame of what is picked is as thick at every scale.
     let thick = 2.0 / z;
     let mut marks = Shape::new();
+    // The points of the way in work; the last one is where a press ends it.
+    if let Some(run) = &desk.run {
+        for (n, p) in run.points.iter().enumerate() {
+            let half = if n + 1 == run.points.len() { 5.0 } else { 3.0 } / z;
+            marks = marks.rect([p[0] - half - thick / 2.0, p[1] - half - thick / 2.0, half * 2.0 + thick, half * 2.0 + thick], on_accent(t)).rect([p[0] - half, p[1] - half, half * 2.0, half * 2.0], t.accent_hi);
+        }
+    }
     for [x, y, w, h] in picks.iter().filter_map(|id| s.board_item(*id)).map(|i| s.board_rect(i)) {
         let (x, y, w, h) = (x - thick, y - thick, w + 2.0 * thick, h + 2.0 * thick);
         marks = marks.rect([x, y, w, thick], t.accent).rect([x, y + h - thick, w, thick], t.accent).rect([x, y, thick, h], t.accent).rect([x + w - thick, y, thick, h], t.accent);
@@ -855,7 +919,8 @@ fn canvas(s: &State, t: &Theme, scale: f32, title: &str) -> El {
             .fill(t.accent_hi.alpha(0.15)).border(1.0, t.accent_hi).border_dash(4.0, 4.0));
     }
     if !matches!(desk.tool, Tool::Move | Tool::Pan) {
-        return canvas.child(el().key("board-sheet").label(desk.tool.about()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).cursor(Cursor::Crosshair).on_drag(hand));
+        return canvas.child(el().key("board-sheet").label(desk.tool.about()).pin(Some(0.0), Some(0.0), None, None).size(BOARD_SIZE.0, BOARD_SIZE.1).cursor(Cursor::Crosshair).on_drag(hand)
+            .on_pointer_move_local(|s: &mut State, p, tx| s.board_run_aim([p.x, p.y], tx.mods().shift)));
     }
     let ([id], Some(item)) = (&picks[..], s.board_pick.and_then(|id| s.board_item(id)).filter(|i| !i.locked && !board::is_mark(&i.kind))) else { return canvas };
     // The sides and corners that resize the one picked thing. A picture keeps its shape, so it

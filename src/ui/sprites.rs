@@ -380,7 +380,132 @@ fn fall(w: i32, h: i32) -> Pixels {
     c.pixels()
 }
 
-/// The picture of a piece of land of a world map (`forest` or `waterfall`), `w` x `h` points.
+/// A lake, `w` x `h` pixels: a shore of sand that goes in and out, shallow water, and the deep in
+/// the colour of rivers, so that one that ends here flows into it.
+fn lake(w: i32, h: i32) -> Pixels {
+    let (mut c, mut dice) = (Canvas::new(w, h), Dice(0x1A6E));
+    let (half_w, half_h) = (w as f32 / 2.0, h as f32 / 2.0);
+    // How many pixels a place lies inside the shore.
+    let inside = |x: i32, y: i32| {
+        let (nx, ny) = ((x as f32 + 0.5 - half_w) / half_w, (y as f32 + 0.5 - half_h) / half_h);
+        let turn = ny.atan2(nx);
+        let edge = 0.91 + 0.05 * (turn * 3.0 + 0.7).sin() + 0.03 * (turn * 5.0 + 2.1).sin() + 0.015 * (turn * 11.0).sin();
+        (edge - (nx.abs().powf(2.5) + ny.abs().powf(2.5)).powf(0.4)) * half_w.min(half_h)
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let deep = inside(x, y);
+            if deep < 0.0 {
+                continue;
+            }
+            c.dot(x, y, match deep {
+                d if d < 1.0 => 0x7A5A3C,
+                d if d < 3.0 => if dice.upto(5) == 0 { 0xE8C088 } else { 0xC99A5C },
+                d if d < 4.0 => 0xA8D8FA,
+                d if d < 7.0 => 0x5596DA,
+                d if d < 9.0 && (x + y) % 2 == 0 => 0x5596DA,
+                _ => 0x3E6FB8,
+            });
+        }
+    }
+    // Ripples, and leaves of water lilies near the shore.
+    for _ in 0..w * h / 170 {
+        let (x, y, long) = (dice.upto(w as u32), dice.upto(h as u32), 3 + dice.upto(7));
+        if inside(x, y) > 9.0 && inside(x + long, y) > 9.0 {
+            c.bar(x, y, long, 1, if dice.upto(3) == 0 { 0xA8D8FA } else { 0x6FB6F0 });
+        }
+    }
+    for _ in 0..(w + h) / 12 {
+        let (x, y) = (dice.upto(w as u32), dice.upto(h as u32));
+        if (6.0..14.0).contains(&inside(x, y)) && inside(x + 3, y) > 5.0 {
+            c.bar(x, y, 4, 1, 0x6FBF8A);
+            c.bar(x, y + 1, 3, 1, 0x3F7A58);
+        }
+    }
+    c.pixels()
+}
+
+/// Hills, `w` x `h` pixels: round heights one behind another, lit from the left. What lies
+/// between them is clear.
+fn hills(w: i32, h: i32) -> Pixels {
+    let (mut c, mut dice) = (Canvas::new(w, h), Dice(0x4111));
+    let (mut foot, mut row) = ((h - 2).min(17), 0);
+    while foot < h {
+        let mut x = if row % 2 == 0 { 17 } else { 36 };
+        while x - 12 < w {
+            let (half, tall) = (14 + dice.upto(8), 9 + dice.upto(7));
+            let (at, base) = (x + dice.upto(9) - 4, (foot + dice.upto(5) - 2).min(h - 1));
+            // One that would be cut by the edge is left out.
+            if at - half >= 0 && at + half < w && base - tall >= 0 {
+                for dx in -half..=half {
+                    let f = dx as f32 / half as f32;
+                    let high = ((1.0 - f * f).sqrt() * tall as f32) as i32;
+                    for up in 0..=high {
+                        let (edge, lit) = (high - up, f + (tall - up) as f32 / tall as f32 * 0.35);
+                        let color = match edge {
+                            0 => 0x27503F,
+                            1 | 2 if f < 0.35 => 0xA6D98A,
+                            _ if lit < -0.15 => 0x6FBF8A,
+                            _ if lit < 0.5 => if (dx + up) % 2 == 0 && lit > 0.35 { 0x3F8A64 } else { 0x4FA37C },
+                            _ => 0x3F7A58,
+                        };
+                        c.dot(at + dx, base - up, color);
+                    }
+                }
+                // Tufts of grass.
+                for _ in 0..3 {
+                    let (gx, gy) = (at + dice.upto((half * 2 - 8) as u32) - half + 4, base - 1 - dice.upto((tall / 2) as u32));
+                    c.bar(gx, gy, 2, 1, 0x2F6149);
+                }
+            }
+            x += 38;
+        }
+        foot += 13;
+        row += 1;
+    }
+    c.pixels()
+}
+
+/// Mountains, `w` x `h` pixels: peaks one row behind another, the left side in the light and
+/// snow on the high ones. What lies between them is clear.
+fn mountains(w: i32, h: i32) -> Pixels {
+    let (mut c, mut dice) = (Canvas::new(w, h), Dice(0x3EA7));
+    let (mut foot, mut row) = ((h - 2).min(38), 0);
+    while foot < h {
+        let mut x = if row % 2 == 0 { 22 } else { 44 };
+        while x - 18 < w {
+            let tall = (26 + dice.upto(11)).min(h - 3);
+            let (at, base) = (x + dice.upto(9) - 4, (foot + dice.upto(5) - 2).min(h - 1));
+            let half = tall * 7 / 10;
+            if at - half >= 0 && at + half < w && base - tall >= 0 {
+                let mut ridge = 0;
+                for down in 0..=tall {
+                    // The sides are ragged, and the ridge between light and shade wanders.
+                    let (left, right) = (down * 7 / 10 - dice.upto(2), down * 7 / 10 - dice.upto(2));
+                    ridge = (ridge + dice.upto(3) - 1).clamp(-down / 4, down / 4);
+                    let snow = tall / 3 + [0, 3, 1, 4, 2][((down + at) % 5).unsigned_abs() as usize] - 2;
+                    for dx in -left..=right {
+                        let light = dx < ridge;
+                        let white = down < snow - (dx * 5).rem_euclid(4);
+                        c.dot(at + dx, base - tall + down, match (dx == -left || dx == right, white, light) {
+                            (true, ..) => 0x3B3954,
+                            (_, true, true) => 0xF8F5E8,
+                            (_, true, false) => 0xB9C2E6,
+                            (_, _, true) => if (dx * 3 + down * 2) % 11 == 0 { 0x7A7699 } else { 0x9A93B8 },
+                            _ => if (dx * 2 - down * 3) % 9 == 0 { 0x3B3954 } else { 0x5E5A7C },
+                        });
+                    }
+                }
+            }
+            x += 44;
+        }
+        foot += 20;
+        row += 1;
+    }
+    c.pixels()
+}
+
+/// The picture of a piece of land of a world map (see `board::is_land`), `w` x `h` points.
 pub fn land(kind: &str, w: f32, h: f32) -> El {
     // Two points a pixel; a very large one has larger pixels, so that it is drawn fast.
     let px = if w * h > 1_500_000.0 { 4.0 } else { 2.0 };
@@ -390,7 +515,7 @@ pub fn land(kind: &str, w: f32, h: f32) -> El {
     let key = format!("{kind}:{gw}x{gh}");
     let found = LANDS.with(|l| l.borrow().iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone()));
     let pixels = found.unwrap_or_else(|| {
-        let made = if kind == "forest" { wood(gw, gh) } else { fall(gw, gh) };
+        let made = match kind { "forest" => wood(gw, gh), "lake" => lake(gw, gh), "hills" => hills(gw, gh), "mountains" => mountains(gw, gh), _ => fall(gw, gh) };
         LANDS.with(|l| {
             let mut l = l.borrow_mut();
             if l.len() >= crate::store::MAX_BOARD_ITEMS as usize {
@@ -432,7 +557,8 @@ mod tests {
         }
         assert_eq!(twilight(320, 70).to_rgba(), twilight(320, 70).to_rgba());
         for (w, h) in [(12, 12), (22, 110), (165, 110), (1320, 30)] {
-            assert_eq!((wood(w, h).size(), fall(w, h).size()), ((w as u32, h as u32), (w as u32, h as u32)));
+            let size = (w as u32, h as u32);
+            assert_eq!([wood(w, h).size(), fall(w, h).size(), lake(w, h).size(), hills(w, h).size(), mountains(w, h).size()], [size; 5]);
         }
     }
 }

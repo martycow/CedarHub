@@ -1638,7 +1638,7 @@ impl Store {
     /// Puts a picture (`image`, target a file path), a note (`note`, body its text) or a block
     /// (`block`, target its id) on a board.
     pub fn add_board_item(&self, board: &str, kind: &str, target: &str, body: &str, x: f64, y: f64) -> Result<i64> {
-        one_of(kind, &[("image", ""), ("note", ""), ("text", ""), ("shape", ""), ("container", ""), ("block", ""), ("forest", ""), ("waterfall", ""), ("save", ""), ("resource", ""), ("npc", "")])?;
+        one_of(kind, &[("image", ""), ("note", ""), ("text", ""), ("shape", ""), ("container", ""), ("block", ""), ("forest", ""), ("waterfall", ""), ("lake", ""), ("hills", ""), ("mountains", ""), ("save", ""), ("resource", ""), ("npc", "")])?;
         if body.chars().count() > MAX_BOARD_NOTE {
             return Err(StoreError::Invalid(format!("A note is up to {MAX_BOARD_NOTE} characters")));
         }

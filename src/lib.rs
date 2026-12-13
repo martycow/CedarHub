@@ -222,6 +222,43 @@ fn records_scene(s: &mut State, tab: app::Tab) {
     }
 }
 
+/// A world map of water and relief, with a road half drawn from point to point.
+fn relief_scene(s: &mut State) {
+    use board::Tool;
+    s.set_tab(app::Tab::Maps);
+    s.board_new = rune::TextEdit::new("Valley");
+    s.add_board();
+    let mut draw = |tool: Tool, line: bool, points: &[[f32; 2]]| {
+        s.set_board_tool(tool);
+        s.settings.board_line = line;
+        s.board_hand_down(points[0], false);
+        for p in &points[1..] {
+            s.board_hand_move(*p);
+            if line {
+                s.board_drop(false);
+                s.board_hand_down(*p, false);
+            }
+        }
+        s.board_drop(false);
+    };
+    draw(Tool::Mountains, false, &[[22.0, 44.0], [462.0, 264.0]]);
+    draw(Tool::Hills, false, &[[484.0, 88.0], [792.0, 264.0]]);
+    draw(Tool::Forest, false, &[[858.0, 44.0], [1166.0, 242.0]]);
+    draw(Tool::Lake, false, &[[792.0, 352.0], [1166.0, 594.0]]);
+    draw(Tool::River, false, &[[330.0, 250.0], [360.0, 330.0], [480.0, 380.0], [600.0, 370.0], [720.0, 440.0], [880.0, 470.0]]);
+    draw(Tool::Stream, true, &[[700.0, 250.0], [740.0, 330.0], [870.0, 400.0]]);
+    draw(Tool::Cliff, true, &[[30.0, 330.0], [200.0, 330.0], [290.0, 420.0], [290.0, 560.0]]);
+    draw(Tool::Trail, true, &[[520.0, 270.0], [520.0, 320.0], [640.0, 320.0]]);
+    draw(Tool::Bridge, true, &[[560.0, 310.0], [560.0, 440.0], [640.0, 500.0]]);
+    s.set_board_tool(Tool::Road);
+    s.settings.board_line = true;
+    for p in [[360.0, 580.0], [460.0, 480.0], [560.0, 480.0]] {
+        s.board_hand_down(p, false);
+        s.board_drop(false);
+    }
+    s.board_run_aim([700.0, 560.0], false);
+}
+
 /// The chat after an answer about a character, with the next message typed. Nothing is sent.
 fn chat_scene(s: &mut State, typed: &str) {
     records_scene(s, app::Tab::Blocks);
@@ -452,6 +489,12 @@ pub fn build() -> App<State> {
                     let _ = store.add_proposal("sample client", store::Action::NewTask, None, "Playtest the longer night", "Check that eight hours of oil reach dawn.", "");
                 }
                 s.set_tab(app::Tab::Inbox);
+            }),
+            ("relief", relief_scene),
+            ("relief-menu", |s| {
+                relief_scene(s);
+                s.board_run_drop();
+                s.toggle_menu("board-elements");
             }),
             ("chat", |s| chat_scene(s, "And what does he do with @Night watch in winter?")),
             ("chat-at", |s| chat_scene(s, "Where does he keep the @re")),

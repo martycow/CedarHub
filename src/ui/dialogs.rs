@@ -51,7 +51,7 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
 }
 
 /// How tall a list in a dialog may be: what the window leaves, within `least` and `most`.
-fn tall(t: &Theme, taken: f32, least: f32, most: f32) -> f32 {
+pub(super) fn tall(t: &Theme, taken: f32, least: f32, most: f32) -> f32 {
     (t.window.1 - taken).clamp(least, most)
 }
 

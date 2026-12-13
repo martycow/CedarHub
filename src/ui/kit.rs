@@ -3,7 +3,8 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Color, El, Side, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, El, ScrollSpec, Side, TextEdit, Tx, col, el, row, text, text_input};
+use rune_kit::ScrollBar;
 
 use super::icons::{self, icon};
 use super::sprites;
@@ -186,7 +187,7 @@ impl Item {
 /// The open menu `id` under its button. A press on a line closes it and does the line.
 pub fn menu(t: &Theme, id: &str, name: &str, align: Align, items: Vec<Item>) -> El {
     let mut list = col().w_full().padding(5.0).gap(1.0);
-    let mut first = true;
+    let (mut first, long) = (true, items.len() > 14);
     for item in items {
         if item.head {
             list = list.child(el().w_full().px(10.0).pt(8.0).pb(4.0).child(text(item.label.to_uppercase()).font(t.caption).color(t.muted)));
@@ -213,6 +214,10 @@ pub fn menu(t: &Theme, id: &str, name: &str, align: Align, items: Vec<Item>) -> 
             first = false;
         }
         list = list.child(line);
+    }
+    // A long menu scrolls in a low window.
+    if long {
+        list = col().key("menu-scroll").w_full().max_h(super::dialogs::tall(t, 160.0, 200.0, 900.0)).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(super::view::bars(t, false));
     }
     col().key("menu").role("menu").label(name.to_string()).min_w(220.0).max_w(360.0)
         .modal(true, |s: &mut State| s.menu = None)

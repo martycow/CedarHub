@@ -63,12 +63,18 @@ pub enum Tool {
     Sidewalk,
     Trail,
     Bridge,
+    River,
+    Stream,
+    Cliff,
     Forest,
     Waterfall,
+    Lake,
+    Hills,
+    Mountains,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond, Tool::Road, Tool::Sidewalk, Tool::Trail, Tool::Bridge, Tool::Forest, Tool::Waterfall];
+    pub const ALL: [Tool; 22] = [Tool::Move, Tool::Pan, Tool::Brush, Tool::Arrow, Tool::Line, Tool::Eraser, Tool::Rectangle, Tool::Ellipse, Tool::Triangle, Tool::Diamond, Tool::Road, Tool::Sidewalk, Tool::Trail, Tool::Bridge, Tool::River, Tool::Stream, Tool::Cliff, Tool::Forest, Tool::Waterfall, Tool::Lake, Tool::Hills, Tool::Mountains];
 
     /// The shape the tool puts on the board, as it is stored.
     pub fn shape(self) -> Option<&'static str> {
@@ -88,6 +94,9 @@ impl Tool {
             Tool::Sidewalk => Some("sidewalk"),
             Tool::Trail => Some("trail"),
             Tool::Bridge => Some("bridge"),
+            Tool::River => Some("river"),
+            Tool::Stream => Some("stream"),
+            Tool::Cliff => Some("cliff"),
             _ => None,
         }
     }
@@ -97,13 +106,16 @@ impl Tool {
         match self {
             Tool::Forest => Some("forest"),
             Tool::Waterfall => Some("waterfall"),
+            Tool::Lake => Some("lake"),
+            Tool::Hills => Some("hills"),
+            Tool::Mountains => Some("mountains"),
             _ => None,
         }
     }
 
     /// Whether the tool draws along the hand; the others go from one point to another.
     fn by_hand(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Road | Tool::Sidewalk | Tool::Trail)
+        matches!(self, Tool::Brush | Tool::Road | Tool::Sidewalk | Tool::Trail | Tool::River | Tool::Stream | Tool::Cliff)
     }
 
     pub fn name(self) -> &'static str {
@@ -122,8 +134,14 @@ impl Tool {
             Tool::Sidewalk => "Sidewalk",
             Tool::Trail => "Forest trail",
             Tool::Bridge => "Bridge",
+            Tool::River => "River",
+            Tool::Stream => "Stream",
+            Tool::Cliff => "Cliff",
             Tool::Forest => "Woodland",
             Tool::Waterfall => "Waterfall",
+            Tool::Lake => "Lake",
+            Tool::Hills => "Hills",
+            Tool::Mountains => "Mountains",
         }
     }
 
@@ -143,8 +161,14 @@ impl Tool {
             Tool::Sidewalk => "Sidewalk: draw it by hand; it lies under the things and under roads",
             Tool::Trail => "Forest trail: draw it by hand; it lies over woodland and under the things",
             Tool::Bridge => "Bridge: drag from one bank to the other; it lies over roads and water",
+            Tool::River => "River: draw it by hand; it lies over lakes, and under roads and bridges",
+            Tool::Stream => "Stream: draw it by hand; it lies over lakes, and under rivers, roads and bridges",
+            Tool::Cliff => "Cliff: draw it by hand; the ground falls to the right of the way you draw",
+            Tool::Hills => "Hills: drag from corner to corner, or press for the usual size",
+            Tool::Mountains => "Mountains: drag from corner to corner, or press for the usual size",
             Tool::Forest => "Woodland: drag from corner to corner, or press for the usual size",
             Tool::Waterfall => "Waterfall: drag from corner to corner, or press for the usual size",
+            Tool::Lake => "Lake: drag from corner to corner, or press for the usual size; a river that ends on it flows into it",
         }
     }
 }
@@ -162,6 +186,20 @@ pub enum Hand {
     Draw(Vec<[f32; 2]>),
     Erase,
 }
+
+/// A way that is drawn from point to point, while it is.
+#[derive(Clone, Debug, Default)]
+pub struct Run {
+    /// The points that are laid.
+    pub points: Vec<[f32; 2]>,
+    /// Where the pointer is: the next point comes there.
+    pub aim: Option<[f32; 2]>,
+    /// The button is down; `true` when this press laid the first point.
+    down: Option<bool>,
+}
+
+/// The most points a way drawn from point to point has: each corner is kept as three.
+const RUN_POINTS: usize = 600;
 
 /// What a drag holds: a thing (with Shift or Cmd, `true`), or a side or corner of it, which is
 /// -1, 0 or 1 across and down.
@@ -216,6 +254,7 @@ pub struct Desk {
     pub color: i64,
     pub width: Width,
     pub hand: Option<Hand>,
+    pub run: Option<Run>,
     /// The press in work became a drag, so its release is not a press.
     pub dragged: bool,
     /// The lines a drag docks to, while it does: an x and a y of the canvas.
@@ -409,7 +448,7 @@ pub fn holds_text(kind: &str) -> bool {
 
 /// Whether a thing is a piece of land of a world map.
 pub fn is_land(kind: &str) -> bool {
-    matches!(kind, "forest" | "waterfall")
+    matches!(kind, "forest" | "waterfall" | "lake" | "hills" | "mountains")
 }
 
 /// Whether a thing is an area that lies under the others.
@@ -431,9 +470,17 @@ pub fn way_width(way: &str, width: Width) -> f32 {
         "road" => [30.0, 44.0, 66.0],
         "bridge" => [26.0, 38.0, 58.0],
         "sidewalk" => [12.0, 18.0, 26.0],
+        "river" => [40.0, 66.0, 110.0],
+        "stream" => [8.0, 14.0, 22.0],
+        "cliff" => [14.0, 22.0, 36.0],
         _ => [8.0, 12.0, 18.0],
     };
     widths[width.0.min(2)]
+}
+
+/// How far from its point the corner of a way of this width begins to turn.
+pub fn reach(width: f32) -> f32 {
+    (width * 0.9).max(16.0)
 }
 
 /// A line drawn by hand with its corners cut twice, so that it bends.
@@ -452,6 +499,55 @@ pub fn smooth(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
         line = next;
     }
     line
+}
+
+/// A line from point to point as it is kept: a corner begins `reach` before its point and ends as
+/// far behind it, so that [`smooth`] rounds only the corner and leaves the rest straight.
+pub fn cornered(points: &[[f32; 2]], reach: f32) -> Vec<[f32; 2]> {
+    let mut out = Vec::with_capacity(points.len() * 3);
+    for (n, p) in points.iter().enumerate() {
+        let toward = |to: &[f32; 2]| {
+            let long = (to[0] - p[0]).hypot(to[1] - p[1]).max(0.01);
+            let f = (reach / long).min(0.5);
+            [p[0] + (to[0] - p[0]) * f, p[1] + (to[1] - p[1]) * f]
+        };
+        match (n.checked_sub(1).and_then(|k| points.get(k)), points.get(n + 1)) {
+            (Some(before), Some(after)) => out.extend([toward(before), *p, toward(after)]),
+            _ => out.push(*p),
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// The line that runs `off` beside another: to the right of its direction, or to the left when
+/// `off` is below zero.
+pub fn beside(points: &[[f32; 2]], off: f32) -> Vec<[f32; 2]> {
+    let mut line = points.to_vec();
+    line.dedup();
+    let way = |k: usize| line.get(k).zip(line.get(k + 1)).map(|(a, b)| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let long = dx.hypot(dy);
+        [-dy / long, dx / long]
+    });
+    (0..line.len()).filter_map(|n| {
+        let (a, b) = match (n.checked_sub(1).and_then(way), way(n)) {
+            (Some(a), Some(b)) => (a, b),
+            (a, b) => { let one = a.or(b)?; (one, one) }
+        };
+        let (x, y) = (a[0] + b[0], a[1] + b[1]);
+        // At a corner the line stands farther off, at most twice as far.
+        let f = off * 2.0 / (x * x + y * y).max(1.0);
+        Some([line[n][0] + x * f, line[n][1] + y * f])
+    }).collect()
+}
+
+/// The point nearest to `p` that lies straight from `from`: level, upright or aslant.
+fn straight(from: [f32; 2], p: [f32; 2]) -> [f32; 2] {
+    let (dx, dy) = (p[0] - from[0], p[1] - from[1]);
+    let turn = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
+    let long = dx * turn.cos() + dy * turn.sin();
+    [from[0] + turn.cos() * long, from[1] + turn.sin() * long]
 }
 
 /// Places along a line, `step` points from one to the next, each with the direction of the line
@@ -486,6 +582,9 @@ impl State {
         let now = Snap { items: self.board_items.clone(), lines: self.desk.lines.clone(), edges: self.board_edges.clone() };
         let outside = std::mem::take(&mut self.desk.history.outside);
         let history = &mut self.desk.history;
+        if history.board != self.board {
+            self.desk.run = None;
+        }
         if history.board != self.board || (outside && history.now != now) {
             *history = History { board: self.board.clone(), now, ..Default::default() };
         } else if self.desk.text.is_none() && !matches!(self.desk.hand, Some(Hand::Erase)) && history.now != now {
@@ -498,7 +597,7 @@ impl State {
     }
 
     pub fn board_can_undo(&self) -> bool {
-        !self.desk.history.back.is_empty()
+        self.desk.run.is_some() || !self.desk.history.back.is_empty()
     }
 
     pub fn board_can_redo(&self) -> bool {
@@ -508,6 +607,12 @@ impl State {
     /// Takes the last change of the open board back, or (`forward`) makes it again.
     pub fn board_undo(&mut self, forward: bool) {
         if self.desk.hand.is_some() {
+            return;
+        }
+        if self.desk.run.is_some() {
+            if !forward {
+                self.board_run_back();
+            }
             return;
         }
         self.board_text_done();
@@ -979,6 +1084,7 @@ impl State {
     pub fn board_drop(&mut self, cancelled: bool) {
         self.desk.guides = (None, None);
         (self.desk.held, self.desk.pulling) = (None, false);
+        self.board_run_up(cancelled);
         let Some(hand) = self.desk.hand.take() else { return };
         if cancelled {
             return self.refresh_boards();
@@ -1049,6 +1155,10 @@ impl State {
     /// The canvas hears the hand: with the tool Move a rectangle picks things (with `more`
     /// besides the picked ones), with the others it draws or erases.
     pub fn board_hand_down(&mut self, p: [f32; 2], more: bool) {
+        if self.board_by_points() {
+            self.board_pick_only(None);
+            return self.board_run_down(p, more);
+        }
         self.desk.hand = Some(match self.desk.tool {
             Tool::Move => {
                 let before = if more { self.board_picks().into_iter().collect() } else { BTreeSet::new() };
@@ -1070,6 +1180,9 @@ impl State {
     }
 
     pub fn board_hand_move(&mut self, p: [f32; 2]) {
+        if self.desk.run.is_some() {
+            return self.board_run_aim(p, false);
+        }
         let p = [p[0].clamp(0.0, BOARD_SIZE.0), p[1].clamp(0.0, BOARD_SIZE.1)];
         let brush = self.desk.tool.by_hand();
         match self.desk.hand.as_mut() {
@@ -1103,6 +1216,87 @@ impl State {
         }
     }
 
+    /// Whether a press lays the next point of a way instead of drawing it by hand.
+    pub fn board_by_points(&self) -> bool {
+        self.settings.board_line && self.desk.tool.way().is_some()
+    }
+
+    /// Ways are drawn by hand, or from point to point (`on`). One in work is kept as it is.
+    pub fn set_board_line(&mut self, on: bool) {
+        self.board_run_done();
+        self.settings.board_line = on;
+        self.persist_settings();
+    }
+
+    fn board_run_down(&mut self, p: [f32; 2], level: bool) {
+        let first = self.desk.run.is_none();
+        if first {
+            let p = [p[0].clamp(0.0, BOARD_SIZE.0), p[1].clamp(0.0, BOARD_SIZE.1)];
+            self.desk.run = Some(Run { points: vec![p], ..Default::default() });
+        }
+        self.board_run_aim(p, level);
+        if let Some(run) = &mut self.desk.run {
+            run.down = Some(first);
+        }
+    }
+
+    /// The pointer moved: the next point would come there, with `level` straight from the last.
+    pub fn board_run_aim(&mut self, p: [f32; 2], level: bool) {
+        let Some(run) = &mut self.desk.run else { return };
+        let last = run.points[run.points.len() - 1];
+        let p = if level { straight(last, p) } else { p };
+        run.aim = Some([p[0].clamp(0.0, BOARD_SIZE.0), p[1].clamp(0.0, BOARD_SIZE.1)]);
+    }
+
+    /// The button came up: the point is laid. On the last point the way ends.
+    fn board_run_up(&mut self, cancelled: bool) {
+        let near = 8.0 / self.desk.zoom.0;
+        let Some(run) = &mut self.desk.run else { return };
+        let (Some(first), Some(aim)) = (run.down.take(), run.aim) else { return };
+        if cancelled {
+            if first {
+                self.desk.run = None;
+            }
+            return;
+        }
+        let last = run.points[run.points.len() - 1];
+        if (aim[0] - last[0]).hypot(aim[1] - last[1]) > near {
+            if run.points.len() >= RUN_POINTS {
+                return self.error(format!("A way has up to {RUN_POINTS} points. Return ends this one."));
+            }
+            run.points.push(aim);
+        } else if run.points.len() > 1 {
+            self.board_run_done();
+        }
+    }
+
+    /// Takes the last point back; without points there is no way.
+    pub fn board_run_back(&mut self) {
+        if let Some(run) = &mut self.desk.run {
+            run.points.pop();
+            if run.points.is_empty() {
+                self.desk.run = None;
+            }
+        }
+    }
+
+    /// Ends the way in work and keeps it. One point alone is no way.
+    pub fn board_run_done(&mut self) {
+        let (Some(run), Some(way), Some(board)) = (self.desk.run.take(), self.desk.tool.way(), self.board.clone()) else { return };
+        if run.points.len() < 2 {
+            return;
+        }
+        let width = way_width(way, self.desk.width);
+        let line = BoardLine { id: 0, kind: way.to_string(), points: cornered(&run.points, reach(width)), color: 0, width: width as f64, a: None, b: None };
+        self.db(|store| store.add_board_line(&board, &line));
+        self.refresh_boards();
+    }
+
+    /// Drops the way in work.
+    pub fn board_run_drop(&mut self) {
+        self.desk.run = None;
+    }
+
     /// Keeps what the hand drew with the tool in use.
     fn board_keep(&mut self, points: Vec<[f32; 2]>) {
         let Some(board) = self.board.clone() else { return };
@@ -1120,7 +1314,7 @@ impl State {
             // A press without a drag: a wood is wide, a waterfall high.
             let (usual_w, usual_h) = match land {
                 _ if w >= BOARD_GRID || h >= BOARD_GRID => (SMALLEST, SMALLEST),
-                "forest" => (330.0, 220.0),
+                "forest" | "lake" | "hills" | "mountains" => (330.0, 220.0),
                 _ => (132.0, 220.0),
             };
             let (w, h) = (on_grid(w).max(usual_w).min(BOARD_SIZE.0), on_grid(h).max(usual_h).min(BOARD_SIZE.1));
@@ -1194,6 +1388,7 @@ impl State {
     }
 
     pub fn set_board_tool(&mut self, tool: Tool) {
+        self.board_run_done();
         self.board_text_done();
         (self.desk.tool, self.desk.hand, self.board_link) = (tool, None, None);
     }
@@ -1282,6 +1477,18 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_from_point_to_point_turns_only_at_its_corners() {
+        let line = cornered(&[[0.0, 0.0], [200.0, 0.0], [200.0, 200.0]], 40.0);
+        assert_eq!(line, [[0.0, 0.0], [160.0, 0.0], [200.0, 0.0], [200.0, 40.0], [200.0, 200.0]]);
+        // Short pieces: two corners share the middle.
+        assert_eq!(cornered(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [40.0, 20.0]], 40.0).len(), 7);
+        assert_eq!(beside(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]], 10.0), [[0.0, 10.0], [90.0, 10.0], [90.0, 100.0]]);
+        assert!(beside(&[[5.0, 5.0], [5.0, 5.0]], 10.0).is_empty());
+        let p = straight([10.0, 10.0], [110.0, 100.0]);
+        assert!((p[0] - p[1]).abs() < 0.01 && (p[0] - 105.0).abs() < 0.01);
+    }
 
     #[test]
     fn a_moved_thing_docks_to_its_neighbour_else_to_the_grid() {

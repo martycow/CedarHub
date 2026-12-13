@@ -791,8 +791,19 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.mods.shift { s.redo() } else { s.undo() }
         return true;
     }
+    let board = s.tab.canvas().is_some() && !s.settings_open && !tx.focused().is_some_and(|key| ["board-typing", "board-new", "board-place", "board-rename-field", "board-path-name"].iter().any(|k| key.ends_with(k)));
+    // A way that is drawn from point to point: Return ends it, Backspace takes a point back.
+    if board && s.desk.run.is_some() && s.menu.is_none() && !ev.mods.cmd && !ev.mods.ctrl && !tx.focused().is_some_and(|key| key.ends_with("chat-input")) {
+        match ev.key {
+            Key::Enter => s.board_run_done(),
+            Key::Backspace | Key::Delete => s.board_run_back(),
+            Key::Escape => s.board_run_drop(),
+            _ => return false,
+        }
+        return true;
+    }
     // On a board too, unless a text is being typed: a field undoes its own typing.
-    if ev.is_command('z') && s.tab.canvas().is_some() && !s.settings_open && !tx.focused().is_some_and(|key| ["board-typing", "board-new", "board-place", "board-rename-field", "board-path-name"].iter().any(|k| key.ends_with(k))) {
+    if ev.is_command('z') && board {
         s.board_undo(ev.mods.shift);
         return true;
     }

@@ -120,6 +120,8 @@ pub struct Settings {
     /// Boards: the names of pictures and the grid are shown.
     pub board_names: bool,
     pub board_grid: bool,
+    /// Ways of a world map are drawn from point to point, not by hand.
+    pub board_line: bool,
     /// Pictures of 3D models are made by Blender on their own. `model_previews = "off"`.
     pub model_previews: bool,
     /// The models on tiles turn. `model_turn = "off"`.
@@ -192,6 +194,7 @@ impl Default for Settings {
             media_tile: String::new(),
             board_names: true,
             board_grid: true,
+            board_line: false,
             model_previews: true,
             model_turn: true,
             mcp: true,
@@ -294,6 +297,7 @@ impl Settings {
                 "gen_dir" => s.gen_dir = value.chars().filter(|c| !c.is_control()).take(512).collect(),
                 "board_names" => s.board_names = value != "off",
                 "board_grid" => s.board_grid = value != "off",
+                "board_line" => s.board_line = value == "on",
                 "model_turn" => s.model_turn = value != "off",
                 "model_previews" => s.model_previews = value != "off",
                 "media_tile" => s.media_tile = if matches!(value.as_str(), "s" | "l") { value.to_string() } else { String::new() },
@@ -339,7 +343,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "board_line" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -380,6 +384,9 @@ impl Settings {
         }
         if !self.block_folded.is_empty() {
             lines.push(format!("block_folded = {}", quote(&self.block_folded)));
+        }
+        if self.board_line {
+            lines.push("board_line = \"on\"".to_string());
         }
         for (key, on) in [("board_names", self.board_names), ("board_grid", self.board_grid), ("model_previews", self.model_previews), ("model_turn", self.model_turn)] {
             if !on {
