@@ -231,10 +231,45 @@ pub fn tools(s: &mut State, tool: crate::bench::Tool) {
             s.open_database(path);
             for _ in 0..200 { s.bench_poll(); if !s.bench.rows.rows.is_empty() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
         },
+        Tool::Colour | Tool::Gradient | Tool::Noise | Tool::Atlas | Tool::Sheet | Tool::Resize | Tool::Units | Tool::Vectors | Tool::Sounds | Tool::Rename => craft(s, tool),
         Tool::Git => if let Some(hash) = s.commits.get(1).map(|c| c.hash.clone()) {
             s.show_commit(Some(hash));
             if let Some(text) = s.bench.changes.iter().find(|c| c.path.ends_with(".md") || c.path.ends_with(".cs")).cloned() { s.open_change(text); }
         },
         _ => {}
+    }
+}
+
+/// The same for the tools that draw and count: they take files whose names fit, where there are any.
+fn craft(s: &mut State, tool: crate::bench::Tool) {
+    use crate::bench::Tool;
+    use rune::TextEdit;
+    let files = s.root.as_ref().map(|root| crate::find::scan(root).paths).unwrap_or_default();
+    let named = |word: &str, end: &str| files.iter().filter(|f| { let f = f.to_string_lossy().to_lowercase(); f.contains(word) && f.ends_with(end) }).cloned().collect::<Vec<_>>();
+    match tool {
+        Tool::Colour => {
+            for c in ["#F6B26B", "#A0466E", "#261C4A"] { s.bench.craft.keep(crate::numbers::hex(c).expect("a colour")); }
+            if let Some(f) = named("art/", ".png").first() { s.tool_file(f); }
+        }
+        Tool::Gradient => s.craft_preset(crate::craft::GRADIENTS[1].1),
+        Tool::Atlas => for f in named("sprites/icon", ".png") { s.tool_file(&f); },
+        Tool::Sheet => if let Some(f) = named("sheet", ".png").first() {
+            s.tool_file(f);
+            (s.bench.craft.cut[0], s.bench.craft.frame) = (TextEdit::new("8"), 2);
+        },
+        Tool::Resize => for f in named("concept/", ".png") { s.tool_file(&f); },
+        Tool::Sounds => for f in named("audio/", ".wav") { s.tool_file(&f); },
+        Tool::Units => (s.bench.craft.amount, s.bench.craft.scale[0]) = (TextEdit::new("2.5"), TextEdit::new("16")),
+        Tool::Rename => {
+            if let Some(dir) = named("sprites/", ".png").first().and_then(|f| f.parent()) { s.names_in(dir); }
+            let c = &mut s.bench.craft;
+            (c.naming.case, c.rule[0], c.rule[1]) = (crate::tools::Case::Snake, TextEdit::new("icon "), TextEdit::new("ui "));
+        }
+        _ => {}
+    }
+    for _ in 0..300 {
+        s.bench_poll();
+        if s.bench.craft.drawn.is_some() || !matches!(tool, Tool::Noise | Tool::Atlas) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

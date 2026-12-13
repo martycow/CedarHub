@@ -71,6 +71,8 @@ impl Fixture {
             "texts-ai"
         } else if starts(&["tool-turn:"]) {
             "tool-turn"
+        } else if starts(&["tool-gradient:"]) {
+            "tool-gradients"
         } else if starts(&["tool-log-file", "tool-log:"]) {
             "tool-logs"
         } else if starts(&["tool-template:"]) {
@@ -6391,4 +6393,214 @@ fn tools_look_inside() {
     f.click(&format!("tool-commit:{hash}"));
     assert_eq!(f.rt.state.bench.commit, Some(hash));
     assert!(f.rt.state.bench.diff.iter().any(|l| l.side == Side::Added));
+}
+
+/// Writes a PNG of one colour into the project.
+fn flat_png(f: &Fixture, rel: &str, w: u32, h: u32, c: [u8; 4]) {
+    let path = f.root().join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, cedarhub::pixels::file(&image::RgbaImage::from_pixel(w, h, image::Rgba(c)), cedarhub::pixels::Format::Png).unwrap()).unwrap();
+}
+
+/// A colour is picked, typed, kept as a block; a gradient and a noise become pictures.
+#[test]
+fn tools_make_colours_gradients_and_noise() {
+    let mut f = fixture();
+    f.click("tab:Tools");
+    f.click("tool:colour");
+    // The plane: the upper right corner is the pure hue.
+    let ([_, _, w, h], _) = f.rt.presented("tool-colour-plane").unwrap();
+    let (x, y) = f.rt.find("tool-colour-plane").unwrap();
+    f.rt.pointer_down(x, y);
+    f.rt.pointer_move(x + w / 2.0 - 0.1, y - h / 2.0 + 0.1);
+    f.rt.pointer_up(x + w / 2.0 - 0.1, y - h / 2.0 + 0.1);
+    f.rt.frame(0.5);
+    let [_, sat, val] = f.rt.state.bench.craft.hand.hsv();
+    assert!(sat > 0.98 && val > 0.98, "{sat} {val}");
+    f.click("tool-colour:HEX");
+    f.enter("#F80");
+    f.rt.frame(0.1);
+    assert_eq!(f.rt.state.bench.craft.hand.colour().hex(), "#FF8800");
+    f.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    f.rt.frame(0.1);
+    assert!(f.rt.state.bench.craft.hand.typed.is_none());
+    f.click("tool-keep");
+    f.click("tool-palette");
+    assert_eq!(f.rt.state.tab, Tab::Blocks);
+    assert!(f.rt.state.blocks.iter().any(|b| b.category == "Palette" && b.body_md.contains("#FF8800")));
+
+    // The main colours and a pixel of a picture.
+    flat_png(&f, "art/sea.png", 8, 8, [0, 0, 200, 255]);
+    f.click("tab:Tools");
+    f.click("tool-open");
+    f.click("tool-file:art/sea.png");
+    f.rt.update(|s, _| s.craft_pixel(0.5, 0.5));
+    assert_eq!(f.rt.state.bench.craft.hand.colour().hex(), "#0000C8");
+    f.rt.frame(0.1);
+
+    f.click("tool:gradient");
+    f.click("tool-gradient:Grey");
+    // A press between the marks makes a colour there.
+    let (x, y) = f.rt.find("tool-stops").unwrap();
+    f.press("tool-stops");
+    assert_eq!(f.rt.state.bench.craft.gradient().stops.len(), 3);
+    f.rt.pointer_down(x, y);
+    f.rt.pointer_move(x + 60.0, y);
+    f.rt.pointer_up(x + 60.0, y);
+    f.rt.frame(0.5);
+    let g = f.rt.state.bench.craft.gradient();
+    assert!(g.stops.len() == 3 && g.stops[2].0 > 0.55, "{g:?}");
+    f.click("tool-save");
+    f.rt.update(|s, _| s.bench.save_path = rune::TextEdit::new("art/ramp"));
+    f.rt.frame(0.1);
+    f.click("tool-save-go");
+    let saved = f.root().join("art/ramp.png");
+    f.settle("the gradient", |_| saved.exists());
+    assert_eq!(image::image_dimensions(&saved).unwrap(), (512, 64));
+
+    f.click("tool:noise");
+    f.settle("the noise", |s| s.bench.craft.drawn.is_some() && !s.bench.craft.drawing());
+    let before = f.rt.state.bench.craft.drawn.as_ref().unwrap().of.clone();
+    f.click("tool-another");
+    f.settle("another noise", |s| s.bench.craft.drawn.as_ref().is_some_and(|d| d.of != before));
+    assert!(f.rt.find("tool-noise").is_some());
+    // A file that is there goes through the list first.
+    f.click("tool-save");
+    f.rt.update(|s, _| s.bench.save_path = rune::TextEdit::new("art/ramp.png"));
+    f.rt.frame(0.1);
+    f.click("tool-save-go");
+    f.settle("the list", |s| s.prompt == Some(Prompt::Export));
+    assert_eq!(image::image_dimensions(&saved).unwrap(), (512, 64), "nothing is replaced before Write");
+}
+
+/// Sprites become an atlas, a sheet plays and gives its frames, pictures and sounds get other
+/// sizes and kinds.
+#[test]
+fn tools_pack_cut_resize_and_convert() {
+    let mut f = fixture();
+    for i in 0..5u8 { flat_png(&f, &format!("art/ui/s{i}.png"), 10 + i as u32, 12, [i + 1, 0, 0, 255]); }
+    f.click("tab:Tools");
+    f.click("tool:atlas");
+    f.click("tool-add");
+    f.click("tool-file:art/ui/s0.png");
+    f.click("tool-file:art/ui/s0.png");
+    assert!(f.rt.state.bench.craft.sources[0].is_empty(), "a second press drops it");
+    f.click("tool-file-all:art/ui");
+    assert_eq!(f.rt.state.bench.craft.sources[0].len(), 5);
+    f.rt.update(|s, _| s.prompt_cancel());
+    f.settle("the atlas", |s| s.bench.craft.drawn.as_ref().is_some_and(|d| d.result.as_ref().is_ok_and(|r| r.2.len() == 5)));
+    f.click("tool-save");
+    f.click("tool-save-go");
+    let root = f.root();
+    f.settle("the atlas on the disk", |_| root.join("Art/atlas.json").exists());
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(f.root().join("Art/atlas.json")).unwrap()).unwrap();
+    assert_eq!((json["frames"]["s4.png"]["frame"]["w"].as_u64(), json["meta"]["image"].as_str()), (Some(14), Some("atlas.png")));
+
+    // A sheet of four frames, the third one clear.
+    let mut sheet = image::RgbaImage::new(32, 8);
+    for x in (0..32).filter(|x| x / 8 != 2) { sheet.put_pixel(x, 3, image::Rgba([x as u8, 9, 9, 255])); }
+    fs::write(f.root().join("art/walk.png"), cedarhub::pixels::file(&sheet, cedarhub::pixels::Format::Png).unwrap()).unwrap();
+    f.click("tool:sheet");
+    f.click("tool-open");
+    f.click("tool-file:art/walk.png");
+    assert_eq!(f.rt.state.bench.craft.frames().len(), 4);
+    f.click("tool-frame-next");
+    assert_eq!(f.rt.state.bench.craft.frame, 1);
+    f.click("tool-play");
+    f.settle("the frames to go on", |s| s.bench.craft.frame != 1);
+    f.click("tool-play");
+    assert!(!f.rt.state.bench.craft.playing);
+    f.click("tool-frames-save");
+    f.settle("the list of frames", |s| s.prompt == Some(Prompt::Export));
+    f.rt.update(|s, _| s.export_write());
+    f.rt.frame(0.1);
+    let mut names: Vec<String> = fs::read_dir(f.root().join("art/walk frames")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["walk_00.png", "walk_01.png", "walk_03.png"], "the clear one is left out");
+
+    f.click("tool:resize");
+    f.click("tool-add");
+    f.enter("walk.png");
+    f.rt.frame(0.1);
+    f.click("tool-file:art/walk.png");
+    f.rt.update(|s, _| s.prompt_cancel());
+    f.rt.frame(0.1);
+    f.rt.update(|s, _| s.bench.craft.out[0].1 = rune::TextEdit::new(""));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-batch-error").is_some(), "a picture does not replace itself");
+    f.rt.update(|s, _| s.bench.craft.out[0].1 = rune::TextEdit::new("-half"));
+    f.rt.frame(0.1);
+    f.click("tool-format:WebP");
+    f.click("tool-batch");
+    let half = f.root().join("art/walk-half.webp");
+    f.settle("the smaller picture", |_| half.exists());
+    assert_eq!(image::open(&half).unwrap().to_rgba8().dimensions(), (16, 4));
+
+    let tone: Vec<[f32; 2]> = (0..4800).map(|i| [(i as f32 * 0.05).sin() * 0.3; 2]).collect();
+    fs::write(f.root().join("notes/bell.wav"), cedarhub::music::wav(&tone, 48000)).unwrap();
+    f.click("tool:sounds");
+    f.click("tool-add");
+    f.click("tool-file:notes/bell.wav");
+    f.rt.update(|s, _| s.prompt_cancel());
+    f.rt.frame(0.1);
+    f.click("tool-kind:OGG Vorbis");
+    f.click("tool-mono");
+    f.click("tool-batch");
+    let bell = f.root().join("notes/bell-new.ogg");
+    f.settle("the sound", |_| bell.exists());
+    assert_eq!(cedarhub::audio::read_whole(fs::read(&bell).unwrap(), Path::new("bell.ogg")).unwrap().2, 1);
+}
+
+/// Files of a folder get names by a rule, also ones that wait for each other, and units and
+/// vectors are counted.
+#[test]
+fn tools_rename_and_count() {
+    let mut f = fixture();
+    for (name, held) in [("a.txt", "1"), ("b.txt", "2"), ("c.txt", "3")] { fs::write(f.root().join("notes").join(name), held).unwrap(); }
+    f.click("tab:Tools");
+    f.click("tool:rename");
+    f.click("tool-dir");
+    f.click("tool-file:notes");
+    assert_eq!(f.rt.state.bench.craft.names.len(), 4);
+    f.rt.update(|s, _| {
+        let c = &mut s.bench.craft;
+        c.only = rune::TextEdit::new(".txt");
+        (c.rule[0], c.rule[1]) = (rune::TextEdit::new("^(b?)(a?)(c?)$"), rune::TextEdit::new("x$3"));
+        c.naming.regex = true;
+    });
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-names-error").is_some(), "two files would have one name");
+    f.rt.update(|s, _| {
+        let c = &mut s.bench.craft;
+        (c.naming.regex, c.naming.digits) = (false, 1);
+        (c.rule[0], c.rule[1], c.rule[2]) = (rune::TextEdit::new("a"), rune::TextEdit::new(""), rune::TextEdit::new("n"));
+    });
+    f.rt.frame(0.1);
+    f.click("tool-rename");
+    let held = |f: &Fixture, name: &str| fs::read_to_string(f.root().join("notes").join(name)).unwrap_or_default();
+    assert_eq!((held(&f, "n1.txt"), held(&f, "nb2.txt"), held(&f, "nc3.txt")), ("1".to_string(), "2".to_string(), "3".to_string()));
+    // Two names that change places: each stands in the way of the other.
+    for (name, held) in [("ab.md", "first"), ("ba.md", "second")] { fs::write(f.root().join("notes").join(name), held).unwrap(); }
+    f.rt.update(|s, _| {
+        s.names_in(Path::new("notes"));
+        let c = &mut s.bench.craft;
+        (c.naming.regex, c.naming.digits, c.only) = (true, 0, rune::TextEdit::new("b .md"));
+        (c.rule[0], c.rule[1], c.rule[2]) = (rune::TextEdit::new("^(.)(.)$"), rune::TextEdit::new("$2$1"), rune::TextEdit::new(""));
+    });
+    f.rt.frame(0.1);
+    f.click("tool-rename");
+    assert_eq!((held(&f, "ab.md"), held(&f, "ba.md")), ("second".to_string(), "first".to_string()));
+    assert!(f.rt.state.bench.craft.names.iter().all(|n| !n.contains("cedarhub")), "nothing is left aside");
+
+    f.click("tool:units");
+    f.click("tool-unit:Pixels");
+    f.enter("200");
+    f.rt.frame(0.1);
+    let c = &f.rt.state.bench.craft;
+    assert_eq!(c.measure.all(200.0, c.unit, &c.scale())[0], ("Units", 2.0));
+    f.click("tool:vectors");
+    assert!(f.rt.find("tool-answer:Distance").is_some() && f.rt.find("tool-vector-error").is_none());
+    f.rt.update(|s, _| s.bench.craft.a = rune::TextEdit::new("one"));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-vector-error").is_some());
 }

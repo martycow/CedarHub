@@ -28,7 +28,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Data tables.** Items, enemies, quests and balance in typed columns, exported as ScriptableObject classes and one asset per row.
 - **Localization.** Every text of the game in Russian and English: what is missing, what went out of date, marks that differ, AI translation after your review, CSV in and out.
 - **Music.** A sequencer for the music of the game: parts (drums, bass, chords, lead) across the states of the game (explore, danger, combat). Ready patterns or your own notes, played by CedarHub or by your synth over MIDI and recorded back, with transitions and intensity to try, what plays where on the map, and an export that builds the event in FMOD Studio.
-- **Tools.** Small tools for what otherwise takes another application: JSON, YAML, TOML and XML checked, formatted and turned into each other, two of them compared, a regex playground, Markdown and Mermaid beside their preview, git changes, Unity logs, SQLite files, C# scripts from templates, folder structures and GUIDs.
+- **Tools.** Small tools for what otherwise takes another application: JSON, YAML, TOML and XML checked, formatted and turned into each other, two of them compared, a regex playground, Markdown and Mermaid beside their preview, git changes, Unity logs, SQLite files, C# scripts from templates, folder structures and GUIDs; colours, gradients, noise textures, atlases, sprite sheets and other sizes of pictures; units and vectors; sounds into WAV or OGG, and files renamed by a rule.
 - **Boards.** A free canvas where pictures of the project, texts, notes and simple shapes are laid out by hand, resized, docked to each other, locked, grouped in containers and drawn over with a brush, lines and arrows, with undo and redo.
 - **World Maps.** Places of the game (each one a design block) joined by paths on the same canvas: start, shop, danger and other marks, paths with names that lead one way, are locked or secret, a picture as the ground, and a line that names the places no way leads to.
 - **AI Concepts.** AI pictures (OpenAI Images, Leonardo), sounds and music (ElevenLabs) and 3D models (Blender MCP), for concepts and prototypes, not for the final game. A result is shown first and becomes a file only when you save it. A picture can be made from what the project says: tick blocks, design documents or the game's description, add reference pictures, and AI writes the prompt. A saved picture can be varied ("like this one, but..."), and the variation names its source.
@@ -64,7 +64,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (292 pass, 6 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (308 pass, 6 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |

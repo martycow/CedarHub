@@ -377,6 +377,90 @@ fn cell(value: rusqlite::types::ValueRef) -> String {
     }
 }
 
+// ── Names ───────────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Case {
+    #[default]
+    Same,
+    Lower,
+    Upper,
+    Snake,
+    Kebab,
+    Pascal,
+}
+
+impl Case {
+    pub const ALL: [Case; 6] = [Case::Same, Case::Lower, Case::Upper, Case::Snake, Case::Kebab, Case::Pascal];
+    pub fn label(self) -> &'static str {
+        match self {
+            Case::Same => "As it is",
+            Case::Lower => "lower",
+            Case::Upper => "UPPER",
+            Case::Snake => "snake_case",
+            Case::Kebab => "kebab-case",
+            Case::Pascal => "PascalCase",
+        }
+    }
+    pub fn of(self, name: &str) -> String {
+        // Words end at spaces and marks, and where a small letter meets a capital one.
+        let words = || {
+            let mut out: Vec<String> = vec![String::new()];
+            let mut before = ' ';
+            for c in name.chars() {
+                if !c.is_alphanumeric() { out.push(String::new()); } else {
+                    if c.is_uppercase() && (before.is_lowercase() || before.is_numeric()) { out.push(String::new()); }
+                    if let Some(last) = out.last_mut() { last.push(c); }
+                }
+                before = c;
+            }
+            out.retain(|w| !w.is_empty());
+            out
+        };
+        match self {
+            Case::Same => name.to_string(),
+            Case::Lower => name.to_lowercase(),
+            Case::Upper => name.to_uppercase(),
+            Case::Snake => words().join("_").to_lowercase(),
+            Case::Kebab => words().join("-").to_lowercase(),
+            Case::Pascal => words().iter().map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_uppercase().chain(c.as_str().to_lowercase().chars()).collect::<String>()).unwrap_or_default() }).collect(),
+        }
+    }
+}
+
+/// How names of files are changed, in this order. The extension stays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Naming {
+    pub find: String,
+    pub with: String,
+    /// `find` is a regular expression, and `with` may name its groups.
+    pub regex: bool,
+    pub case: Case,
+    pub before: String,
+    pub after: String,
+    /// A number at the end, of this many digits; 0 for none.
+    pub digits: usize,
+}
+
+impl Naming {
+    pub fn names(&self, old: &[String]) -> Result<Vec<String>, String> {
+        let re = if self.regex && !self.find.is_empty() { Some(expression(&self.find, Flags::default())?) } else { None };
+        old.iter().enumerate().map(|(i, name)| {
+            let at = name.rfind('.').filter(|at| *at > 0).unwrap_or(name.len());
+            let (stem, end) = name.split_at(at);
+            let stem = match &re {
+                Some(re) => re.try_replacen(stem, 0, self.with.as_str()).map_err(|e| e.to_string())?.into_owned(),
+                None if self.find.is_empty() => stem.to_string(),
+                None => stem.replace(&self.find, &self.with),
+            };
+            let number = if self.digits > 0 { format!("{:0w$}", i + 1, w = self.digits) } else { String::new() };
+            let stem = format!("{}{}{}{number}", self.before, self.case.of(&stem), self.after);
+            if stem.trim().is_empty() { return Err(format!("Nothing would be left of {name}.")); }
+            Ok(format!("{stem}{end}"))
+        }).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +543,17 @@ mod tests {
         assert!(tables(&dir.path().join("no.db")).is_err());
         assert!(tables(&dir.path().join("gone.db")).is_err());
         assert!(!dir.path().join("gone.db").exists());
+    }
+
+    #[test]
+    fn names_change_by_rule_and_keep_their_extension() {
+        let old: Vec<String> = ["Lamp old.png", "lampOil Final.tar.gz", "x.wav"].map(String::from).to_vec();
+        let n = |naming: Naming| naming.names(&old).unwrap();
+        assert_eq!(n(Naming::default()), old);
+        assert_eq!(n(Naming { case: Case::Snake, before: "sfx_".into(), ..Naming::default() }), ["sfx_lamp_old.png", "sfx_lamp_oil_final_tar.gz", "sfx_x.wav"]);
+        assert_eq!(n(Naming { find: " old".into(), after: "_".into(), digits: 2, ..Naming::default() })[0], "Lamp_01.png");
+        assert_eq!(n(Naming { find: r"(\w+) (\w+)".into(), with: "$2 $1".into(), regex: true, case: Case::Pascal, ..Naming::default() })[0], "OldLamp.png");
+        assert!(Naming { find: "x".into(), ..Naming::default() }.names(&old).is_err());
+        assert!(Naming { find: "(".into(), regex: true, ..Naming::default() }.names(&old).is_err());
     }
 }

@@ -23,7 +23,7 @@ pub fn head(_: &State, _: &Theme) -> Vec<El> {
 }
 
 pub fn is_menu(id: &str) -> bool {
-    matches!(id, "tool-turn" | "tool-diagrams" | "tool-logs" | "tool-outlines" | "tool-commit" | "tool-template")
+    matches!(id, "tool-turn" | "tool-diagrams" | "tool-logs" | "tool-outlines" | "tool-commit" | "tool-template" | "tool-gradients")
 }
 
 pub fn open_menu(s: &State, t: &Theme, id: &str) -> El {
@@ -40,6 +40,7 @@ pub fn open_menu(s: &State, t: &Theme, id: &str) -> El {
             items.push(Item::new("tool-log-disk", "From disk...", |s, tx| s.ask_tool_disk(tx)));
             menu(t, "tool-logs", "Which log", Align::Start, items)
         }
+        "tool-gradients" => menu(t, "tool-gradients", "Start from", Align::End, crate::craft::GRADIENTS.iter().map(|(name, stops)| Item::new(format!("tool-gradient:{name}"), *name, move |s, _| s.craft_preset(stops))).collect()),
         "tool-template" => menu(t, "tool-template", "Template", Align::Start, TEMPLATES.iter().enumerate().map(|(i, d)| Item::new(format!("tool-template:{}", d.id), d.name, move |s, _| s.set_template(i)).mark(s.bench.template == i)).collect()),
         _ => {
             let mut items = vec![Item::new("tool-commit:none", "Not committed yet", |s, _| s.show_commit(None)).mark(s.bench.commit.is_none())];
@@ -56,10 +57,10 @@ pub fn open_menu(s: &State, t: &Theme, id: &str) -> El {
 pub fn page(s: &State, t: &Theme) -> El {
     let mut list = col().key("tools").role("tablist").label("Tools").focus_group().w_full().gap(1.0).padding(6.0);
     for (name, tools) in Tool::GROUPS {
-        list = list.child(el().px(10.0).pt(8.0).pb(4.0).child(caption(t, name, t.muted)));
+        list = list.child(el().px(10.0).pt(7.0).pb(3.0).child(caption(t, name, t.muted)));
         for tool in tools {
             let (tool, on) = (*tool, *tool == s.bench.tool);
-            list = list.child(pick(t, format!("tool:{}", tool.id()), tool.label().to_string(), on).role("tab")
+            list = list.child(pick(t, format!("tool:{}", tool.id()), tool.label().to_string(), on).role("tab").min_h(27.0)
                 .child(text(tool.label()).font(if on { t.strong } else { t.body }).color(t.text).truncate())
                 .on_press(move |s: &mut State| s.set_tool(tool)));
         }
@@ -78,10 +79,11 @@ pub fn page(s: &State, t: &Theme) -> El {
         Tool::Script => script(s, t),
         Tool::Folders => folders(s, t),
         Tool::Guid => guid(s, t),
+        _ => super::crafts::page(s, t, room),
     };
     row().grow(1.0).h_full().min_w(0.0).gap(12.0)
         .child(col().w(LIST).h_full().child(t.frame(t.line_dim, t.panel, list)))
-        .child(col().key(format!("tool-{}", s.bench.tool.id())).role("tabpanel").label(s.bench.tool.label()).grow(1.0).w(0.0).min_w(0.0).h_full().child(tool))
+        .child(col().key(format!("tool-panel:{}", s.bench.tool.id())).role("tabpanel").label(s.bench.tool.label()).grow(1.0).w(0.0).min_w(0.0).h_full().child(tool))
 }
 
 // ── Parts ───────────────────────────────────────────────────────────────────────────────────
@@ -89,11 +91,11 @@ pub fn page(s: &State, t: &Theme) -> El {
 type Edit = fn(&mut State) -> &mut TextEdit;
 
 /// The head of a tool: what it opens and what it does, on one line or two.
-fn bar(t: &Theme, parts: Vec<El>) -> El {
+pub(super) fn bar(t: &Theme, parts: Vec<El>) -> El {
     row().w_full().min_h(50.0).px(12.0).py(7.0).gap(8.0).items_center().flex_wrap().border_sides([0.0, 0.0, 1.0, 0.0], t.edge).children(parts)
 }
 
-fn sheet(t: &Theme, parts: Vec<El>) -> El {
+pub(super) fn sheet(t: &Theme, parts: Vec<El>) -> El {
     t.frame(t.line_dim, t.paper, col().w_full().grow(1.0).min_h(0.0).children(parts))
 }
 
@@ -110,7 +112,7 @@ fn place(s: &State, t: &Theme, key: &str, field: El) -> El {
 }
 
 /// Something that is only read, scrolling on paper.
-fn shown(t: &Theme, key: &str, inner: El) -> El {
+pub(super) fn shown(t: &Theme, key: &str, inner: El) -> El {
     col().key(key.to_string()).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(inner).scroll_bar_styled(bars(t, true))
 }
 
@@ -130,15 +132,15 @@ fn two(t: &Theme, beside: bool, a: El, b: El) -> El {
     }
 }
 
-fn copy_button(s: &State, t: &Theme, what: &'static str, label: &str, on: bool, text_: impl Fn(&State) -> String + 'static) -> El {
+pub(super) fn copy_button(s: &State, t: &Theme, what: &'static str, label: &str, on: bool, text_: impl Fn(&State) -> String + 'static) -> El {
     when(on, button(t, &format!("tool-copy-{what}"), if s.bench.copied == what { "Copied" } else { label }, false, true)).on_press_tx(move |s: &mut State, tx: &mut Tx| { let text = text_(s); s.bench_copy(what, text, tx); })
 }
 
-fn open_button(s: &State, t: &Theme, key: &str, goes: Goes) -> El {
+pub(super) fn open_button(s: &State, t: &Theme, key: &str, goes: Goes) -> El {
     when(s.root.is_some(), button(t, key, "Open...", false, true)).help("A file of the project, or one from the disk").on_press(move |s: &mut State| s.ask_tool_file(goes))
 }
 
-fn save_button(s: &State, t: &Theme) -> El {
+pub(super) fn save_button(s: &State, t: &Theme) -> El {
     when(s.root.is_some(), button(t, "tool-save", "Save...", true, true)).help("Asks for the name of the file; nothing is replaced without a question").on_press(|s: &mut State| s.ask_tool_save())
 }
 
@@ -147,7 +149,7 @@ fn source(s: &State, t: &Theme) -> El {
     el().shrink().min_w(0.0).child(text(s.bench.source().map(|p| slashed(p)).unwrap_or_default()).key("tool-source").font(t.small).color(t.ink_muted).truncate_head())
 }
 
-fn line_under(t: &Theme, inner: El) -> El {
+pub(super) fn line_under(t: &Theme, inner: El) -> El {
     row().w_full().min_h(38.0).px(16.0).py(6.0).gap(10.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.edge).child(inner)
 }
 
@@ -221,7 +223,7 @@ fn diff(s: &State, t: &Theme) -> El {
 }
 
 /// "N more" under a list that was cut.
-fn more(s: &State, t: &Theme, all: usize) -> Option<El> {
+pub(super) fn more(s: &State, t: &Theme, all: usize) -> Option<El> {
     let left = all.saturating_sub(s.bench.shown);
     (left > 0).then(|| row().padding(12.0).child(button(t, "tool-more", &format!("{left} more"), false, true).on_press(|s: &mut State| s.bench.shown += SHOWN)))
 }
@@ -461,7 +463,7 @@ fn sql(s: &State, t: &Theme) -> El {
 
 // ── Made anew ───────────────────────────────────────────────────────────────────────────────
 
-fn labelled(t: &Theme, name: &str, inner: El) -> El {
+pub(super) fn labelled(t: &Theme, name: &str, inner: El) -> El {
     col().gap(5.0).child(caption(t, name, t.ink_muted)).child(inner)
 }
 
@@ -537,17 +539,35 @@ fn guid(s: &State, t: &Theme) -> El {
 // ── Dialogs ─────────────────────────────────────────────────────────────────────────────────
 
 pub fn file_dialog(s: &State, t: &Theme) -> El {
-    let found = s.bench.choices();
-    let mut list = col().key("tool-files").role("listbox").label("Files").w_full().gap(1.0);
+    let b = &s.bench;
+    let (many, folder) = (crate::craft::list_of(b.tool), b.into == Goes::Folder);
+    let found = b.choices();
+    let mut list = col().key("tool-files").role("listbox").label(if folder { "Folders" } else { "Files" }).w_full().gap(1.0);
+    let mut dir = None;
     for rel in &found {
-        let (to, name) = ((*rel).clone(), slashed(rel));
-        list = list.child(pick(t, format!("tool-file:{name}"), name.clone(), false).child(text(name).font(t.body).color(t.text).truncate_head()).on_press(move |s: &mut State| s.tool_file(&to)));
+        // Where several files are taken, a folder's can be taken together.
+        if let (Some(_), Some(parent)) = (many, rel.parent()) && dir != Some(parent) {
+            let to = parent.to_path_buf();
+            let name = if parent.as_os_str().is_empty() { "The project folder".to_string() } else { slashed(parent) };
+            list = list.child(row().w_full().px(8.0).pt(8.0).pb(3.0).gap(8.0).items_center().child(el().grow(1.0).min_w(0.0).child(text(name.clone()).font(t.small).color(t.muted).truncate_head()))
+                .child(small_button(t, format!("tool-file-all:{}", slashed(parent)), "Take all", &format!("Take every file of {name}")).on_press(move |s: &mut State| s.craft_folder(&to))));
+            dir = Some(parent);
+        }
+        let on = many.is_some_and(|i| b.craft.sources[i].iter().any(|f| f.rel.as_ref() == Some(*rel)));
+        let (to, name) = ((*rel).clone(), if folder && rel.as_os_str().is_empty() { "The project folder".to_string() } else { slashed(rel) });
+        list = list.child(pick(t, format!("tool-file:{}", slashed(rel)), name.clone(), on).child(text(name).font(t.body).color(t.text).truncate_head()).on_press(move |s: &mut State| s.tool_file(&to)));
     }
-    if found.is_empty() { list = list.child(words(t, if s.bench.files.is_empty() { "The project has no files this tool can open." } else { "No file goes by these words." }, t.muted).key("tool-files-none")); }
-    let field = in_box(t, boxed_input(t, &s.bench.query, "tool-file-query", "Find a file", "Find a file").on_edit(|s: &mut State| &mut s.bench.query).autofocus()).w_full();
-    Dialog::new("Open a file", "tools", 640.0).about("The file is only read; the tool works on a copy of its text.")
-        .open(t, |s: &mut State| s.prompt_cancel(), col().w_full().gap(10.0).child(field).child(well(t, "tool-files-scroll", (t.window.1 - 320.0).clamp(140.0, 420.0), list)),
-            vec![close(t, "Cancel"), gap(), button(t, "tool-disk", "From disk...", false, false).on_press_tx(|s: &mut State, tx| s.ask_tool_disk(tx))])
+    if found.is_empty() { list = list.child(words(t, if b.files.is_empty() { "The project has nothing this tool can open." } else { "Nothing goes by these words." }, t.muted).key("tool-files-none")); }
+    let field = in_box(t, boxed_input(t, &b.query, "tool-file-query", "Find", if folder { "Find a folder" } else { "Find a file" }).on_edit(|s: &mut State| &mut s.bench.query).autofocus()).w_full();
+    let mut foot = vec![close(t, if many.is_some() { "Done" } else { "Cancel" }), gap()];
+    if !folder { foot.push(button(t, "tool-disk", "From disk...", false, false).on_press_tx(|s: &mut State, tx| s.ask_tool_disk(tx))); }
+    let (title, about) = match (folder, many) {
+        (true, _) => ("Pick a folder", "Its files are shown with their new names before anything is renamed.".to_string()),
+        (_, Some(i)) => ("Pick the files", format!("{} picked. A second press drops a file. They are only read.", b.craft.sources[i].len())),
+        _ => ("Open a file", "The file is only read; the tool works on a copy of it.".to_string()),
+    };
+    Dialog::new(title, "tools", 640.0).about(about)
+        .open(t, |s: &mut State| s.prompt_cancel(), col().w_full().gap(10.0).child(field).child(well(t, "tool-files-scroll", (t.window.1 - 320.0).clamp(140.0, 420.0), list)), foot)
 }
 
 pub fn save_dialog(s: &State, t: &Theme) -> El {

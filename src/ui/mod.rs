@@ -27,6 +27,7 @@ mod sheets;
 mod stats;
 mod tasks;
 mod texts;
+mod crafts;
 mod tools;
 pub mod theme;
 pub mod view;

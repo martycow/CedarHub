@@ -30,13 +30,25 @@ pub enum Tool {
     Script,
     Folders,
     Guid,
+    Colour,
+    Gradient,
+    Noise,
+    Atlas,
+    Sheet,
+    Resize,
+    Units,
+    Vectors,
+    Sounds,
+    Rename,
 }
 
 impl Tool {
-    pub const GROUPS: [(&'static str, &'static [Tool]); 3] = [
+    pub const GROUPS: [(&'static str, &'static [Tool]); 5] = [
         ("Texts", &[Tool::Data, Tool::Diff, Tool::Regex, Tool::Markdown, Tool::Mermaid]),
+        ("Pictures", &[Tool::Colour, Tool::Gradient, Tool::Noise, Tool::Atlas, Tool::Sheet, Tool::Resize]),
+        ("Numbers", &[Tool::Units, Tool::Vectors, Tool::Guid]),
+        ("Files", &[Tool::Rename, Tool::Sounds, Tool::Folders, Tool::Script]),
         ("Look inside", &[Tool::Git, Tool::Log, Tool::Sql]),
-        ("Make", &[Tool::Script, Tool::Folders, Tool::Guid]),
     ];
 
     pub fn id(self) -> &'static str {
@@ -52,6 +64,16 @@ impl Tool {
             Tool::Script => "script",
             Tool::Folders => "folders",
             Tool::Guid => "guid",
+            Tool::Colour => "colour",
+            Tool::Gradient => "gradient",
+            Tool::Noise => "noise",
+            Tool::Atlas => "atlas",
+            Tool::Sheet => "sheet",
+            Tool::Resize => "resize",
+            Tool::Units => "units",
+            Tool::Vectors => "vectors",
+            Tool::Sounds => "sounds",
+            Tool::Rename => "rename",
         }
     }
 
@@ -68,6 +90,16 @@ impl Tool {
             Tool::Script => "C# script",
             Tool::Folders => "Folder structure",
             Tool::Guid => "GUID",
+            Tool::Colour => "Colour",
+            Tool::Gradient => "Gradient",
+            Tool::Noise => "Noise texture",
+            Tool::Atlas => "Texture atlas",
+            Tool::Sheet => "Sprite sheet",
+            Tool::Resize => "Resize pictures",
+            Tool::Units => "Units",
+            Tool::Vectors => "Vectors",
+            Tool::Sounds => "Convert sounds",
+            Tool::Rename => "Rename files",
         }
     }
 
@@ -85,6 +117,16 @@ impl Tool {
             Tool::Script => "unity template monobehaviour scriptableobject class",
             Tool::Folders => "directories outline tree",
             Tool::Guid => "uuid identifier",
+            Tool::Colour => "color picker hex rgb hsv hsl convert",
+            Tool::Gradient => "colors ramp",
+            Tool::Noise => "perlin worley normal map generator",
+            Tool::Atlas => "packer sprites pack",
+            Tool::Sheet => "animation frames viewer",
+            Tool::Resize => "image size scale convert png jpeg webp",
+            Tool::Units => "converter pixels metres frames speed",
+            Tool::Vectors => "calculator distance angle dot cross coordinates quaternion",
+            Tool::Sounds => "audio converter wav ogg mp3",
+            Tool::Rename => "batch renamer names",
         }
     }
 
@@ -95,6 +137,8 @@ impl Tool {
             Tool::Markdown => &["md", "markdown"],
             Tool::Mermaid => &["mmd", "mermaid"],
             Tool::Log => &["log", "txt"],
+            Tool::Colour | Tool::Sheet | Tool::Atlas | Tool::Resize => &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+            Tool::Sounds => &["wav", "ogg", "mp3", "flac", "aiff", "aif", "m4a"],
             Tool::Sql => &["db", "sqlite", "sqlite3", "db3"],
             _ => &[],
         }
@@ -128,6 +172,8 @@ pub enum Goes {
     Tool,
     /// The right side of a comparison.
     Right,
+    /// A folder is picked, for the renamer.
+    Folder,
 }
 
 /// What the database answers in the background.
@@ -144,6 +190,7 @@ type Compared = Result<Vec<Differs>, (bool, Wrong)>;
 
 pub struct Bench {
     pub tool: Tool,
+    pub craft: crate::craft::Craft,
     /// Files to pick from in the dialog, and the words that narrow them.
     pub files: Vec<PathBuf>,
     pub query: TextEdit,
@@ -218,7 +265,7 @@ impl Default for Bench {
     fn default() -> Bench {
         let empty = || TextEdit::new("");
         Bench {
-            tool: Tool::default(),
+            tool: Tool::default(), craft: Default::default(),
             files: Vec::new(), query: empty(), into: Goes::Tool, save_path: empty(), save_error: String::new(), copied: "", shown: SHOWN,
             data: empty(), form: Form::Json, checked: Memo::default(), file_checked: Memo::default(), from: Default::default(),
             left: empty(), right: empty(), compared: Memo::default(),
@@ -258,6 +305,7 @@ impl Bench {
     /// Another project: what belongs to the old one goes, what was typed stays.
     pub fn leave(&mut self) {
         self.answer.cancel();
+        self.craft.leave();
         (self.from, self.commit, self.change, self.log, self.database, self.table, self.entry) = Default::default();
         (self.changes, self.diff, self.entries, self.tables) = Default::default();
         (self.rows, self.sql, self.ran) = (Rows::default(), TextEdit::new(""), String::new());
@@ -321,6 +369,7 @@ impl State {
         self.menu = None;
         match tool {
             Tool::Git => self.bench_git(),
+            Tool::Rename => { let dir = self.bench.craft.dir.clone(); self.names_in(&dir); }
             Tool::Log if self.bench.log.is_none() => if let Some((name, path)) = (self.unity_logs)().into_iter().next() { self.open_log(&name, &path) },
             _ => {}
         }
@@ -354,6 +403,16 @@ impl State {
 
     pub fn ask_tool_disk(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions { title: "Open a file to look at".into(), directory: self.root.as_ref().map(|r| r.path().to_path_buf()), ..Default::default() };
+        if crate::craft::list_of(self.bench.tool).is_some() {
+            return tx.open_files(options, |s: &mut State, result, _| match result {
+                Ok(None) => {}
+                Ok(Some(paths)) => {
+                    s.prompt = None;
+                    for path in paths { s.tool_path(&path); }
+                }
+                Err(e) => s.error(format!("Cannot show the file dialog: {e}")),
+            });
+        }
         tx.open_file(options, |s: &mut State, result, _| match result {
             Ok(Some(path)) => s.tool_path(&path),
             Ok(None) => {}
@@ -366,11 +425,12 @@ impl State {
         if let Some(rel) = self.root.as_ref().and_then(|r| r.rel_of(path)) {
             return self.tool_file(&rel);
         }
-        self.prompt = None;
+        if crate::craft::list_of(self.bench.tool).is_none() { self.prompt = None; }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match self.bench.tool {
             Tool::Log => self.open_log(&name, path),
             Tool::Sql => self.open_database(path.to_path_buf()),
+            Tool::Colour | Tool::Sheet | Tool::Atlas | Tool::Resize | Tool::Sounds => self.craft_open(&name, path, None),
             _ => {
                 let read = path.parent().ok_or_else(|| "This is no file.".to_string()).and_then(|dir| Root::open(dir).and_then(|r| r.read_text(Path::new(&name))).map_err(|e| e.to_string()));
                 match read {
@@ -383,7 +443,9 @@ impl State {
 
     /// Opens a file of the project in the tool in use.
     pub fn tool_file(&mut self, rel: &Path) {
-        self.prompt = None;
+        // Where several files are taken the dialog stays open, and a second press drops one.
+        if self.bench.into == Goes::Folder { return self.names_in(rel); }
+        if crate::craft::list_of(self.bench.tool).is_none() { self.prompt = None; }
         let Some(root) = self.root.clone() else { return };
         let path = match root.file_path(rel) {
             Ok(path) => path,
@@ -392,6 +454,7 @@ impl State {
         match self.bench.tool {
             Tool::Log => self.open_log(&slashed(rel), &path),
             Tool::Sql => self.open_database(path),
+            Tool::Colour | Tool::Sheet | Tool::Atlas | Tool::Resize | Tool::Sounds => self.craft_open(&slashed(rel), &path, Some(rel.to_path_buf())),
             _ => match root.read_text(rel) {
                 Ok(text) => self.tool_text(&slashed(rel), text, Some(rel.to_path_buf())),
                 Err(e) => self.error(e),
@@ -416,12 +479,13 @@ impl State {
     /// Asks where the text of the tool in use is saved: the file it came from at first.
     pub fn ask_tool_save(&mut self) {
         if self.prompt.is_some() { return; }
+        let craft = self.craft_usual();
         let b = &mut self.bench;
         let usual = match b.tool {
             Tool::Data => format!("Docs/data.{}", b.form.ext()),
             Tool::Markdown => "Docs/note.md".to_string(),
             Tool::Mermaid => "Docs/diagram.mmd".to_string(),
-            _ => return,
+            _ => match craft { Some(path) => path, None => return },
         };
         b.save_path = TextEdit::new(b.source().map_or(usual, |p| slashed(p)));
         b.save_error.clear();
@@ -433,8 +497,16 @@ impl State {
     pub fn tool_save(&mut self) {
         let Some(root) = self.root.clone() else { return };
         let tool = self.bench.tool;
-        let text = match tool { Tool::Data => &self.bench.data.text, Tool::Markdown => &self.bench.markdown.text, _ => &self.bench.mermaid.text }.clone();
         let typed = self.bench.save_path.text.trim().to_string();
+        if self.craft_usual().is_some() {
+            let typed = if typed.to_lowercase().ends_with(".png") { typed } else { format!("{typed}.png") };
+            match self.named(&root, &typed) {
+                Ok(rel) => { self.prompt = None; self.craft_save(rel) }
+                Err(e) => self.bench.save_error = e,
+            }
+            return;
+        }
+        let text = match tool { Tool::Data => &self.bench.data.text, Tool::Markdown => &self.bench.markdown.text, _ => &self.bench.mermaid.text }.clone();
         let rel = match self.named(&root, &typed) {
             Ok(rel) => rel,
             Err(e) => { self.bench.save_error = e; return; }
@@ -467,6 +539,12 @@ impl State {
     }
 
     // ── JSON, YAML, TOML, XML ──────────────────────────────────────────────────────────────
+
+    /// `rel`, when CedarHub may write a file there.
+    pub(crate) fn writable(&self, rel: &Path) -> Result<PathBuf, String> {
+        let root = self.root.as_ref().ok_or("Choose a project folder first.")?;
+        self.named(root, &slashed(rel))
+    }
 
     /// Replaces the whole text of a field as one step of its Undo.
     fn refill(edit: &mut TextEdit, text: &str) {
@@ -642,7 +720,8 @@ impl State {
 
     /// Lands what the database answered; true when it did.
     pub fn bench_poll(&mut self) -> bool {
-        let Some(answer) = self.bench.answer.take() else { return false };
+        let drawn = self.craft_poll();
+        let Some(answer) = self.bench.answer.take() else { return drawn };
         let b = &mut self.bench;
         b.sql_error.clear();
         match answer {

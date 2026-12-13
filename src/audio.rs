@@ -504,6 +504,13 @@ impl Rig for Devices {
 
 /// Reads a sound file: at [`RATE`], in two channels, ten minutes at most.
 pub fn read(bytes: Vec<u8>, name: &Path) -> Result<Frames, String> {
+    let (frames, rate, _) = read_whole(bytes, name)?;
+    Ok(crate::music::resample(&frames, rate, RATE))
+}
+
+/// Reads a sound file as it is: its frames in two channels, its rate and how many channels it
+/// has. Ten minutes at most.
+pub fn read_whole(bytes: Vec<u8>, name: &Path) -> Result<(Frames, u32, usize), String> {
     use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
     let fail = |e: Error| format!("{} could not be read: {e}", name.display());
     let mut hint = Hint::new();
@@ -515,6 +522,7 @@ pub fn read(bytes: Vec<u8>, name: &Path) -> Result<Frames, String> {
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(fail)?;
     let (mut out, mut rate): (Frames, u32) = (Vec::new(), track.codec_params.sample_rate.unwrap_or(RATE));
     let mut room: Option<SampleBuffer<f32>> = None;
+    let mut has = 1;
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != id { continue; }
         let sound = match decoder.decode(&packet) {
@@ -525,6 +533,7 @@ pub fn read(bytes: Vec<u8>, name: &Path) -> Result<Frames, String> {
         };
         rate = sound.spec().rate;
         let channels = sound.spec().channels.count().max(1);
+        has = channels;
         if room.as_ref().is_none_or(|r| r.capacity() < sound.capacity() * channels) { room = Some(SampleBuffer::new(sound.capacity() as u64, *sound.spec())); }
         let Some(room) = &mut room else { continue };
         room.copy_interleaved_ref(sound);
@@ -532,7 +541,7 @@ pub fn read(bytes: Vec<u8>, name: &Path) -> Result<Frames, String> {
         if out.len() > rate as usize * 600 { return Err(format!("{} is longer than 10 minutes", name.display())); }
     }
     if out.is_empty() { return Err(format!("{} holds no sound", name.display())); }
-    Ok(crate::music::resample(&out, rate, RATE))
+    Ok((out, rate, has))
 }
 
 #[cfg(test)]

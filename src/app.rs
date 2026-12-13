@@ -3188,7 +3188,7 @@ impl State {
 
     /// Follows a rename of `old` to `new` in everything that names a path under it. Unsaved
     /// edits of a renamed document stay in the editor.
-    fn moved(&mut self, old: &Path, new: &Path) {
+    pub(crate) fn moved(&mut self, old: &Path, new: &Path) {
         let swap = |p: &Path| p.strip_prefix(old).ok().map(|rest| if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) });
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if let Some(doc) = self.doc.as_mut()
@@ -4782,7 +4782,7 @@ impl State {
         required
     }
 
-    fn refuse_locked(&mut self, rel: &Path) -> bool {
+    pub(crate) fn refuse_locked(&mut self, rel: &Path) -> bool {
         let Some(dir) = self.game_dirs.iter().find(|dir| rel.starts_with(dir)).cloned() else { return false };
         self.error(format!("{} is the Unity project of the game: CedarHub only reads it. Change it in Unity.", dir.display()));
         true
@@ -6550,6 +6550,7 @@ impl State {
         self.preview_done.set_waker(waker.clone());
         self.git_status.set_waker(waker.clone());
         self.bench.answer.set_waker(waker.clone());
+        self.bench.craft.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
         self.unity_tools_reply.set_waker(waker.clone());

@@ -111,5 +111,25 @@ mod tests {
             let (file, text) = script(t, &name, "Cedar", second).unwrap();
             std::fs::write(at.join(file), text).unwrap();
         }
+        // What the tools copy as C#: a gradient, a colour, and the lines beside the vectors. The
+        // script says in the log when Unity counts another answer.
+        use crate::numbers::{Rgba, Said, Writing, between, quaternion, short};
+        let gradient = crate::craft::Craft::default().gradient().csharp().unwrap();
+        let colour = Rgba::from_bytes([12, 200, 77, 128]);
+        let (a, b) = ([4.0, 1.0, 2.0], [2.0, 3.0, -1.0]);
+        let v = |v: [f64; 3]| format!("new Vector3({}f, {}f, {}f)", short(v[0], 5), short(v[1], 5), short(v[2], 5));
+        let mut lines = String::new();
+        for (name, said, code) in between(a, b, 0.5, 1.0) {
+            match said {
+                Said::Number(n) if !code.is_empty() => lines += &format!("        Same(\"{name}\", Mathf.Abs(({code}) - {}f) < 0.001f);\n", short(n, 5)),
+                Said::Vector(p) if !code.is_empty() => lines += &format!("        Same(\"{name}\", Vector3.Distance({code}, {}) < 0.001f);\n", v(p)),
+                _ => {}
+            }
+        }
+        let q = quaternion([30.0, 45.0, 60.0]).map(|v| format!("{}f", short(v, 5))).join(", ");
+        lines += &format!("        var q = Quaternion.Euler(30f, 45f, 60f);\n        Same(\"Quaternion \" + q.ToString(\"F5\"), Vector4.Distance(new Vector4(q.x, q.y, q.z, q.w), new Vector4({q})) < 0.0001f);\n");
+        let text = format!("using UnityEngine;\n\npublic static class Pasted\n{{\n    static void Same(string what, bool same) {{ Debug.Log((same ? \"PASTED OK \" : \"PASTED WRONG \") + what); }}\n    public static void Run()\n    {{\n        {}\n        Same(\"Gradient\", gradient.colorKeys.Length == 2);\n        Same(\"Color\", (Color32){} is Color32 c && c.g == {}.g);\n        Vector3 a = {}, b = {};\n        float t = 0.5f, cell = 1f;\n{lines}    }}\n}}\n", gradient.replace('\n', "\n        "), Writing::CSharp.of(colour), Writing::CSharp32.of(colour), v(a), v(b));
+        std::fs::create_dir_all(dir.join("Editor")).unwrap();
+        std::fs::write(dir.join("Editor/Pasted.cs"), text).unwrap();
     }
 }

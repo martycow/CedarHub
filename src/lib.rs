@@ -11,6 +11,7 @@ pub mod audio;
 pub mod bench;
 pub mod blender;
 pub mod board;
+pub mod craft;
 pub mod dialogue;
 pub mod document;
 pub mod exports;
@@ -29,6 +30,7 @@ pub mod markdown;
 pub mod mcp;
 pub mod mcp_client;
 pub mod settings;
+pub mod sounds;
 pub mod spend;
 pub mod styles;
 pub mod swatch;
@@ -40,6 +42,8 @@ pub mod media;
 pub mod model;
 pub mod music;
 pub mod paths;
+pub mod numbers;
+pub mod pixels;
 pub mod presets;
 pub mod previews;
 pub mod project;
@@ -577,6 +581,17 @@ pub fn build() -> App<State> {
             ("tool-script", |s| samples::tools(s, bench::Tool::Script)),
             ("tool-folders", |s| samples::tools(s, bench::Tool::Folders)),
             ("tool-guid", |s| samples::tools(s, bench::Tool::Guid)),
+            ("tool-colour", |s| samples::tools(s, bench::Tool::Colour)),
+            ("tool-gradient", |s| samples::tools(s, bench::Tool::Gradient)),
+            ("tool-noise", |s| samples::tools(s, bench::Tool::Noise)),
+            ("tool-atlas", |s| samples::tools(s, bench::Tool::Atlas)),
+            ("tool-sheet", |s| samples::tools(s, bench::Tool::Sheet)),
+            ("tool-resize", |s| samples::tools(s, bench::Tool::Resize)),
+            ("tool-units", |s| samples::tools(s, bench::Tool::Units)),
+            ("tool-vectors", |s| samples::tools(s, bench::Tool::Vectors)),
+            ("tool-sounds", |s| samples::tools(s, bench::Tool::Sounds)),
+            ("tool-rename", |s| samples::tools(s, bench::Tool::Rename)),
+            ("tool-many", |s| { samples::tools(s, bench::Tool::Atlas); s.ask_tool_file(bench::Goes::Tool); }),
             ("tool-save", |s| { samples::tools(s, bench::Tool::Mermaid); s.ask_tool_save(); }),
             ("tool-open", |s| { samples::tools(s, bench::Tool::Data); s.ask_tool_file(bench::Goes::Tool); }),
             ("piece-files", |s| { samples::music(s, studio::View::Arrange); s.export_music(); s.export_write(); }),
