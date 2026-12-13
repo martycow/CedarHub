@@ -869,8 +869,8 @@ fn blocks_keep_versions_and_closing_asks_about_unsaved_records() {
     f.cmd('s');
     let block = f.db().blocks().unwrap().remove(0);
     assert_eq!((block.category.as_str(), block.body_md.as_str(), block.version), ("controls", "# Controls\n\nWASD", 2));
-    f.click("status:final");
-    assert_eq!(f.db().blocks().unwrap()[0].status, "final");
+    f.click("status:finished");
+    assert_eq!(f.db().blocks().unwrap()[0].status, "finished");
     assert_eq!(f.db().block_versions(&id).unwrap(), 2, "a status change is not a new version");
 
     f.set_field("record-title", "Movement");
@@ -1680,7 +1680,7 @@ fn a_block_preset_adds_only_missing_blocks_and_the_user_saves_their_own() {
     let combat = f.rt.state.blocks.iter().find(|b| b.title == "Combat").unwrap();
     assert_eq!(combat, &mine, "an existing block is not touched");
     let stats = f.rt.state.blocks.iter().find(|b| b.title == "Character stats").unwrap();
-    assert_eq!((stats.category.as_str(), stats.version, stats.status.as_str()), ("Systems", 1, "draft"));
+    assert_eq!((stats.category.as_str(), stats.version, stats.status.as_str()), ("Systems", 1, "none"));
     assert!(stats.body_md.starts_with("## Attributes\n\n"));
 
     // The same preset again has nothing left to add.
@@ -5340,11 +5340,11 @@ fn blocks_fold_by_category_move_by_hand_and_a_category_has_a_page() {
     assert!(f.rt.find(&format!("record:{}", id(&f, "Boats"))).is_some() && f.rt.find(&format!("record:{}", id(&f, "Lore"))).is_some());
     assert_eq!(Settings::load(&f.tmp.path().join("config/settings.toml")).block_folded, "");
 
-    // Review and Final are marked apart in the list.
-    f.click("status:final");
+    // Statuses are marked apart in the list.
+    f.click("status:finished");
     f.click(&format!("record:{}", id(&f, "Combat")));
     f.click("status:review");
-    assert_eq!(f.rt.state.blocks.iter().map(|b| b.status.as_str()).collect::<Vec<_>>(), ["draft", "final", "review", "draft"]);
+    assert_eq!(f.rt.state.blocks.iter().map(|b| b.status.as_str()).collect::<Vec<_>>(), ["none", "finished", "review", "none"]);
 
     // The name of a category opens its page: text kept by Save, the blocks of the category listed.
     f.click("block-page:Systems");
@@ -7295,4 +7295,118 @@ fn a_map_has_heights_and_the_wheel_button_moves_it() {
     // A moodboard has none.
     f.click("tab:Boards");
     assert!(f.rt.state.desk.relief.is_none());
+}
+
+#[test]
+fn categories_take_an_order_and_a_look() {
+    let mut f = fixture();
+    f.click("tab:Blocks");
+    for (title, category) in [("Anchor", "Alpha"), ("Boats", "Бета"), ("Combat", "Gamma"), ("Lore", "")] {
+        f.add(title);
+        f.click("record-extra");
+        f.enter(category);
+        f.cmd('s');
+    }
+    assert_eq!(f.error(), None);
+    let order = |f: &Fixture| f.rt.state.category_keys();
+    assert_eq!(order(&f), ["", "alpha", "gamma", "бета"], "by name until they are moved");
+
+    // The menu of a category moves it; the order is kept with the project.
+    f.click("block-group-menu:Бета");
+    f.click("group-place:top");
+    assert_eq!(f.error(), None);
+    assert_eq!(order(&f), ["бета", "", "alpha", "gamma"]);
+    f.click("block-group-menu:No category");
+    f.click("group-place:bottom");
+    f.click("block-group-menu:Gamma");
+    f.click("group-place:up");
+    assert_eq!(order(&f), ["бета", "gamma", "alpha", ""]);
+    let stored = |f: &Fixture| f.db().blocks().unwrap().iter().map(|b| b.title.clone()).collect::<Vec<_>>();
+    assert_eq!(stored(&f), ["Boats", "Combat", "Anchor", "Lore"], "other lists follow");
+
+    // Dragged by its head onto the upper half of another one, it lands above it.
+    let place = |f: &Fixture, key: &str| f.rt.presented(key).unwrap_or_else(|| panic!("{key} is shown")).0;
+    let ([x, y, _, h], [tx, ty, _, th]) = (place(&f, "block-page:Alpha"), place(&f, "block-page:Бета"));
+    let (a, b) = ((x + 30.0, y + h / 2.0), (tx + 30.0, ty + th / 4.0));
+    f.rt.pointer_move(a.0, a.1);
+    f.rt.pointer_down(a.0, a.1);
+    f.rt.pointer_move(a.0 + 10.0, a.1 - 30.0);
+    f.rt.pointer_move(b.0, b.1);
+    f.rt.frame(0.0);
+    f.rt.pointer_up(b.0, b.1);
+    f.rt.frame(0.0);
+    assert_eq!(order(&f), ["alpha", "бета", "gamma", ""]);
+
+    // A list turned around moves what is seen; a category made later comes last.
+    f.click("block-sort:Category");
+    assert_eq!(order(&f), ["", "gamma", "бета", "alpha"]);
+    f.click("block-group-menu:Alpha");
+    f.click("group-place:up");
+    assert_eq!(order(&f), ["", "gamma", "alpha", "бета"]);
+    f.click("block-sort:Category");
+    assert_eq!(order(&f), ["бета", "alpha", "gamma", ""]);
+    f.add("Dunes");
+    f.click("record-extra");
+    f.enter("Aaa");
+    f.cmd('s');
+    assert_eq!(order(&f).last().map(String::as_str), Some("aaa"));
+
+    // Importance and colour are kept apart from the order.
+    f.click("block-group-menu:Gamma");
+    f.click("group-level:Key");
+    f.click("block-group-menu:Gamma");
+    f.click("group-color:3");
+    assert_eq!(f.error(), None);
+    assert!(f.rt.state.menu.is_none());
+    let look = f.db().categories().unwrap().into_iter().find(|c| c.name == "gamma").unwrap();
+    assert_eq!((look.position, look.level, look.color), (3, 1, 3));
+    assert_eq!(order(&f)[2], "gamma");
+
+    // The five statuses.
+    let id = f.rt.state.blocks.iter().find(|b| b.title == "Dunes").unwrap().id.clone();
+    for status in ["in_progress", "draft", "review", "finished", "none"] {
+        f.click(&format!("status:{status}"));
+        assert_eq!(f.db().blocks().unwrap().iter().find(|b| b.id == id).unwrap().status, status);
+    }
+}
+
+#[test]
+fn the_window_and_the_texts_have_fonts_of_their_own() {
+    use cedarhub::fonts::Face;
+    let mut f = fixture();
+    let face = |name: &str, cyrillic| Face { name: name.to_string(), cyrillic };
+    f.rt.state.font_lister = || vec![Face { name: "Harbour Sans".to_string(), cyrillic: false }];
+    let kept = |f: &Fixture| {
+        let s = Settings::load(&f.tmp.path().join("config/settings.toml"));
+        (s.font_ui, s.font_text)
+    };
+    f.click("settings");
+    // The fonts of this computer are read once the list is opened.
+    f.click("font:ui");
+    for _ in 0..200 {
+        if f.rt.state.faces.is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        f.rt.update(|s, _| { s.poll(); });
+    }
+    assert_eq!(f.rt.state.faces, Some(vec![face("Harbour Sans", false)]));
+    f.rt.state.faces = Some(vec![face("Harbour Sans", false), face("Menlo", true)]);
+    f.rt.frame(0.0);
+    assert!(f.rt.find("font-pick:Inter").is_some() && f.rt.find("font-pick:Departure Mono").is_some() && f.rt.find("font-pick:Harbour Sans").is_some());
+    f.click("font-find");
+    f.enter("men");
+    assert!(f.rt.find("font-pick:Harbour Sans").is_none());
+    f.click("font-pick:Menlo");
+    assert_eq!(kept(&f), ("Menlo".to_string(), String::new()));
+    f.click("font:ui");
+    assert!(f.rt.find("font-list").is_none());
+
+    f.click("settings-page:editor");
+    f.click("font:text");
+    f.click("font-pick:Departure Mono");
+    assert_eq!(kept(&f), ("Menlo".to_string(), "Departure Mono".to_string()));
+    f.click("font-reset:text");
+    assert_eq!(kept(&f), ("Menlo".to_string(), String::new()));
+    f.click("settings-close");
+    assert!(f.rt.state.font_pick.is_none());
+    assert_eq!(f.error(), None);
 }

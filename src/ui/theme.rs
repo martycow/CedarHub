@@ -198,6 +198,10 @@ pub struct Theme {
     pub strong: TextStyle,
     /// Inter 12.5 pt, half bold and spaced out: the caption of a group, in capitals.
     pub caption: TextStyle,
+    /// The same two for texts: what is written in the editor and read in its preview. They have a
+    /// typeface of their own ([`Theme::set_fonts`]).
+    pub read: TextStyle,
+    pub read_strong: TextStyle,
     /// Cedar Display 22 pt: titles of panels and cards.
     pub heading: TextStyle,
     /// Cedar Display 16.5 pt: titles of cards.
@@ -279,12 +283,35 @@ impl Theme {
             body: read(15.0, 400.0, 22.0),
             strong: read(15.0, 600.0, 22.0),
             caption: read(12.5, 600.0, 16.0).tracking(1.2),
+            read: read(15.0, 400.0, 22.0),
+            read_strong: read(15.0, 600.0, 22.0),
             mono: style(16.5, 22.0),
             mono_small: style(11.0, 16.0),
             card: title(16.5, 22.0),
             heading: title(22.0, 33.0),
             display: title(33.0, 44.0),
             window: (1440.0, 900.0),
+        }
+    }
+
+    /// Sets the window in the family `ui` and the texts of the editor in `text`; an empty name
+    /// is Inter. The pixel font keeps to the sizes of its grid. Titles, code and numbers stay.
+    pub fn set_fonts(&mut self, ui: &str, text: &str) {
+        let scale = self.scale;
+        let set = |style: &mut TextStyle, name: &str, pixels: f32| {
+            if name.is_empty() {
+                return;
+            }
+            style.family = Family::Named(crate::fonts::lasting(name));
+            if name == FAMILY {
+                style.size = snap_size(pixels, scale);
+            }
+        };
+        for (style, pixels) in [(&mut self.small, 11.0), (&mut self.caption, 11.0), (&mut self.body, 16.5), (&mut self.strong, 16.5)] {
+            set(style, ui, pixels);
+        }
+        for style in [&mut self.read, &mut self.read_strong] {
+            set(style, text, 16.5);
         }
     }
 

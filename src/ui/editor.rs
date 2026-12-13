@@ -218,7 +218,7 @@ pub fn file_panel(s: &State, t: &Theme) -> El {
     }
     let header = header.child(wide_button(s, t)).child(save_button(t, "save", dirty).on_press(|s: &mut State| { s.save(); })).child(more_button(s, t, "text-more", "More: wrap, beautify, rename, delete", true));
     let reading = s.preview && is_markdown;
-    let field = unwrapped(s, text_input(&doc.edit, t.body).key("editor").label(doc.name.clone()).color(t.ink))
+    let field = unwrapped(s, text_input(&doc.edit, t.read).key("editor").label(doc.name.clone()).color(t.ink))
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| s.doc_edit())
         // Return in a field without `on_submit` goes to the default button; an editor types a newline.

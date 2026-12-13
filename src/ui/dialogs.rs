@@ -810,7 +810,7 @@ fn section(s: &State, t: &Theme) -> El {
             .child(sprite("block", 16.0, t.scale))
             .child(el().w(0.0).grow(1.0).min_w(0.0).child(text(block.title.clone()).font(t.body).color(t.text).truncate()))
             .children((!block.category.is_empty()).then(|| text(block.category.clone()).font(t.small).color(t.muted)))
-            .child(super::view::status_tag(t, &block.status))
+            .children(super::view::status_tag(t, &block.status))
             .on_press(move |s: &mut State| s.add_section(&id)));
     }
     if s.blocks.is_empty() {

@@ -43,6 +43,7 @@ pub mod swatch;
 pub mod tools;
 pub mod update;
 pub mod find;
+pub mod fonts;
 pub mod gitlog;
 pub mod media;
 pub mod model;
@@ -154,6 +155,34 @@ fn scene(s: &mut State, edit: bool, prompt: bool, settings: bool) {
     }
     if prompt {
         s.prompt = Some(app::Prompt::Unsaved(Intent::Close));
+    }
+}
+
+/// Blocks in categories of different importance, with the page of one open.
+fn categories_scene(s: &mut State) {
+    s.set_tab(app::Tab::Blocks);
+    if s.blocks.is_empty() {
+        for (title, category, status) in [("Gate", "Places", "finished"), ("Yard", "Places", "review"), ("Watch tower", "Places", "in_progress"), ("Lamp", "Items", "finished"), ("Oil can", "Items", "none"), ("Russell", "Characters", "review"), ("Night watch", "Mechanics", "draft"), ("Fog", "Mechanics", "review")] {
+            let id = s.create_record(store::Kind::Block, title).unwrap_or_default();
+            s.open_record(store::Kind::Block, &id);
+            if let Some(d) = s.block_draft.as_mut() {
+                d.extra = rune::TextEdit::new(category);
+            }
+            s.save_record(store::Kind::Block);
+            s.set_status(store::Kind::Block, &id, status);
+        }
+        if s.block_sort().0 != store::BlockSort::Custom { s.set_block_sort(store::BlockSort::Custom); }
+        s.move_category("mechanics", "characters", false);
+        s.set_category_look("mechanics", 1, 2);
+        s.set_category_look("places", 1, 0);
+        s.set_category_look("characters", 0, 5);
+        s.set_category_look("items", -1, 0);
+        s.toggle_block_group("characters");
+        s.open_record(store::Kind::Block, &format!("{}places", app::CATEGORY_PAGE));
+        if let Some(d) = s.block_draft.as_mut() {
+            d.body = rune::TextEdit::new("# The station grounds\n\nEverything the player walks through between the gate and the tower.\n\n## Route\n\nGate, then the yard, then the watch tower. The yard is lit; the tower is not.\n");
+        }
+        s.save_record(store::Kind::Block);
     }
 }
 
@@ -395,10 +424,15 @@ fn sample_commits() -> Vec<gitlog::Commit> {
 
 /// The app without its state: tests give it a state with [`App::init`].
 pub fn build() -> App<State> {
+    build_in(ui::theme::READ_FAMILY)
+}
+
+/// The same with the typeface of what names none (tooltips).
+pub fn build_in(family: &'static str) -> App<State> {
     let spec = AppSpec::<State> {
         fonts: &[ui::theme::FONT, ui::theme::READ_FONTS[0], ui::theme::READ_FONTS[1], ui::theme::READ_FONTS[2], ui::theme::DISPLAY_FONT],
         // A text field takes only these two: its titles are the bold face of the second one.
-        families: (ui::theme::READ_FAMILY, ui::theme::FAMILY),
+        families: (family, ui::theme::FAMILY),
         min_size: Some((960.0, 600.0)),
         scenes: &[
             ("doc", |s| scene(s, false, false, false)),
@@ -417,6 +451,18 @@ pub fn build() -> App<State> {
             ("settings", |s| scene(s, false, false, true)),
             // The other sections of the settings.
             ("settings-editor", |s| { s.settings_page = app::SettingsPage::Editor; scene(s, false, false, true) }),
+            // The list of typefaces, for the window and for the editor.
+            ("settings-font", |s| { scene(s, false, false, true); s.faces = Some(fonts::installed()); s.pick_font(app::FontUse::Window) }),
+            ("settings-font-text", |s| {
+                s.settings.font_text = "PT Serif".into();
+                s.settings_page = app::SettingsPage::Editor;
+                scene(s, false, false, true);
+                s.faces = Some(fonts::installed());
+                s.pick_font(app::FontUse::Text);
+            }),
+            // The same screens in other typefaces.
+            ("fonts", |s| { (s.settings.font_ui, s.settings.font_text) = ("Avenir Next".into(), "PT Serif".into()); scene(s, false, false, false) }),
+            ("fonts-pixel", |s| { (s.settings.font_ui, s.settings.font_text) = (ui::theme::FAMILY.into(), ui::theme::FAMILY.into()); scene(s, false, false, false) }),
             ("settings-ai", |s| { s.settings_page = app::SettingsPage::Ai; scene(s, false, false, true) }),
             ("settings-generation", |s| { s.settings_page = app::SettingsPage::Generation; scene(s, false, false, true) }),
             ("settings-mcp", |s| { s.settings_page = app::SettingsPage::Mcp; scene(s, false, false, true) }),
@@ -998,26 +1044,10 @@ pub fn build() -> App<State> {
             }),
             // Blocks in categories, one folded, with Review and Final marked, and the page of a
             // category open (written into `<folder>` when it has no blocks).
-            ("categories", |s| {
-                s.set_tab(app::Tab::Blocks);
-                if s.blocks.is_empty() {
-                    for (title, category, status) in [("Gate", "Places", "final"), ("Yard", "Places", "review"), ("Watch tower", "Places", "draft"), ("Lamp", "Items", "final"), ("Oil can", "Items", "draft"), ("Russell", "Characters", "review"), ("Night watch", "Mechanics", "draft"), ("Fog", "Mechanics", "review")] {
-                        let id = s.create_record(store::Kind::Block, title).unwrap_or_default();
-                        s.open_record(store::Kind::Block, &id);
-                        if let Some(d) = s.block_draft.as_mut() {
-                            d.extra = rune::TextEdit::new(category);
-                        }
-                        s.save_record(store::Kind::Block);
-                        s.set_status(store::Kind::Block, &id, status);
-                    }
-                    s.set_block_sort(store::BlockSort::Custom);
-                    s.toggle_block_group("characters");
-                    s.open_record(store::Kind::Block, &format!("{}places", app::CATEGORY_PAGE));
-                    if let Some(d) = s.block_draft.as_mut() {
-                        d.body = rune::TextEdit::new("# The station grounds\n\nEverything the player walks through between the gate and the tower.\n\n## Route\n\nGate, then the yard, then the watch tower. The yard is lit; the tower is not.\n");
-                    }
-                    s.save_record(store::Kind::Block);
-                }
+            ("categories", categories_scene),
+            ("category-menu", |s| {
+                categories_scene(s);
+                s.toggle_group_menu("mechanics");
             }),
             ("image", |s| {
                 scene(s, false, false, false);

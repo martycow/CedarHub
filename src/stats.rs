@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::store::{Block, Tag, Task, TASK_STATUSES};
+use crate::store::{BLOCK_STATUSES, Block, Tag, Task, TASK_STATUSES};
 use crate::workspace::Root;
 
 /// The scan stops after this many entries, so a huge folder cannot stall the window.
@@ -221,9 +221,8 @@ pub fn tracker(tasks: &[Task], tags: &[Tag], today: &str) -> Tracker {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Blocks {
     pub total: usize,
-    pub draft: usize,
-    pub review: usize,
-    pub done: usize,
+    /// How many have each of [`BLOCK_STATUSES`], in that order.
+    pub by_status: [usize; 5],
     /// Versions stored across all blocks.
     pub versions: i64,
     /// Words in the current text of all blocks.
@@ -237,9 +236,7 @@ pub fn blocks(blocks: &[Block]) -> Blocks {
     let with = |status: &str| blocks.iter().filter(|b| b.status == status).count();
     Blocks {
         total: blocks.len(),
-        draft: with("draft"),
-        review: with("review"),
-        done: with("final"),
+        by_status: BLOCK_STATUSES.map(|(status, _)| with(status)),
         versions: blocks.iter().map(|b| b.version).sum(),
         words: blocks.iter().map(|b| b.body_md.split_whitespace().count()).sum(),
         empty: blocks.iter().filter(|b| b.body_md.trim().is_empty()).count(),

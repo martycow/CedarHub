@@ -46,7 +46,7 @@ fn keys(t: &Theme, line: &Line) -> Option<El> {
     let mut out = row().gap(6.0).items_center().flex_wrap();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
-            out = out.child(text("/").font(t.body).color(t.ink_muted));
+            out = out.child(text("/").font(t.read).color(t.ink_muted));
         }
         out = out.child(keycap(t, part));
     }
@@ -59,7 +59,7 @@ fn table(t: &Theme, head: &[Line], rows: &[Vec<Line>]) -> El {
     let mut out = col().w_full();
     let mut top = row().w_full().items_stretch().fill(t.paper_line);
     for (i, name) in head.iter().enumerate() {
-        top = top.child(cell(i, run(t, name, t.strong)));
+        top = top.child(cell(i, run(t, name, t.read_strong)));
     }
     out = out.child(top);
     for cells in rows {
@@ -68,7 +68,7 @@ fn table(t: &Theme, head: &[Line], rows: &[Vec<Line>]) -> El {
             let empty = Line::default();
             let words = cells.get(i).unwrap_or(&empty);
             let inner = if i > 0 && keys_column(&name.text) { keys(t, words) } else { None };
-            one = one.child(cell(i, inner.unwrap_or_else(|| run(t, words, if i == 0 { t.strong } else { t.body }))));
+            one = one.child(cell(i, inner.unwrap_or_else(|| run(t, words, if i == 0 { t.read_strong } else { t.read }))));
         }
         out = out.child(one);
     }
@@ -98,27 +98,27 @@ pub fn page(s: &State, t: &Theme, source: &str, base: &Path) -> El {
                     1 => t.display,
                     2 => t.heading,
                     3 => t.card,
-                    _ => t.strong,
+                    _ => t.read_strong,
                 };
                 let head = run(t, &line, font).color(if t.dark_paper { t.title } else { t.ink }).role("heading").label(line.text.clone());
                 col().w_full().pt(if i == 0 { 0.0 } else if level <= 2 { 14.0 } else { 6.0 }).child(head)
             }
-            Block::Para(line) => run(t, &line, t.body),
+            Block::Para(line) => run(t, &line, t.read),
             Block::Item { depth, number, done, line } => {
                 let mark = match (done, number) {
                     (Some(done), _) => el().mt(3.0).size(16.0, 16.0).center().cut(if done { t.accent } else { t.paper_inset }, if done { t.accent } else { t.ink_muted })
                         .children(done.then(|| icon(icons::TICK, (7.0, 5.0), 1.5, on_accent(t)))),
-                    (None, Some(n)) => text(n).font(t.body).color(t.accent),
+                    (None, Some(n)) => text(n).font(t.read).color(t.accent),
                     (None, None) => el().mt(8.0).size(6.0, 6.0).fill(t.accent),
                 };
                 row().w_full().pl(4.0 + depth as f32 * 20.0).gap(10.0).items_start().child(mark)
-                    .child(el().grow(1.0).w(0.0).min_w(0.0).child(run(t, &line, t.body).color(if done == Some(true) { t.ink_muted } else { t.ink })))
+                    .child(el().grow(1.0).w(0.0).min_w(0.0).child(run(t, &line, t.read).color(if done == Some(true) { t.ink_muted } else { t.ink })))
             }
             Block::Quote(line) => row().w_full().gap(14.0).items_stretch().child(el().w(5.0).fill(t.paper_violet))
-                .child(el().grow(1.0).w(0.0).min_w(0.0).py(2.0).child(run(t, &line, t.body))),
+                .child(el().grow(1.0).w(0.0).min_w(0.0).py(2.0).child(run(t, &line, t.read))),
             Block::Code(lang, code) if lang.eq_ignore_ascii_case("mermaid") => match rune_mermaid::try_render(&code, &diagram_style(t)) {
                 Ok(drawn) => col().w_full().py(6.0).child(drawn),
-                Err(e) => text(format!("Diagram: {e}")).font(t.body).color(t.paper_danger).w_full().wrap_anywhere(),
+                Err(e) => text(format!("Diagram: {e}")).font(t.read).color(t.paper_danger).w_full().wrap_anywhere(),
             },
             Block::Code(_, code) => el().w_full().px(12.0).py(10.0).cut(t.paper_inset, t.paper_line).child(text(code).font(t.mono_small).color(t.ink).w_full().wrap_anywhere()),
             Block::Table { head, rows } => table(t, &head, &rows),
@@ -129,7 +129,7 @@ pub fn page(s: &State, t: &Theme, source: &str, base: &Path) -> El {
                     let k = (660.0 / w as f32).min(440.0 / h as f32).min(if small { 4.0 } else { 1.0 });
                     el().role("img").label(alt).size((w as f32 * k).round(), (h as f32 * k).round()).pixels(image.pixels()).image_filter(if small { ImageFilter::Nearest } else { ImageFilter::Linear })
                 }
-                _ => el().w_full().h(88.0).center().cut(t.paper_inset, t.edge).child(text(format!("Picture not found: {}", if alt.is_empty() { src } else { alt })).font(t.body).color(t.ink_muted).truncate()),
+                _ => el().w_full().h(88.0).center().cut(t.paper_inset, t.edge).child(text(format!("Picture not found: {}", if alt.is_empty() { src } else { alt })).font(t.read).color(t.ink_muted).truncate()),
             },
         };
         out = out.child(part);

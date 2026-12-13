@@ -158,7 +158,7 @@ pub fn panel(s: &State, t: &Theme) -> El {
 
     // The assembled text is read-only: changes are made in the blocks.
     let reading = if s.gdd_source {
-        let field = text_input(&s.assembled, t.body).key("document-preview").label("Assembled document (read-only)").color(t.ink)
+        let field = text_input(&s.assembled, t.read).key("document-preview").label("Assembled document (read-only)").color(t.ink)
             .w_full().caret(t.accent_hi, t.focus.alpha(0.45));
         decorated(field, &s.assembled, Path::new(""), t, s)
     } else {

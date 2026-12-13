@@ -9,7 +9,7 @@ use crate::ai::{self, Ask, Mode};
 use crate::app::{ChatTurn, Draft, State, Tab};
 use crate::context::{At, Index, Source, Thing, material};
 use crate::find::Ref;
-use crate::store::{Kind, PRIORITIES, TASK_STATUSES};
+use crate::store::{Kind, block_status, PRIORITIES, TASK_STATUSES};
 use crate::{cards, find, workspace};
 
 /// Files that are not searched, and go along when they are asked for with `@`.
@@ -79,7 +79,7 @@ impl State {
         let mut things: Vec<Thing> = Vec::new();
         for b in &self.blocks {
             let at = Ref::Record(Kind::Block, b.id.clone());
-            let head = if b.category.trim().is_empty() { format!("Status: {}", b.status) } else { format!("Category: {}. Status: {}", b.category.trim(), b.status) };
+            let head = if b.category.trim().is_empty() { format!("Status: {}", block_status(&b.status)) } else { format!("Category: {}. Status: {}", b.category.trim(), block_status(&b.status)) };
             things.push(Thing { links: links(&at), at, title: b.title.clone(), kind: "design block", names: names(&b.title, &b.body_md), text: format!("{head}\n\n{}", b.body_md.trim()), weight: 1.0, number: None });
         }
         for d in &self.documents {
@@ -133,7 +133,7 @@ impl State {
                 None => categories.push((category.to_string(), vec![&b.title])),
             }
         }
-        categories.sort_by_key(|(name, _)| name.to_lowercase());
+        categories.sort_by_key(|(name, _)| self.category_rank(if name == "No category" { "" } else { name }));
         for (name, titles) in categories {
             list.push_str(&format!("Design blocks, {name}: {}\n", titles.join(", ")));
         }

@@ -10,7 +10,7 @@ use super::theme::{Cut, Theme};
 use super::view::bars;
 use crate::app::{Intent, State};
 use crate::resources::{about, type_of};
-use crate::store::{BLOCK_STATUSES, Block, Kind};
+use crate::store::{Block, Kind};
 
 pub fn head(s: &State, t: &Theme) -> Vec<El> {
     let field = boxed_input(t, &s.stock.name, "resource-new", "New resource", "New resource")
@@ -63,7 +63,7 @@ fn card(s: &State, t: &Theme, block: &Block) -> El {
         Some((rel, image)) => frame.child(el().size(68.0, 68.0).pixels_fit(image.pixels(), SurfaceFit::Fit).image_filter(ImageFilter::Linear)).children(stars(t, s.stars(rel))),
         None => frame.child(sprite("resource", 48.0, t.scale)),
     };
-    let status = BLOCK_STATUSES.iter().find(|(value, _)| *value == block.status).map_or("", |(_, name)| *name);
+    let status = if block.status == "none" { "" } else { crate::store::block_status(&block.status) };
     let words = about(&block.body_md);
     let name = col().key(format!("resource:{id}")).role("button").label(format!("Open {}", block.title)).help("Open its text in Blocks").focusable(true).grow(1.0).w(0.0).min_w(0.0).gap(4.0).focus_ring(2.0, 2.0, t.focus)
         .child(text(block.title.clone()).font(t.heading).color(t.title).w_full().wrap_anywhere().max_lines(2))

@@ -9,9 +9,10 @@ use super::overview::status_colors;
 use super::shell;
 use super::sprites::sprite;
 use super::theme::{Cut, Theme};
-use super::view::{bars, share_bar};
+use super::view::{bars, share_bar, status_color};
 use crate::app::{Intent, State, Tab};
 use crate::document::Export;
+use crate::store::BLOCK_STATUSES;
 use crate::{stats, store};
 
 pub fn head(s: &State, t: &Theme) -> Vec<El> {
@@ -137,10 +138,11 @@ pub fn page(s: &State, t: &Theme) -> El {
     lines.push(count("untagged", "Without a tag", k.untagged, quiet(k.untagged)));
     let tags = card(t, "tags", "Tags", lines);
 
-    let mut lines = vec![share_bar(t, &[(b.draft, t.muted), (b.review, t.warn), (b.done, t.good)]),
-        legend("blocks-draft".into(), "Draft", b.draft.to_string(), t.muted, quiet(b.draft)), legend("blocks-review".into(), "In review", b.review.to_string(), t.warn, quiet(b.review)),
-        legend("blocks-final".into(), "Final", b.done.to_string(), t.good, quiet(b.done)), rule(t),
-        count("blocks", "Blocks", b.total, quiet(b.total)), stat(t, "versions", "Versions stored", b.versions.to_string(), quiet(b.versions as usize)), count("blocks-empty", "Empty blocks", b.empty, warn(b.empty))];
+    let parts: Vec<(usize, Color)> = BLOCK_STATUSES.iter().zip(b.by_status).map(|((status, _), n)| (n, status_color(t, status))).collect();
+    let mut lines = vec![share_bar(t, &parts)];
+    lines.extend(BLOCK_STATUSES.iter().zip(&parts).map(|((status, name), (n, color))| legend(format!("blocks-{status}"), name, n.to_string(), *color, quiet(*n))));
+    lines.extend([rule(t),
+        count("blocks", "Blocks", b.total, quiet(b.total)), stat(t, "versions", "Versions stored", b.versions.to_string(), quiet(b.versions as usize)), count("blocks-empty", "Empty blocks", b.empty, warn(b.empty))]);
     if let Some((title, n)) = &b.most_revised {
         lines.push(text(format!("Most revised: {title} (v{n})")).font(t.small).color(t.muted).w_full().wrap_anywhere());
     }

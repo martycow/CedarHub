@@ -25,6 +25,8 @@ fn main() {
         return;
     }
     // Font smoothing must be known before the first frame; the rest loads in `init`.
-    let mode = settings::default_path().map(|p| settings::Settings::load(&p).font_smoothing).unwrap_or_default();
-    cedarhub::build().font_smoothing(app::rune_smoothing(mode)).run();
+    let kept = settings::default_path().map(|p| settings::Settings::load(&p)).unwrap_or_default();
+    let mode = kept.font_smoothing;
+    let family = if kept.font_ui.is_empty() { cedarhub::ui::theme::READ_FAMILY } else { cedarhub::fonts::lasting(&kept.font_ui) };
+    cedarhub::build_in(family).font_smoothing(app::rune_smoothing(mode)).run();
 }

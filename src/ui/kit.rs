@@ -156,15 +156,20 @@ pub struct Item {
     head: bool,
     act: Act,
     glyph: Option<El>,
+    /// Drawn in place of a line: a row of things to press that close the menu themselves.
+    whole: Option<El>,
 }
 
 impl Item {
     pub fn new(key: impl Into<String>, label: impl Into<String>, act: impl Fn(&mut State, &mut Tx) + 'static) -> Item {
-        Item { key: key.into(), label: label.into(), note: String::new(), mark: None, danger: false, on: true, head: false, act: Rc::new(act), glyph: None }
+        Item { key: key.into(), label: label.into(), note: String::new(), mark: None, danger: false, on: true, head: false, act: Rc::new(act), glyph: None, whole: None }
     }
     /// A caption over the lines that follow.
     pub fn head(label: &str) -> Item {
         Item { head: true, ..Item::new("", label, |_, _| {}) }
+    }
+    pub fn whole(inner: El) -> Item {
+        Item { whole: Some(inner), ..Item::new("", "", |_, _| {}) }
     }
     /// What stands at the right: a key, a count.
     pub fn note(self, note: impl Into<String>) -> Item {
@@ -191,6 +196,10 @@ pub fn menu(t: &Theme, id: &str, name: &str, align: Align, items: Vec<Item>) -> 
     for item in items {
         if item.head {
             list = list.child(el().w_full().px(10.0).pt(8.0).pb(4.0).child(text(item.label.to_uppercase()).font(t.caption).color(t.muted)));
+            continue;
+        }
+        if let Some(inner) = item.whole {
+            list = list.child(inner);
             continue;
         }
         let (act, on) = (item.act, item.on);

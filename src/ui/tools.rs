@@ -283,7 +283,7 @@ fn regex(s: &State, t: &Theme, room: f32) -> El {
 
 fn markdown(s: &State, t: &Theme, room: f32) -> El {
     let b = &s.bench;
-    let field = unwrapped(s, text_input(&b.markdown, t.body).key("tool-markdown").label("Markdown").color(t.ink).placeholder("Write Markdown here; it is drawn beside as you type", t.ink_muted)).w_full().caret(t.accent_hi, t.focus.alpha(0.45))
+    let field = unwrapped(s, text_input(&b.markdown, t.read).key("tool-markdown").label("Markdown").color(t.ink).placeholder("Write Markdown here; it is drawn beside as you type", t.ink_muted)).w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(|s: &mut State| &mut s.bench.markdown).on_submit(|s: &mut State, _| s.bench.markdown.insert("\n"));
     let base = b.from[1].clone().unwrap_or_default();
     let field = if live_preview("note.md", &b.markdown) { decorated(field, &b.markdown, &base, t, s) } else { field };

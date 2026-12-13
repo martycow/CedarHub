@@ -20,7 +20,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -69,7 +69,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 16] = ["
+const MIGRATIONS: [&str; 17] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -379,6 +379,29 @@ CREATE TABLE board_relief (
     metres   INTEGER NOT NULL,
     show     INTEGER NOT NULL
 );
+", "
+-- Version 18: five statuses of a block ('final' is 'finished' now, the other two stay), so the
+-- table with the check is rebuilt; and the place a category has in the list of blocks, how much
+-- it matters (1 key, 0 normal, -1 minor) and its colour (0 none), keyed by its name in lower case.
+CREATE TABLE block_new (
+    id       TEXT PRIMARY KEY REFERENCES entity (id) ON DELETE CASCADE,
+    title    TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    status   TEXT NOT NULL DEFAULT 'none' CHECK (status IN ('none', 'in_progress', 'draft', 'review', 'finished')),
+    body_md  TEXT NOT NULL DEFAULT '',
+    version  INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO block_new (id, title, category, status, body_md, version, position)
+    SELECT id, title, category, CASE status WHEN 'final' THEN 'finished' ELSE status END, body_md, version, position FROM block;
+DROP TABLE block;
+ALTER TABLE block_new RENAME TO block;
+CREATE TABLE block_category (
+    name     TEXT PRIMARY KEY,
+    position INTEGER NOT NULL DEFAULT 0,
+    level    INTEGER NOT NULL DEFAULT 0,
+    color    INTEGER NOT NULL DEFAULT 0
+);
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -520,7 +543,13 @@ impl Kind {
 }
 
 pub const TASK_STATUSES: [(&str, &str); 4] = [("backlog", "Backlog"), ("todo", "To do"), ("doing", "Doing"), ("done", "Done")];
-pub const BLOCK_STATUSES: [(&str, &str); 3] = [("draft", "Draft"), ("review", "Review"), ("final", "Final")];
+/// From nothing said about a block to nothing left to do; a new block has the first one.
+pub const BLOCK_STATUSES: [(&str, &str); 5] = [("none", "None"), ("in_progress", "In progress"), ("draft", "Draft"), ("review", "Review"), ("finished", "Finished")];
+
+/// The name of a block's status.
+pub fn block_status(value: &str) -> &'static str {
+    BLOCK_STATUSES.iter().find(|(v, _)| *v == value).map_or("None", |(_, name)| name)
+}
 /// The local date (`YYYY-MM-DD`) and hour of the day, from SQLite's clock.
 /// A time in seconds since 1970 as local `YYYY-MM-DD HH:MM`.
 pub fn local_stamp(secs: u64) -> Option<String> {
@@ -730,21 +759,46 @@ impl BlockSort {
     }
 }
 
-/// Orders `blocks`. `by_time` holds the block ids from the oldest to the newest for the two
+/// What the user set for a category of blocks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Category {
+    /// The name in lower case; empty for the blocks with no category.
+    pub name: String,
+    /// Its place in the list, from 1; 0 when none was given.
+    pub position: i64,
+    /// One of [`LEVELS`].
+    pub level: i64,
+    /// 0 for none, else the number of a tag colour plus one.
+    pub color: i64,
+}
+
+/// How much a category matters.
+pub const LEVELS: [(i64, &str); 3] = [(1, "Key"), (0, "Normal"), (-1, "Minor")];
+
+/// What categories are ordered by: the place given to them, then (for those without one, which
+/// come last) the name.
+pub fn category_rank(categories: &[Category], name: &str) -> (i64, String) {
+    let key = name.trim().to_lowercase();
+    let place = categories.iter().find(|c| c.name == key).map_or(0, |c| c.position);
+    (if place > 0 { place } else { i64::MAX }, key)
+}
+
+/// Orders `blocks`, their categories in the order of [`category_rank`]. `by_time` holds the block ids from the oldest to the newest for the two
 /// orders by time (see [`Store::block_ids_by_time`]), and in the order set by hand for
 /// [`BlockSort::Custom`] (see [`Store::block_ids_by_position`]). Ties fall back to the title.
-pub fn sort_blocks(blocks: &mut [Block], by: BlockSort, descending: bool, by_time: &[String]) {
+pub fn sort_blocks(blocks: &mut [Block], by: BlockSort, descending: bool, by_time: &[String], categories: &[Category]) {
     let name = |b: &Block| b.title.to_lowercase();
-    let status = |b: &Block| ["draft", "review", "final"].iter().position(|s| *s == b.status).unwrap_or(0);
+    let status = |b: &Block| BLOCK_STATUSES.iter().position(|(s, _)| *s == b.status).unwrap_or(0);
+    let group = |b: &Block| category_rank(categories, &b.category);
     let age = |b: &Block| by_time.iter().position(|id| *id == b.id).unwrap_or(usize::MAX);
     blocks.sort_by(|a, b| {
         let order = match by {
-            BlockSort::Category => a.category.trim().to_lowercase().cmp(&b.category.trim().to_lowercase()),
+            BlockSort::Category => group(a).cmp(&group(b)),
             BlockSort::Name => name(a).cmp(&name(b)),
             BlockSort::Status => status(a).cmp(&status(b)),
             BlockSort::Created | BlockSort::Edited => age(a).cmp(&age(b)),
             // The categories stay in their groups; inside a group the hand-set order counts.
-            BlockSort::Custom => a.category.trim().to_lowercase().cmp(&b.category.trim().to_lowercase()).then_with(|| age(a).cmp(&age(b))),
+            BlockSort::Custom => group(a).cmp(&group(b)).then_with(|| age(a).cmp(&age(b))),
         };
         let order = if descending { order.reverse() } else { order };
         order.then_with(|| name(a).cmp(&name(b))).then_with(|| a.id.cmp(&b.id))
@@ -1281,13 +1335,15 @@ impl Store {
 
     // ── Design blocks ──────────────────────────────────────────────────────────────────────
 
-    /// All blocks by category, then title.
+    /// All blocks by category (in the order the user gave them), then title.
     pub fn blocks(&self) -> Result<Vec<Block>> {
-        let mut q = self.conn.prepare("SELECT id, title, category, status, body_md, version FROM block ORDER BY lower(category), lower(title), id")?;
+        let mut q = self.conn.prepare("SELECT id, title, category, status, body_md, version FROM block")?;
         let rows = q.query_map([], |r| {
             Ok(Block { id: r.get(0)?, title: r.get(1)?, category: r.get(2)?, status: r.get(3)?, body_md: r.get(4)?, version: r.get(5)? })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut blocks: Vec<Block> = rows.collect::<rusqlite::Result<_>>()?;
+        sort_blocks(&mut blocks, BlockSort::Category, false, &[], &self.categories()?);
+        Ok(blocks)
     }
 
     /// The ids of the blocks in the order set by hand. Blocks never moved stand by title.
@@ -1305,6 +1361,33 @@ impl Store {
             tx.execute("UPDATE block SET position = ?2 WHERE id = ?1", params![id, n as i64 + 1])?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// What was set for the categories of blocks: place, importance, colour.
+    pub fn categories(&self) -> Result<Vec<Category>> {
+        let mut q = self.conn.prepare("SELECT name, position, level, color FROM block_category ORDER BY position, name")?;
+        let rows = q.query_map([], |r| Ok(Category { name: r.get(0)?, position: r.get(1)?, level: r.get(2)?, color: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Writes the order of the categories: `names` from the first to the last. One not named
+    /// keeps the number it has.
+    pub fn set_category_order(&self, names: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (n, name) in names.iter().enumerate() {
+            tx.execute("INSERT INTO block_category (name, position) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET position = excluded.position", params![name.trim().to_lowercase(), n as i64 + 1])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes how much a category matters and its colour.
+    pub fn set_category_look(&self, name: &str, level: i64, color: i64) -> Result<()> {
+        if !LEVELS.iter().any(|(l, _)| *l == level) || !(0..=TAG_COLORS).contains(&color) {
+            return Err(StoreError::Invalid("Unknown look of a category".to_string()));
+        }
+        self.conn.execute("INSERT INTO block_category (name, level, color) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO UPDATE SET level = excluded.level, color = excluded.color", params![name.trim().to_lowercase(), level, color])?;
         Ok(())
     }
 
@@ -2019,6 +2102,25 @@ mod tests {
         s.delete("b").unwrap();
         assert!(s.blocks().unwrap().is_empty() && s.linked("t").unwrap().is_empty());
 
+        // Version 17: the statuses of blocks are renamed and nothing else of a block changes.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} {} PRAGMA user_version = 17;", MIGRATIONS[..16].concat())).unwrap();
+        conn.execute_batch(
+            "INSERT INTO entity (id, kind, created_at, updated_at) VALUES ('a', 'block', '', ''), ('b', 'block', '', ''), ('c', 'block', '', ''), ('d', 'document', '', '');
+             INSERT INTO block (id, title, category, status, body_md, version, position) VALUES ('a', 'A', 'X', 'draft', 'one', 1, 3), ('b', 'B', 'X', 'review', 'two', 2, 1), ('c', 'C', 'X', 'final', 'three', 3, 2);
+             INSERT INTO block_version (block_id, version, title, body_md, created_at) VALUES ('c', 3, 'C', 'three', '');
+             INSERT INTO document (id, title, created_at, updated_at) VALUES ('d', 'GDD', '', '');
+             INSERT INTO document_section (document_id, position, block_id, block_version) VALUES ('d', 1, 'c', 3);
+             INSERT INTO link (from_id, to_id, created_at) VALUES ('a', 'c', '');",
+        ).unwrap();
+        let s = Store::init(conn).unwrap();
+        let blocks = s.blocks().unwrap();
+        assert_eq!(blocks.iter().map(|b| (b.title.as_str(), b.status.as_str(), b.body_md.as_str(), b.version)).collect::<Vec<_>>(), [("A", "draft", "one", 1), ("B", "review", "two", 2), ("C", "finished", "three", 3)]);
+        assert_eq!(s.block_ids_by_position().unwrap(), ["b", "c", "a"]);
+        assert!(s.linked("a").unwrap()[0].title == "C" && s.block_versions("c").unwrap() == 1 && s.documents().unwrap()[0].sections == 1);
+        s.delete("c").unwrap();
+        assert_eq!((s.block_versions("c").unwrap(), s.documents().unwrap()[0].sections), (0, 0), "the cascades still work");
+
         // Version 2: a document becomes an entity and can be linked.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!("{SCHEMA} {} PRAGMA user_version = 2;", MIGRATIONS[0])).unwrap();
@@ -2195,7 +2297,7 @@ mod tests {
         let s = Store::in_memory().unwrap();
         let id = s.add_block("Controls").unwrap();
         let mut block = s.blocks().unwrap().remove(0);
-        assert_eq!((block.version, block.status.as_str()), (1, "draft"));
+        assert_eq!((block.version, block.status.as_str()), (1, "none"));
 
         // Status and category are not content: no new version.
         block.status = "review".to_string();

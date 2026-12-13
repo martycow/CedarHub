@@ -481,13 +481,25 @@ fn status_bar(s: &State, t: &Theme) -> El {
     bar
 }
 
-/// The status of a design block in the list: Draft is quiet, Review stands out in the hot
-/// accent, Final is filled.
-pub(super) fn status_tag(t: &Theme, status: &str) -> El {
+/// The colour a block's status has on the dark frame.
+pub(super) fn status_color(t: &Theme, status: &str) -> Color {
     match status {
-        "final" => el().h(20.0).px(7.0).center().cut(t.good, t.good).child(text("Final").font(t.small).color(t.bar)),
-        "review" => tag(t, "Review", t.warn),
-        _ => text("Draft").font(t.small).color(t.muted),
+        "in_progress" => t.info,
+        "draft" => t.violet,
+        "review" => t.warn,
+        "finished" => t.good,
+        _ => t.line_dim,
+    }
+}
+
+/// The status of a design block in the list: nothing for None, an outlined mark while it is
+/// worked on, a filled one for Finished.
+pub(super) fn status_tag(t: &Theme, status: &str) -> Option<El> {
+    let (name, color) = (crate::store::block_status(status), status_color(t, status));
+    match status {
+        "none" => None,
+        "finished" => Some(el().h(20.0).px(7.0).center().cut(color, color).child(text(name).font(t.small).color(t.bar))),
+        _ => Some(tag(t, name, color)),
     }
 }
 
@@ -614,6 +626,7 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
         "board-elements" if s.board.is_some() && s.tab == Tab::Maps => Some(super::boards::elements_menu(s, t)),
         "board-arrange" if s.board_pick.is_some() && s.tab.canvas().is_some() => Some(super::boards::arrange_menu(s, t)),
         "block-status" if s.block_draft.is_some() => Some(super::record::status_menu(s, t)),
+        "block-group" if s.tab == Tab::Blocks && s.group_menu.is_some() => Some(super::record::group_menu(s, t)),
         "block-sort" if s.tab == Tab::Blocks => Some(super::record::sort_menu(s, t)),
         "document-ai" if s.tab == Tab::Documents => Some(super::documents::ai_menu(s, t)),
         "document-more" if s.tab == Tab::Documents => Some(super::documents::more_menu(t)),
@@ -640,6 +653,7 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut t = Theme::of(cx.env().scale, &s.settings.skin, &s.palette_live());
+    t.set_fonts(&s.settings.font_ui, &s.settings.font_text);
     t.window = cx.window_size();
     s.turns_begin(cx.system_reduced_motion());
     cx.focus_ring(2.0, 2.0, t.focus);

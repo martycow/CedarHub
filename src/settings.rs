@@ -112,6 +112,10 @@ pub struct Settings {
     pub block_order: String,
     /// The categories folded in the list of blocks, in lower case, joined by `|`.
     pub block_folded: String,
+    /// The typeface of the window, and the one of texts in the editor: the name of a family,
+    /// empty for Inter.
+    pub font_ui: String,
+    pub font_text: String,
     /// The project folder generated files are saved into, with `/`; empty for the usual
     /// one (`State::usual_gen_dir`).
     pub gen_dir: String,
@@ -190,6 +194,8 @@ impl Default for Settings {
             skin_custom: String::new(),
             block_order: String::new(),
             block_folded: String::new(),
+            font_ui: String::new(),
+            font_text: String::new(),
             gen_dir: String::new(),
             media_tile: String::new(),
             board_names: true,
@@ -287,6 +293,8 @@ impl Settings {
                     s.block_order = by.to_setting(descending);
                 }
                 "block_folded" => s.block_folded = value.chars().filter(|c| !c.is_control()).take(4000).collect(),
+                "font_ui" if crate::fonts::usable(&value) => s.font_ui = value,
+                "font_text" if crate::fonts::usable(&value) => s.font_text = value,
                 "midi_out" => s.midi_out = value,
                 "midi_in" => s.midi_in = value,
                 "midi_clock" => s.midi_clock = value == "on",
@@ -343,7 +351,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "board_line" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "font_ui" | "font_text" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "board_line" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -384,6 +392,11 @@ impl Settings {
         }
         if !self.block_folded.is_empty() {
             lines.push(format!("block_folded = {}", quote(&self.block_folded)));
+        }
+        for (key, name) in [("font_ui", &self.font_ui), ("font_text", &self.font_text)] {
+            if !name.is_empty() {
+                lines.push(format!("{key} = {}", quote(name)));
+            }
         }
         if self.board_line {
             lines.push("board_line = \"on\"".to_string());

@@ -20,6 +20,9 @@ use crate::store::{self, BlockSort, Kind};
 /// What a block of the list carries while it is dragged: its id.
 struct BlockDrag(String);
 
+/// The same for the head of a category: its name in lower case.
+struct CategoryDrag(String);
+
 /// Whether the list stands beside the open record: it gives way to the text in a narrow
 /// window (a task has Back to its board) and when only the text is wanted.
 pub fn list_shown(s: &State, t: &Theme, kind: Kind) -> bool {
@@ -134,25 +137,13 @@ fn blocks(s: &State, t: &Theme) -> El {
             group = Some(key.clone());
             let name = if category.is_empty() { "No category" } else { category };
             let count = s.blocks.iter().filter(|b| b.category.trim().to_lowercase() == key).count();
-            let folded = s.block_group_folded(&key) && !finding;
-            let page = format!("{CATEGORY_PAGE}{key}");
-            let here = open == Some(page.as_str());
-            let (fold, go) = (key.clone(), page.clone());
-            list = list.child(line(t, here, row().key(format!("block-group:{name}")).role("heading").label(format!("{name}, {count} blocks")).w_full().items_center()
-                .child(el().key(format!("block-fold:{name}")).role("button").label(format!("{} {name}", if folded { "Unfold" } else { "Fold" })).checked(!folded).focusable(true)
-                    .size(26.0, 32.0).center().focus_ring(2.0, -2.0, t.focus)
-                    .child(if folded { icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 2.0, t.muted) } else { icon(icons::CHEVRON_DOWN, (5.0, 3.0), 2.0, t.muted) })
-                    .on_press(move |s: &mut State| s.toggle_block_group(&fold)))
-                .child(row().key(format!("block-page:{name}")).role("link").label(format!("Open the page of {name}")).help("The page of this category: an overview in text and pictures").focusable(true)
-                    .grow(1.0).min_w(0.0).h(32.0).px(4.0).gap(8.0).items_center().focus_ring(2.0, -2.0, t.focus)
-                    .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.strong).color(t.text).truncate()))
-                    .child(el().pr(6.0).child(text(count.to_string()).font(t.mono_small).color(t.muted)))
-                    .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Block, go.clone()), tx)))).mt(if first { 0.0 } else { 6.0 }));
+            let here = open == Some(format!("{CATEGORY_PAGE}{key}").as_str());
+            list = list.child(group_head(s, t, &key, name, count, here, !finding).mt(if first { 0.0 } else { 6.0 }));
         }
         if grouped && s.block_group_folded(&key) && !finding {
             continue;
         }
-        let mut body = name(t, Kind::Block, &block.id, &block.title, false).child(status_tag(t, &block.status));
+        let mut body = name(t, Kind::Block, &block.id, &block.title, false).children(status_tag(t, &block.status));
         if custom {
             let (id, lift) = (block.id.clone(), block.title.clone());
             body = body.drag_payload(BlockDrag(id)).drag_preview_label(block.title.clone())
@@ -184,12 +175,98 @@ fn blocks(s: &State, t: &Theme) -> El {
     list
 }
 
+/// The head of a category in the list: the chevron folds it, the name opens its page, the dots
+/// open its menu, and it is dragged above or below another one. A key category stands out with
+/// a filled strip and a title in the pixel face, a minor one steps back.
+fn group_head(s: &State, t: &Theme, key: &str, name: &str, count: usize, here: bool, movable: bool) -> El {
+    let folded = s.block_group_folded(key) && movable;
+    let look = s.category_look(key);
+    let color = (look.color > 0).then(|| t.tags[(look.color - 1).rem_euclid(t.tags.len() as i64) as usize]);
+    let (font, ink, h) = match look.level {
+        1 => (t.card, t.title, 40.0),
+        -1 => (t.body, t.muted, 28.0),
+        _ => (t.strong, t.text, 32.0),
+    };
+    let said = match look.level { 1 => ", key category", -1 => ", minor category", _ => "" };
+    let menu_open = s.menu.as_deref() == Some("block-group") && s.group_menu.as_deref() == Some(key);
+    let (fold, dots, page) = (key.to_string(), key.to_string(), format!("{CATEGORY_PAGE}{key}"));
+    let mut open_page = row().key(format!("block-page:{name}")).role("link").label(format!("Open the page of {name}")).help("The page of this category: an overview in text and pictures").focusable(true)
+        .grow(1.0).min_w(0.0).h(h).px(4.0).gap(8.0).items_center().focus_ring(2.0, -2.0, t.focus)
+        .children(color.filter(|_| look.level < 1).map(|c| el().size(10.0, 10.0).fill(c)))
+        .child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(font).color(ink).truncate()))
+        .child(text(count.to_string()).font(t.mono_small).color(t.muted))
+        .on_press_tx(move |s: &mut State, tx| s.request(Intent::Record(Kind::Block, page.clone()), tx));
+    if movable {
+        let lift = name.to_string();
+        open_page = open_page.drag_payload(CategoryDrag(key.to_string())).drag_preview_label(name.to_string())
+            .on_payload_drag_start(move |s: &mut State, _, _| s.lift(&lift, None))
+            .on_payload_drag_end(|s: &mut State, _, _| s.drop_ghost());
+    }
+    let mut head = row().key(format!("block-group:{name}")).role("heading").label(format!("{name}, {count} blocks{said}")).w_full().items_center()
+        .child(el().key(format!("block-fold:{name}")).role("button").label(format!("{} {name}", if folded { "Unfold" } else { "Fold" })).checked(!folded).focusable(true)
+            .size(26.0, h).center().focus_ring(2.0, -2.0, t.focus)
+            .child(if folded { icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 2.0, t.muted) } else { icon(icons::CHEVRON_DOWN, (5.0, 3.0), 2.0, t.muted) })
+            .on_press(move |s: &mut State| s.toggle_block_group(&fold)))
+        .child(open_page)
+        .child(el().key(if menu_open { "menu:block-group".to_string() } else { format!("block-group-menu:{name}") }).role("button").label(format!("Menu of {name}")).help("Place, importance and colour of this category").expanded(menu_open).focusable(true)
+            .size(26.0, h).center().hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(row().gap(2.0).children((0..3).map(|_| el().size(2.0, 2.0).fill(t.muted))))
+            .on_press(move |s: &mut State| s.toggle_group_menu(&dots)));
+    if movable {
+        let target = key.to_string();
+        head = head.on_payload_hover(|s: &mut State, hover: &PayloadHover, _| track(s, hover))
+            .on_payload_drop_as(move |s: &mut State, moved: &CategoryDrag, at, _| {
+                s.move_category(&moved.0, &target, at.y > at.h / 2.0);
+                s.drop_ghost();
+            });
+    }
+    if look.level == 1 {
+        // The strip of a key category, in its colour or the accent.
+        let c = color.unwrap_or(t.accent);
+        head = row().w_full().items_stretch().fill(c.alpha(if here { 0.15 } else { 0.35 })).child(el().w(4.0).fill(c)).child(head.w(0.0).grow(1.0));
+    }
+    line(t, here, head)
+}
+
+/// The menu of a category of the list.
+pub fn group_menu(s: &State, t: &Theme) -> El {
+    let key = s.group_menu.clone().unwrap_or_default();
+    let look = s.category_look(&key);
+    let keys = s.category_keys();
+    let (at, last) = (keys.iter().position(|k| *k == key).unwrap_or(0), keys.len().saturating_sub(1));
+    let free = s.block_find.text.trim().is_empty();
+    let place = |id: &str, name: &str, by: i32, on: bool| {
+        let key = key.clone();
+        Item::new(format!("group-place:{id}"), name, move |s, _| s.step_category(&key, by)).on(on && free)
+    };
+    let mut items = vec![Item::head("Place"), place("top", "To the top", i32::MIN / 2, at > 0), place("up", "Up", -1, at > 0), place("down", "Down", 1, at < last), place("bottom", "To the bottom", i32::MAX / 2, at < last)];
+    items.push(Item::head("Importance"));
+    for (level, name) in store::LEVELS {
+        let key = key.clone();
+        items.push(Item::new(format!("group-level:{name}"), name, move |s, _| s.set_category_look(&key, level, look.color)).mark(look.level == level)
+            .note(match level { 1 => "stands out", -1 => "steps back", _ => "" }));
+    }
+    items.push(Item::head("Colour"));
+    let mut colors = row().key("group-colors").role("radiogroup").label("Colour of the category").px(10.0).pb(6.0).gap(4.0).items_center();
+    for n in 0..=t.tags.len() {
+        let (key, on) = (key.clone(), look.color == n as i64);
+        let fill = if n == 0 { t.bar } else { t.tags[n - 1] };
+        colors = colors.child(el().key(format!("group-color:{n}")).role("radio").label(if n == 0 { "No colour".to_string() } else { format!("Colour {n}") }).checked(on).focusable(true)
+            .size(24.0, 24.0).center().cut(fill, if on { t.text } else if n == 0 { t.line_dim } else { fill }).focus_ring(2.0, 1.0, t.focus)
+            .children(if on { Some(icon(icons::TICK, (7.0, 5.0), 1.5, if n == 0 { t.text } else { t.on_tag })) } else if n == 0 { Some(icons::art(icons::CROSS, 1.5, t.muted)) } else { None })
+            .on_press(move |s: &mut State| { s.menu = None; s.set_category_look(&key, look.level, n as i64); }));
+    }
+    items.push(Item::whole(colors));
+    menu(t, "block-group", "Category", Align::End, items)
+}
+
 pub fn status_menu(s: &State, t: &Theme) -> El {
     let Some(d) = &s.block_draft else { return el() };
     let now = s.blocks.iter().find(|x| x.id == d.id).map(|x| x.status.clone());
     menu(t, "block-status", "Status", Align::End, store::BLOCK_STATUSES.iter().map(|&(value, name)| {
         let id = d.id.clone();
         Item::new(format!("status:{value}"), name, move |s, _| s.set_status(Kind::Block, &id, value)).mark(now.as_deref() == Some(value))
+            .glyph(el().size(10.0, 10.0).fill(super::view::status_color(t, value)))
     }).collect())
 }
 
@@ -214,7 +291,7 @@ fn body(s: &State, t: &Theme, kind: Kind, d: &Draft, label: &str, hint: &str) ->
     if s.preview {
         return (None, editor::sheet(s, t, format!("record-reader:{}", d.id), true, editor::preview(s, t, &d.body.text, Path::new("_"))));
     }
-    let field = unwrapped(s, text_input(&d.body, t.body).key("record-body").label(label.to_string()).color(t.ink))
+    let field = unwrapped(s, text_input(&d.body, t.read).key("record-body").label(label.to_string()).color(t.ink))
         .placeholder(hint.to_string(), t.ink_muted)
         .w_full().caret(t.accent_hi, t.focus.alpha(0.45))
         .on_edit(move |s: &mut State| draft_field(s, kind, 1))
@@ -285,12 +362,14 @@ fn block(s: &State, t: &Theme, d: &Draft) -> El {
         .children((!tight(s, t, kind)).then(|| row().shrink().min_w(0.0).gap(8.0).items_center().child(text("/").font(t.body).color(t.ink_muted))
             .child(el().shrink().min_w(0.0).child(text(d.title.text.clone()).font(t.strong).color(t.ink).truncate()))));
     let history = icon_button(t, "record-history", "Version history", icons::art(icons::HISTORY, 2.0, t.ink), true).on_press(|s: &mut State| s.ask_history());
-    let status = saved_block.map(|x| x.status.as_str()).unwrap_or("draft");
-    let word = store::BLOCK_STATUSES.iter().find(|(v, _)| *v == status).map_or("Draft", |(_, n)| n);
+    let status = saved_block.map(|x| x.status.as_str()).unwrap_or("none");
+    let word = store::block_status(status);
     let color = match status {
-        "final" => t.paper_good,
+        "in_progress" => if t.dark_paper { t.info } else { t.tags[4] },
+        "draft" => t.paper_violet,
         "review" => t.paper_warn,
-        _ => t.ink_muted,
+        "finished" => t.paper_good,
+        _ => t.edge,
     };
     let names = row().w_full().px(22.0).pt(14.0).gap(12.0).items_center()
         .child(el().grow(1.0).min_w(0.0).child(title(t, kind, d)))

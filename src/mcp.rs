@@ -819,7 +819,7 @@ mod tests {
         assert!(!failed && text.contains("Project: project") && text.contains("Design blocks: 1") && !text.contains("Lenses"), "{text}");
 
         let (text, _) = call(&server, "list_records", json!({ "kind": "block" }));
-        assert_eq!(text, format!("{block} | Night watch | draft | v3\n"));
+        assert_eq!(text, format!("{block} | Night watch | none | v3\n"));
         let (text, _) = call(&server, "list_records", json!({ "kind": "document" }));
         assert_eq!(text, format!("{doc} | Game | 1 sections | stale\n"));
         assert!(call(&server, "list_records", json!({ "kind": "review" })).1, "lens reviews are gone");

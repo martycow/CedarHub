@@ -669,6 +669,13 @@ impl GamePage {
     }
 }
 
+/// What a typeface is picked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontUse {
+    Window,
+    Text,
+}
+
 /// The sections of the settings dialog, one shown at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -1370,6 +1377,17 @@ pub struct State {
     pub tag_picking: bool,
     /// The focus is in the category field of a block or among the categories offered next to it.
     pub category_picking: bool,
+    /// What was set for the categories of blocks, and the category whose menu is open (its name
+    /// in lower case).
+    pub categories: Vec<crate::store::Category>,
+    pub group_menu: Option<String>,
+    /// Settings: which typeface is being picked, what narrows the list, and the installed ones
+    /// once they are read (`font_lister` finds them; tests put a stand-in there).
+    pub font_pick: Option<FontUse>,
+    pub font_find: TextEdit,
+    pub faces: Option<Vec<crate::fonts::Face>>,
+    pub font_lister: fn() -> Vec<crate::fonts::Face>,
+    faces_reply: Latest<Vec<crate::fonts::Face>>,
     /// The tag editor: the tag being renamed (whether it is a file tag, its name) with the
     /// field of the new name, and the tag whose Delete was pressed once.
     pub tag_rename: Option<(bool, String)>,
@@ -1730,6 +1748,13 @@ impl State {
             picture_tags: HashMap::new(),
             tag_picking: false,
             category_picking: false,
+            categories: Vec::new(),
+            group_menu: None,
+            font_pick: None,
+            font_find: TextEdit::new(""),
+            faces: None,
+            font_lister: crate::fonts::installed,
+            faces_reply: Latest::default(),
             tag_rename: None,
             tag_rename_edit: TextEdit::new(""),
             tag_doomed: None,
@@ -2905,6 +2930,40 @@ impl State {
         self.persist_settings();
     }
 
+    /// The typeface picked for `what`; empty for Inter.
+    pub fn font(&self, what: FontUse) -> &str {
+        match what {
+            FontUse::Window => &self.settings.font_ui,
+            FontUse::Text => &self.settings.font_text,
+        }
+    }
+
+    /// Settings: opens the list of typefaces for `what`, or closes it. The installed ones are
+    /// read the first time, off the UI thread.
+    pub fn pick_font(&mut self, what: FontUse) {
+        self.font_pick = if self.font_pick == Some(what) { None } else { Some(what) };
+        self.font_find = TextEdit::new("");
+        if self.font_pick.is_some() && self.faces.is_none() && !self.faces_reply.is_pending() {
+            let lister = self.font_lister;
+            self.faces_reply.request((), move |()| lister());
+        }
+    }
+
+    /// Settings: takes the typeface `name` (empty for Inter) for `what`, at once.
+    pub fn set_font(&mut self, what: FontUse, name: &str, tx: &mut Tx) {
+        use crate::ui::theme::{FAMILY, READ_FAMILY};
+        let name = if name == READ_FAMILY || !crate::fonts::usable(name) { "" } else { name };
+        match what {
+            FontUse::Window => {
+                self.settings.font_ui = name.to_string();
+                // Tooltips and the like, which name no family, follow too.
+                tx.set_font_families(if name.is_empty() { READ_FAMILY } else { name }, FAMILY);
+            }
+            FontUse::Text => self.settings.font_text = name.to_string(),
+        }
+        self.persist_settings();
+    }
+
     /// Settings: picks the skin. The default one is stored as nothing.
     pub fn set_skin(&mut self, id: &str) {
         use crate::ui::theme::{CUSTOM, SKINS, parse_palette, skin};
@@ -3388,13 +3447,14 @@ impl State {
             }
         }
         // The list of blocks in the order picked.
+        self.categories = self.store.as_ref().and_then(|store| store.categories().ok()).unwrap_or_default();
         let (by, descending) = self.block_sort();
         let by_time = match (&self.store, by) {
             (Some(store), BlockSort::Created | BlockSort::Edited) => store.block_ids_by_time(by == BlockSort::Edited).unwrap_or_default(),
             (Some(store), BlockSort::Custom) => store.block_ids_by_position().unwrap_or_default(),
             _ => Vec::new(),
         };
-        crate::store::sort_blocks(&mut blocks, by, descending, &by_time);
+        crate::store::sort_blocks(&mut blocks, by, descending, &by_time, &self.categories);
         // Cards: the blocks of a card category, each with the pictures attached to it.
         let mut cards = Vec::new();
         self.block_pictures.clear();
@@ -4663,7 +4723,7 @@ impl State {
                 names.push(name.to_string());
             }
         }
-        names.sort_by_key(|n| n.to_lowercase());
+        names.sort_by_key(|n| self.category_rank(n));
         names.truncate(12);
         names
     }
@@ -4673,6 +4733,67 @@ impl State {
         if let Some(draft) = self.block_draft.as_mut() {
             draft.extra = TextEdit::new(name);
         }
+    }
+
+    /// Where a category stands among the others, for sorting.
+    pub fn category_rank(&self, name: &str) -> (i64, String) {
+        crate::store::category_rank(&self.categories, name)
+    }
+
+    /// What was set for the category `key` (in lower case).
+    pub fn category_look(&self, key: &str) -> crate::store::Category {
+        self.categories.iter().find(|c| c.name == key).cloned().unwrap_or_default()
+    }
+
+    /// The categories of the list of blocks, in lower case, from the first to the last shown.
+    pub fn category_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for block in &self.blocks {
+            let key = block.category.trim().to_lowercase();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Puts the category `key` right before `target` in the list of blocks, or right after it.
+    /// Written at once, for this project.
+    pub fn move_category(&mut self, key: &str, target: &str, after: bool) {
+        let mut keys = self.category_keys();
+        if key == target || !matches!(self.block_sort().0, BlockSort::Category | BlockSort::Custom) || !keys.iter().any(|k| k == key) {
+            return;
+        }
+        keys.retain(|k| k != key);
+        let Some(at) = keys.iter().position(|k| k == target) else { return };
+        keys.insert(if after { at + 1 } else { at }, key.to_string());
+        // A list turned around shows the last category first.
+        if self.block_sort().1 {
+            keys.reverse();
+        }
+        self.db(|store| store.set_category_order(&keys));
+        self.reload_records();
+    }
+
+    /// Moves a category by `by` places up or down, as far as the list goes.
+    pub fn step_category(&mut self, key: &str, by: i32) {
+        let keys = self.category_keys();
+        let Some(at) = keys.iter().position(|k| k == key) else { return };
+        let to = (at as i32).saturating_add(by).clamp(0, keys.len() as i32 - 1) as usize;
+        self.move_category(key, &keys[to], to > at);
+    }
+
+    /// Sets how much a category matters and its colour (0 for none).
+    pub fn set_category_look(&mut self, key: &str, level: i64, color: i64) {
+        self.db(|store| store.set_category_look(key, level, color));
+        self.reload_records();
+    }
+
+    /// Opens the menu of a category, or closes it.
+    pub fn toggle_group_menu(&mut self, key: &str) {
+        let open = self.menu.as_deref() == Some("block-group") && self.group_menu.as_deref() == Some(key);
+        self.group_menu = (!open).then(|| key.to_string());
+        self.menu = (!open).then(|| "block-group".to_string());
     }
 
     /// Whether the category `key` (in lower case) is folded in the list of blocks.
@@ -6749,6 +6870,7 @@ impl State {
         self.unity_call_reply.set_waker(waker.clone());
         self.busy_tick.set_waker(waker.clone());
         self.update_check.set_waker(waker.clone());
+        self.faces_reply.set_waker(waker.clone());
         self.game_tick.set_waker(waker.clone());
         self.update_install.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
@@ -6777,6 +6899,10 @@ impl State {
         // The pictures take turns only while the page is in sight.
         if self.game_shown() && self.game_page.as_ref().is_some_and(GamePage::turns) && !self.game_tick.is_pending() {
             self.game_tick.request((), |()| std::thread::sleep(std::time::Duration::from_secs(GamePage::TURN_SECONDS)));
+        }
+        if let Some(faces) = self.faces_reply.take() {
+            self.faces = Some(faces);
+            changed = true;
         }
         if let Some(found) = self.update_check.take() {
             self.update = match found {
@@ -6965,6 +7091,7 @@ impl State {
         self.commit_ai_fields();
         self.key_edit = TextEdit::new("").secure();
         self.settings_open = false;
+        self.font_pick = None;
     }
 
     /// Fills the AI fields of the settings dialog for the chosen provider and looks up its key.
@@ -7446,7 +7573,7 @@ impl State {
             all.push(Source::Game);
         }
         let mut blocks: Vec<&Block> = self.blocks.iter().filter(|b| !b.body_md.trim().is_empty()).collect();
-        blocks.sort_by_key(|b| (b.category.to_lowercase(), b.title.to_lowercase()));
+        blocks.sort_by_key(|b| (self.category_rank(&b.category), b.title.to_lowercase()));
         all.extend(blocks.iter().map(|b| Source::Item(Ref::Record(Kind::Block, b.id.clone()))));
         all.extend(self.documents.iter().filter(|d| d.sections > 0).map(|d| Source::Item(Ref::Document(d.id.clone()))));
         all.extend(self.tasks.iter().filter(|t| t.status != "done" && !t.notes_md.trim().is_empty()).map(|t| Source::Item(Ref::Record(Kind::Task, t.id.clone()))));

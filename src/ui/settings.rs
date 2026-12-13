@@ -1,16 +1,16 @@
 //! Settings: six sections, one in view at a time, each setting a line with its name and what
 //! it does at the left and its control at the right.
 
-use rune::{Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input};
 use rune_kit::ScrollBar;
 
 use super::dialog::{pick, scrim, well, words};
 use super::kit::*;
 use super::sprites::sprite;
-use super::theme::{CUSTOM, Cut, NAMES, SKINS, Theme, issues, parse_palette, valid_hex};
+use super::theme::{CUSTOM, Cut, FAMILY, NAMES, READ_FAMILY, SKINS, Theme, issues, parse_palette, valid_hex};
 use super::view::{bars, busy};
 use crate::ai::{KeyState, Provider};
-use crate::app::{Busy, MediaKey, ModelsState, SettingsPage, State, UpdateState};
+use crate::app::{Busy, FontUse, MediaKey, ModelsState, SettingsPage, State, UpdateState};
 use crate::settings::{H1_STEPS, H2_STEPS, Limits, SIZE_STEP, Smoothing, TREE_WIDTH};
 
 fn glyph(page: SettingsPage) -> &'static str {
@@ -101,8 +101,57 @@ fn stepper(t: &Theme, id: &str, label: &str, steps: u16, limits: Limits, level: 
         .child(side(format!("{id}-inc"), "+", format!("Larger {label}"), steps < limits.max, 1))
 }
 
+/// The typefaces shown at most; typing narrows the list to the rest.
+const FACES_SHOWN: usize = 60;
+
+/// A typeface: the one in use with a sample, and, while it is picked, the list to pick from:
+/// the two of CedarHub first, then those installed on this computer, each in its own letters.
+fn font_setting(s: &State, t: &Theme, what: FontUse, name: &str, about: &str) -> El {
+    let id = match what { FontUse::Window => "ui", FontUse::Text => "text" };
+    let open = s.font_pick == Some(what);
+    let now = if s.font(what).is_empty() { READ_FAMILY } else { s.font(what) };
+    let used = match what { FontUse::Window => t.body, FontUse::Text => t.read };
+    let mut out = col().w_full().gap(10.0)
+        .child(row().w_full().gap(12.0).items_center()
+            .child(button(t, &format!("font:{id}"), if open { "Close the list" } else { "Change..." }, false, false).label(format!("{name}: {now}")).expanded(open).on_press(move |s: &mut State| s.pick_font(what)))
+            .child(text(now.to_string()).key(format!("font-now:{id}")).font(t.strong).color(t.text))
+            .children((now != READ_FAMILY).then(|| small_button(t, format!("font-reset:{id}"), "Reset", "Back to Inter").on_press_tx(move |s: &mut State, tx| s.set_font(what, "", tx)))))
+        .child(text("The lamp burns oil until 06:45. Лампа горит до рассвета: ёж, щука, фонарь.").font(used).color(t.muted).w_full().wrap_anywhere());
+    if !open {
+        return setting(t, name, about, out);
+    }
+    let find = text_input(&s.font_find, t.body).key("font-find").label("Find a font").color(t.ink).placeholder("Find a font...", t.ink_muted)
+        .single_line().w_full().caret(t.accent_hi, t.focus.alpha(0.45)).on_edit(|s: &mut State| &mut s.font_find).autofocus();
+    let words = s.font_find.text.trim().to_lowercase();
+    let own = [(READ_FAMILY, true, "comes with CedarHub"), (FAMILY, true, "comes with CedarHub, pixels")];
+    let installed = s.faces.iter().flatten().filter(|f| own.iter().all(|(name, ..)| *name != f.name)).map(|f| (f.name.as_str(), f.cyrillic, ""));
+    let found: Vec<(&str, bool, &str)> = own.into_iter().chain(installed).filter(|(name, ..)| words.split_whitespace().all(|w| name.to_lowercase().contains(w))).collect();
+    let mut list = col().key("font-list").role("listbox").label(name.to_string()).focus_group().w_full().padding(4.0).gap(1.0);
+    for (face, cyrillic, note) in found.iter().take(FACES_SHOWN) {
+        let (on, pick) = (*face == now, face.to_string());
+        let own_letters = rune::TextStyle { family: rune::Family::Named(crate::fonts::lasting(face)), ..t.body };
+        list = list.child(row().key(format!("font-pick:{face}")).role("option").label(face.to_string()).checked(on).focusable(true)
+            .w_full().h(34.0).px(10.0).gap(10.0).items_center().fill(if on { t.selected } else { t.bar }).hover_fill(t.selected).focus_ring(2.0, -2.0, t.focus)
+            .child(el().size(10.0, 10.0).center().children(on.then(|| el().size(8.0, 8.0).fill(t.accent))))
+            .child(el().grow(1.0).min_w(0.0).child(text(face.to_string()).font(own_letters).color(t.text).truncate()))
+            .child(text(if *cyrillic { note.to_string() } else { "no Cyrillic".to_string() }).font(t.small).color(if *cyrillic { t.muted } else { t.warn }))
+            .on_press_tx(move |s: &mut State, tx| s.set_font(what, &pick, tx)));
+    }
+    let said = match &s.faces {
+        None => "Reading the fonts of this computer...".to_string(),
+        Some(_) if found.is_empty() => "No font goes by that.".to_string(),
+        Some(_) if found.len() > FACES_SHOWN => format!("{} more: type a part of the name.", found.len() - FACES_SHOWN),
+        Some(_) => "A font without Cyrillic shows Russian letters in Inter.".to_string(),
+    };
+    out = out.child(in_box(t, find).w_full())
+        .child(col().key("font-scroll").w_full().h(260.0).cut(t.bar, t.line_dim).scroll(ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
+        .child(text(said).key("font-said").font(t.small).color(t.muted).w_full().wrap_anywhere());
+    setting(t, name, about, out)
+}
+
 fn editor(s: &State, t: &Theme) -> El {
     col().w_full()
+        .child(font_setting(s, t, FontUse::Text, "Font of the text", "What is written in the editor and read in its preview. Titles, code and tables keep the pixel font."))
         .child(setting(t, "Text wrap", "Off lets long lines run on, and the editor scrolls sideways.",
             row().child(switch(t, "wrap", "Text wrap", s.settings.text_wrap).on_press(|s: &mut State| s.toggle_wrap()))))
         .child(setting(t, "Heading 1 size", "Lines that start with #.", stepper(t, "h1", "Heading 1 size", s.settings.h1_steps, H1_STEPS, 1)))
@@ -146,7 +195,8 @@ fn appearance(s: &State, t: &Theme) -> El {
     if custom && s.palette_edits.len() == 22 {
         out = out.child(el().w_full().pb(14.0).child(palette(s, t)));
     }
-    out.child(setting(t, "Font smoothing", "How the edges of letters are drawn. Off keeps the pixel letters sharp.", row().child(modes)))
+    out.child(font_setting(s, t, FontUse::Window, "Font of the window", "Labels, lists, buttons and dialogs. Titles, code and numbers keep the pixel font."))
+        .child(setting(t, "Font smoothing", "How the edges of letters are drawn. Off keeps the pixel letters sharp.", row().child(modes)))
         .child(setting(t, "List width", "Drag the grip beside a list to change it.",
             text(format!("{} pt ({} to {})", s.settings.tree_width, TREE_WIDTH.min, TREE_WIDTH.max)).font(t.body).color(t.text)))
 }

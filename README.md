@@ -22,7 +22,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. 3D models are shown turning, as views that Blender renders once, and open in a viewer with their textures. The main colours of a picture can be kept as a block or made into your own skin.
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks, and a timeline of due dates with milestones. A commit of the game that names `#12` shows in task 12.
 - **Dev log.** What happened on each day, week or month: tasks done and made, commits, generated files, and a note of your own. The commits of the project stand in a list of their own, and the ones you tick become a dev log, as a plain list or written by AI. A project without git can be made a repository.
-- **Blocks and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, and each category has a page of its own. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
+- **Blocks and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, the important ones marked, and each category has a page of its own. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
 - **Milestones and focus.** A milestone shows what it is for, how far it has come and what is in its way. The focus screen shows one task and a timer, and the day's result goes into the dev log.
 - **Dialogues.** Trees of lines and answers with conditions, drawn as a graph, played inside CedarHub and exported as JSON with a C# script that walks through them in Unity.
 - **Data tables.** Items, enemies, quests and balance in typed columns, exported as ScriptableObject classes and one asset per row.
@@ -65,7 +65,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (345 pass, 8 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (348 pass, 8 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |
