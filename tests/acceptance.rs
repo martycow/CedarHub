@@ -1772,6 +1772,9 @@ fn the_ai_chat_hides_sends_only_on_send_and_changes_nothing() {
     f.click("chat-toggle");
     assert!(f.rt.find("chat").is_some() && f.rt.find("chat-destination").is_some());
     assert!(Settings::load(&f.tmp.path().join("config/settings.toml")).chat_open);
+    // Without a look in the project only the message goes; the choice is kept.
+    f.click("chat-context");
+    assert!(!Settings::load(&f.tmp.path().join("config/settings.toml")).chat_context);
 
     f.click("chat-input");
     f.enter("How long is the night?");
@@ -7030,4 +7033,94 @@ fn a_resource_is_given_a_picture_of_the_project() {
         assert_eq!(f.rt.state.block_picture(&id).map(|p| p.as_path()), Some(Path::new(name)));
     }
     assert!(f.root().join("art/a dock.png").is_file(), "the file stays");
+}
+
+#[test]
+fn the_chat_knows_the_project_and_shows_what_it_was_told() {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn fake(ask: &Ask, _: &Credentials) -> Result<String, String> {
+        let mut seen = SEEN.lock().unwrap();
+        seen.push(ask.text.clone());
+        Ok(format!("reply {}", seen.len()))
+    }
+    let last = || SEEN.lock().unwrap().last().cloned().unwrap_or_default();
+    let mut f = fixture();
+    f.rt.state.ai_runner = fake;
+    f.rt.state.keys = Credentials::memory();
+    fs::write(f.root().join("notes/harbour-book.md"), "# Book\n\nThe storm of 1931 broke the pier.\n").unwrap();
+    fs::write(f.root().join("notes/Lamp.cs"), "class Lamp { float oil = 3; }\n").unwrap();
+    f.click("tab:Blocks");
+    let write = |f: &mut Fixture, title: &str, body: &str| {
+        let id = f.add(title);
+        f.click("record-body");
+        f.enter(body);
+        f.cmd('s');
+        id
+    };
+    let tower = write(&mut f, "Relay tower", "Sixty steps and a red door.");
+    let russell = write(&mut f, "Russell", "Aliases: Рассел\n\nGrey beard, afraid of gulls. Lives in the [[Relay tower]].");
+    let block = |id: &str| cedarhub::context::At::Item(cedarhub::find::Ref::Record(Kind::Block, id.to_string()));
+    f.click("chat-toggle");
+
+    // The name brings the block and what it links to, in sight before anything is sent.
+    f.click("chat-input");
+    f.enter("Чего боится Рассел?");
+    let titles = |list: &[cedarhub::context::Source]| list.iter().filter(|s| !s.off).map(|s| s.title.clone()).collect::<Vec<_>>();
+    assert!(last().is_empty() && f.rt.find("chat-sources:typed").is_some());
+    assert_eq!(titles(&f.rt.state.chat_context.found), ["Russell", "Relay tower", "What the project has"]);
+    f.click("chat-send");
+    f.settle("the reply", |s| !s.chat_waiting);
+    let sent = last();
+    assert!(sent.contains("### Russell (design block)") && sent.contains("afraid of gulls") && sent.contains("red door") && sent.contains("Design blocks, No category:"));
+    assert!(sent.ends_with("The designer's message now:\n\nЧего боится Рассел?\n") && !sent.contains("storm of 1931"));
+    assert_eq!(titles(&f.rt.state.chat[1].sources), ["Russell", "Relay tower", "What the project has"]);
+
+    // A source switched off under the answer: the same question can be asked without it.
+    assert!(f.rt.find("chat-again").is_none());
+    f.click("chat-source:1:1");
+    assert_eq!(f.rt.state.chat_context.off, [block(&tower)]);
+    f.click("chat-again");
+    f.settle("the second reply", |s| !s.chat_waiting);
+    assert!(last().contains("afraid of gulls") && !last().contains("red door") && !last().contains("Earlier in this chat"));
+    assert!(f.rt.state.chat.len() == 2 && f.rt.state.chat[1].text == "reply 2" && f.rt.find("chat-again").is_none());
+
+    // A question without a name is about the one named before; words find a file.
+    f.click("chat-input");
+    f.enter("Was he there in the storm?");
+    assert_eq!(titles(&f.rt.state.chat_context.found), ["Russell", "harbour-book", "What the project has"]);
+    f.click("chat-source:typed:0");
+    assert!(f.rt.state.chat_context.off.contains(&block(&russell)) && !titles(&f.rt.state.chat_context.found).contains(&"Russell".to_string()));
+    f.click("chat-send");
+    f.settle("the third reply", |s| !s.chat_waiting);
+    assert!(last().contains("1931") && !last().contains("### Russell"));
+
+    // @ offers names; the pick is put in, and goes though it was switched off.
+    f.click("chat-input");
+    f.enter("Tell me of @Rus");
+    assert_eq!(f.rt.state.chat_picks()[0].1, "Russell");
+    f.key(Key::Enter);
+    assert_eq!(f.rt.state.chat_edit.text, "Tell me of @Russell ");
+    assert!(f.rt.find("chat-picks").is_none());
+    f.enter("and @Lamp.cs");
+    f.key(Key::Escape);
+    assert!(f.rt.find("chat-picks").is_none() && f.rt.state.settings.chat_open);
+    f.click("chat-send");
+    f.settle("the fourth reply", |s| !s.chat_waiting);
+    assert!(last().contains("### Russell (design block)") && last().contains("### Lamp.cs (file)\nclass Lamp"));
+
+    // A source opens in its section; Clear forgets what was switched off.
+    let at = f.rt.state.chat.len() - 1;
+    f.click("tab:Tasks");
+    f.click(&format!("chat-source-open:{at}:0"));
+    assert!(f.rt.state.tab == Tab::Blocks && f.rt.state.block_draft.as_ref().unwrap().id == russell);
+    f.click("chat-clear");
+    assert!(f.rt.state.chat_context.off.is_empty());
+    // A hidden file is not given, whatever is asked.
+    fs::write(f.root().join(".env"), "SECRET=1").unwrap();
+    f.click("chat-input");
+    f.enter("What is in @.env and env?");
+    f.click("chat-send");
+    f.settle("the fifth reply", |s| !s.chat_waiting);
+    assert!(!last().contains("SECRET"));
+    assert_eq!(f.error(), None);
 }

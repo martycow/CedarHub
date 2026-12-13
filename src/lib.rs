@@ -11,6 +11,8 @@ pub mod audio;
 pub mod bench;
 pub mod blender;
 pub mod board;
+pub mod chat;
+pub mod context;
 pub mod craft;
 pub mod dialogue;
 pub mod document;
@@ -220,6 +222,32 @@ fn records_scene(s: &mut State, tab: app::Tab) {
     }
 }
 
+/// The chat after an answer about a character, with the next message typed. Nothing is sent.
+fn chat_scene(s: &mut State, typed: &str) {
+    records_scene(s, app::Tab::Blocks);
+    if !s.blocks.iter().any(|b| b.title == "Russell")
+        && let Some(id) = s.create_record(store::Kind::Block, "Russell")
+    {
+        s.open_record(store::Kind::Block, &id);
+        if let Some(draft) = s.block_draft.as_mut() {
+            draft.extra = rune::TextEdit::new("Character");
+            draft.body = rune::TextEdit::new("Aliases: the keeper\n\nSixty, grey beard. Keeps the lamp of the tower and never runs out of [[Lamp oil]].\n");
+        }
+        s.save_record(store::Kind::Block);
+    }
+    s.settings.chat_open = true;
+    s.chat_edit = rune::TextEdit::new("How old is Russell?");
+    s.chat_look();
+    let sources = s.chat_context.found.clone();
+    s.chat = vec![
+        app::ChatTurn { user: true, text: s.chat_edit.text.clone(), ..Default::default() },
+        app::ChatTurn { user: false, text: "**Sixty**, by the block *Russell*. He has a grey beard and keeps the lamp of the tower.".to_string(), note: "Hermes".to_string(), sources, ..Default::default() },
+    ];
+    s.chat_edit = rune::TextEdit::new(typed);
+    s.chat_edit.set_caret(typed.len());
+    s.chat_look();
+}
+
 /// A world map of ways, land and marks with the resources they name.
 fn elements_scene(s: &mut State) {
     use board::Tool;
@@ -425,15 +453,8 @@ pub fn build() -> App<State> {
                 }
                 s.set_tab(app::Tab::Inbox);
             }),
-            ("chat", |s| {
-                records_scene(s, app::Tab::Blocks);
-                s.settings.chat_open = true;
-                s.chat = vec![
-                    app::ChatTurn { user: true, text: "How long should the night watch last?".to_string(), note: "with block \"Relay tower controls\"".to_string() },
-                    app::ChatTurn { user: false, text: "Long enough for two refills: about eight minutes of play. Shorter and the lamp never matters; longer and the walk to the tower gets dull.".to_string(), note: "Hermes".to_string() },
-                ];
-                s.chat_edit = rune::TextEdit::new("And in winter?");
-            }),
+            ("chat", |s| chat_scene(s, "And what does he do with @Night watch in winter?")),
+            ("chat-at", |s| chat_scene(s, "Where does he keep the @re")),
             ("model", |s| {
                 scene(s, false, false, false);
                 if let Some(file) = s.rows.iter().find(|r| !r.is_dir && model::is_model(&r.name)).map(|r| r.rel.clone()) {

@@ -91,6 +91,8 @@ pub struct Settings {
     pub ai_models: [String; 4],
     /// The AI chat panel is shown.
     pub chat_open: bool,
+    /// The chat looks in the project for what a message is about.
+    pub chat_context: bool,
     /// Mermaid diagrams are drawn beside the text they come from.
     pub diagrams: bool,
     /// The project tree leaves out files CedarHub cannot show, and folders that hold only such.
@@ -172,6 +174,7 @@ impl Default for Settings {
             ai_provider: Provider::default(),
             ai_models: Default::default(),
             chat_open: false,
+            chat_context: true,
             diagrams: true,
             hide_unsupported: false,
             blender_mcp: crate::blender::MCP_COMMAND.to_string(),
@@ -268,6 +271,7 @@ impl Settings {
                 "tree_width" => s.tree_width = value.parse::<f32>().ok().filter(|w| w.is_finite()).map_or(TREE_WIDTH.default, |w| TREE_WIDTH.clamp(w.round() as i32)),
                 "ai_provider" => s.ai_provider = Provider::parse(&value).unwrap_or_default(),
                 "ai_chat" => s.chat_open = value == "on",
+                "chat_context" => s.chat_context = value != "off",
                 "diagrams" => s.diagrams = value != "off",
                 "hide_unsupported" => s.hide_unsupported = value == "on",
                 "blender_mcp" if !value.trim().is_empty() => s.blender_mcp = value.trim().to_string(),
@@ -335,7 +339,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -439,6 +443,9 @@ impl Settings {
         }
         if !self.diagrams {
             lines.push("diagrams = \"off\"".to_string());
+        }
+        if !self.chat_context {
+            lines.push("chat_context = \"off\"".to_string());
         }
         if self.chat_open {
             lines.push("ai_chat = \"on\"".to_string());

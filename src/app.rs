@@ -760,13 +760,17 @@ pub const SHOT: f32 = 330.0;
 pub struct CardDrag(pub String);
 
 /// One turn of the AI chat panel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatTurn {
     /// The designer's turn; otherwise the reply.
     pub user: bool,
     pub text: String,
-    /// What went along with the message, or who replied.
+    /// What was attached to the message, or who replied.
     pub note: String,
+    /// The text that was attached, with its name, for asking again.
+    pub attached: Option<(String, String)>,
+    /// For a reply: what of the project went along with the question.
+    pub sources: Vec<crate::context::Source>,
 }
 
 /// A command of the palette that is not "go to this thing".
@@ -1445,7 +1449,8 @@ pub struct State {
     pub chat_attach: bool,
     pub chat_waiting: bool,
     pub chat_error: Option<String>,
-    chat_reply: Latest<Result<String, String>>,
+    pub chat_context: crate::chat::Context,
+    pub(crate) chat_reply: Latest<Result<String, String>>,
     pub settings_open: bool,
     /// The section shown; it stays from one opening to the next.
     pub settings_page: SettingsPage,
@@ -1775,6 +1780,7 @@ impl State {
             chat_attach: false,
             chat_waiting: false,
             chat_error: None,
+            chat_context: Default::default(),
             chat_reply: Latest::default(),
             settings_open: false,
             settings_page: SettingsPage::default(),
@@ -2005,6 +2011,7 @@ impl State {
                 }
                 self.reload_records();
                 self.refresh_links();
+                self.chat_forget_project();
                 // The screens that read the project when they open read the new one now.
                 self.set_tab(self.tab);
             }
@@ -3438,6 +3445,7 @@ impl State {
         }
         self.exports = exports;
         (self.documents, self.sections) = (documents, sections);
+        self.chat_stale();
         let assembled = self.open_document().map(|d| document::assemble(&d.title, &self.sections)).unwrap_or_default();
         if self.assembled.text != assembled {
             self.assembled = TextEdit::new(&assembled);
@@ -6085,6 +6093,7 @@ impl State {
             }
         }
         self.wiki = wiki;
+        self.chat_stale();
     }
 
     /// What a `[[name]]` link means: a block, a task or a design document by its title, else
@@ -6898,18 +6907,7 @@ impl State {
             }
             changed = true;
         }
-        if let Some(reply) = self.chat_reply.take() {
-            if std::mem::take(&mut self.chat_waiting) {
-                match reply {
-                    Ok(text) => {
-                        let provider = self.settings.ai_provider;
-                        self.chat.push(ChatTurn { user: false, text: text.trim().to_string(), note: provider.label().to_string() });
-                    }
-                    Err(e) => self.chat_error = Some(e),
-                }
-            }
-            changed = true;
-        }
+        changed |= self.chat_poll();
         changed
     }
 
@@ -6940,55 +6938,6 @@ impl State {
     pub fn toggle_chat(&mut self) {
         self.settings.chat_open = !self.settings.chat_open;
         self.persist_settings();
-    }
-
-    /// What "Attach" would send along: the name and the text of what is open on this screen.
-    pub fn chat_attachment(&self) -> Option<(String, String)> {
-        let draft = |d: &Draft, what: &str| (format!("{what} \"{}\"", d.title.text.trim()), format!("# {}\n\n{}\n", d.title.text.trim(), d.body.text.trim()));
-        let found = match self.tab {
-            Tab::Files => self.doc.as_ref().map(|d| (format!("file {}", d.rel.display()), d.edit.text.clone())),
-            Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
-            Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
-            Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Resources | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
-        };
-        found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
-    }
-
-    /// Chat: sends the typed message. Send is the confirmation here: the panel shows where the
-    /// text goes and what goes along before it is pressed.
-    pub fn chat_send(&mut self) {
-        let message = self.chat_edit.text.trim().to_string();
-        if message.is_empty() || self.chat_waiting {
-            return;
-        }
-        let attached = if self.chat_attach { self.chat_attachment() } else { None };
-        let turns: Vec<(bool, String)> = self.chat.iter().map(|t| (t.user, t.text.clone())).collect();
-        let text = ai::chat_text(&turns, attached.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &message);
-        let provider = self.settings.ai_provider;
-        let with: Vec<String> = attached.into_iter().map(|(name, _)| name).collect();
-        let ask = Ask { provider, model: self.settings.ai_models[provider.index()].clone(), mode: Mode::Chat, text, images: Vec::new() };
-        self.chat.push(ChatTurn { user: true, text: message, note: if with.is_empty() { String::new() } else { format!("with {}", with.join(", ")) } });
-        self.chat_edit = TextEdit::new("");
-        self.chat_error = None;
-        self.chat_waiting = true;
-        // The item goes along once; the next message needs the box ticked again.
-        self.chat_attach = false;
-        let runner = self.ai_runner;
-        self.chat_reply.request((ask, self.keys.clone()), move |(ask, keys)| runner(&ask, &keys));
-    }
-
-    /// Chat: stops waiting; a reply on its way is dropped.
-    pub fn chat_cancel(&mut self) {
-        self.chat_reply.cancel();
-        self.chat_waiting = false;
-    }
-
-    /// Chat: forgets the turns. They are kept nowhere else.
-    pub fn chat_clear(&mut self) {
-        self.chat_cancel();
-        self.chat.clear();
-        self.chat_error = None;
     }
 
     pub fn open_settings(&mut self) {

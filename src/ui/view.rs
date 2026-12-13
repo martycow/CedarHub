@@ -753,6 +753,17 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.focus_hide();
         return true;
     }
+    // The names offered for an `@` in the chat: arrows, then Return or Tab.
+    if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift && tx.focused().is_some_and(|key| key.ends_with("chat-input")) && !s.chat_picks().is_empty() {
+        match ev.key {
+            Key::Down => s.chat_pick_step(1),
+            Key::Up => s.chat_pick_step(-1),
+            Key::Enter | Key::Tab => s.chat_take(s.chat_context.pick),
+            Key::Escape => s.chat_shut_picks(),
+            _ => return false,
+        }
+        return true;
+    }
     // In a cell of a data table: Tab and the arrows go to the next cell, Esc leaves it.
     if s.tab == Tab::Data && s.sheets.typing && tx.focused().is_some_and(|key| key.ends_with("cell-edit")) && !ev.mods.cmd {
         match ev.key {

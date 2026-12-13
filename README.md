@@ -33,7 +33,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **World Maps.** Places of the game (each one a design block) joined by paths on the same canvas, with roads, sidewalks, forest trails and bridges drawn by hand, woodland, waterfalls, save points, resources and NPCs: start, shop, danger and other marks, paths with names that lead one way, are locked or secret, a picture as the ground, and a line that names the places no way leads to.
 - **Resources.** What the player finds and spends, each made once and put on any map, with a list of where it is used.
 - **AI Concepts.** AI pictures (OpenAI Images, Leonardo), sounds and music (ElevenLabs) and 3D models (Blender MCP), for concepts and prototypes, not for the final game. A result is shown first and becomes a file only when you save it. A picture can be made from what the project says: tick blocks, design documents or the game's description, add reference pictures, and AI writes the prompt. A saved picture can be varied ("like this one, but..."), and the variation names its source.
-- **AI.** OpenAI, Claude, Claude Code or a local model that Hermes Agent runs (Qwen4 35B-A3B, for one). Every request is shown and confirmed before it is sent, and every reply is reviewed before it changes anything. It can check a design document for contradictions, and turn an idea you dictate or type into task proposals.
+- **AI.** OpenAI, Claude, Claude Code or a local model that Hermes Agent runs (Qwen4 35B-A3B, for one). Every request is shown and confirmed before it is sent, and every reply is reviewed before it changes anything. The chat knows the project: it is told what the texts say about the things a message names or asks about, and shows those sources. AI can check a design document for contradictions, and turn an idea you dictate or type into task proposals.
 - **MCP server.** An AI client can read the project and, when you allow it, leave proposals that wait in the Inbox for Apply or Reject.
 - **Unity and Blender.** A read-only overview of the Unity project, export of files, tables, texts and dialogues into it, import of a model into the running Blender, each on a confirmed press.
 
@@ -65,7 +65,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (334 pass, 7 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (339 pass, 8 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |

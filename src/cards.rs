@@ -110,7 +110,7 @@ impl Card {
 }
 
 /// Whether `word` is `name`, or `name` (of four letters or more) with an ending of up to three.
-fn same_word(word: &str, name: &str) -> bool {
+pub(crate) fn same_word(word: &str, name: &str) -> bool {
     if word == name {
         return true;
     }
