@@ -88,6 +88,7 @@ pub enum Tab {
     Inbox,
     /// Numbers about the tracker, the design texts and the project's files. Read-only.
     Stats,
+    Tools,
     /// The gallery: pictures, sounds, videos and models by folder.
     Media,
     /// Everything that generates media with AI: pictures, 3D models, sounds, music. For
@@ -278,7 +279,7 @@ pub const TIMELINE_DAYS: i64 = 126;
 impl Tab {
     /// The sections in the order of the strip (user request 2026-12-12), the first one shown
     /// when the app starts.
-    pub const ALL: [Tab; 16] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media, Tab::Log, Tab::Stats, Tab::Generate];
+    pub const ALL: [Tab; 17] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media, Tab::Log, Tab::Stats, Tab::Tools, Tab::Generate];
 
     /// The name on the strip.
     pub fn label(self) -> &'static str {
@@ -298,6 +299,7 @@ impl Tab {
             Tab::Media => "Media",
             Tab::Log => "Log",
             Tab::Stats => "Stats",
+            Tab::Tools => "Tools",
             // What is made here is for concepts and prototypes, never the final game's assets.
             Tab::Generate => "AI Concepts",
         }
@@ -318,7 +320,7 @@ impl Tab {
 
     /// Sections with nothing to save: every change in them is written at once.
     pub fn immediate(self) -> bool {
-        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music)
+        matches!(self, Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools)
     }
 
     /// The kind of boards a section shows: moodboards (`mood`) or world maps (`map`).
@@ -333,7 +335,7 @@ impl Tab {
     /// The kind of record a section lists.
     pub fn kind(self) -> Option<Kind> {
         match self {
-            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music => None,
+            Tab::Overview | Tab::Files | Tab::Documents | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
             Tab::Tasks => Some(Kind::Task),
             Tab::Blocks => Some(Kind::Block),
         }
@@ -524,6 +526,9 @@ pub const PICTURE_PAGE: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {
+    /// Tools: picks a file to open, or names one to save into.
+    ToolFile,
+    ToolSave,
     /// The document is dirty and `Intent` waits for Save, Discard or Cancel.
     Unsaved(Intent),
     /// The file changed on disk since it was loaded; Save waits for Overwrite, Reload or Cancel.
@@ -817,6 +822,7 @@ pub const ACTS: [(Act, &str, &str); 22] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Go {
     Tab(Tab),
+    Tool(crate::bench::Tool),
     Act(Act),
     Ref(crate::find::Ref),
     /// The board narrowed to one tag of tasks.
@@ -1269,6 +1275,9 @@ pub struct State {
     pub talk: crate::dialogue::Desk,
     /// The Music section, and the sound and MIDI devices it uses.
     pub music: crate::studio::Desk,
+    pub bench: crate::bench::Bench,
+    /// The logs Unity writes outside the project.
+    pub unity_logs: fn() -> Vec<(String, PathBuf)>,
     pub rig: Box<dyn crate::audio::Rig>,
     pub picture_use: PictureUse,
     /// What the picture form takes from the project, kept while CedarHub runs, and the field
@@ -1297,6 +1306,10 @@ pub struct State {
     /// `[[...]]` link into the text instead of going there.
     pub palette_query: TextEdit,
     pub palette_at: usize,
+    /// The words `palette_at` belongs to: with others typed the mark is at the first line.
+    palette_for: String,
+    /// The text of the field in hand when [`State::typed`] looked last.
+    typed: String,
     pub palette_insert: bool,
     /// The picture picker: the project's pictures, newest first, what is typed to narrow
     /// them, and how many show.
@@ -1633,6 +1646,8 @@ impl State {
             texts: Default::default(),
             talk: Default::default(),
             music: Default::default(),
+            bench: Default::default(),
+            unity_logs: crate::tools::unity_logs,
             rig: Box::new(crate::audio::Silent),
             commits: Vec::new(),
             repo: None,
@@ -1647,6 +1662,8 @@ impl State {
             links_stale: true,
             palette_query: TextEdit::new(""),
             palette_at: 0,
+            palette_for: String::new(),
+            typed: String::new(),
             palette_insert: false,
             pictures: Vec::new(),
             picture_query: TextEdit::new(""),
@@ -1868,6 +1885,7 @@ impl State {
             Ok(root) => {
                 self.focus = None;
                 (self.sheets, self.texts, self.talk, self.music) = Default::default();
+                self.bench.leave();
                 self.settings.last_root = Some(root.path().to_path_buf());
                 self.settings.remember(root.path());
                 self.menu = None;
@@ -3452,6 +3470,7 @@ impl State {
             // The map shows what plays at a place.
             Tab::Music | Tab::Maps => self.refresh_music(),
             Tab::Dialogues => self.refresh_talk(),
+            Tab::Tools => self.set_tool(self.bench.tool),
             _ => {}
         }
         if tab == Tab::Tasks {
@@ -6105,6 +6124,11 @@ impl State {
                     out.push(Found { go: Go::Tab(tab), kind: "go", title: format!("Go to {title}"), line: String::new() });
                 }
             }
+            for tool in crate::bench::Tool::GROUPS.iter().flat_map(|(_, tools)| *tools) {
+                if find::in_title(&words, &format!("tool {} {}", tool.label(), tool.words())) {
+                    out.push(Found { go: Go::Tool(*tool), kind: "tool", title: tool.label().to_string(), line: String::new() });
+                }
+            }
         }
         if words.is_empty() {
             if self.palette_insert {
@@ -6154,11 +6178,27 @@ impl State {
         out
     }
 
+    /// The palette: the marked line.
+    pub fn palette_mark(&self) -> usize {
+        if self.palette_for == self.palette_query.text { self.palette_at } else { 0 }
+    }
+
+    /// Whether a field says something else than at the last look. A field's `on_edit` runs at
+    /// every frame and not only when something is typed, so what typing clears asks this first.
+    pub fn typed(&mut self, now: &str) -> bool {
+        let other = self.typed != now;
+        if other {
+            self.typed = now.to_string();
+        }
+        other
+    }
+
     /// The palette: moves the marked line up or down, going round at the ends.
     pub fn palette_step(&mut self, by: i32) {
         let count = self.palette_results().len() as i32;
         if count > 0 {
-            self.palette_at = (self.palette_at.min(count as usize - 1) as i32 + by).rem_euclid(count) as usize;
+            self.palette_at = (self.palette_mark().min(count as usize - 1) as i32 + by).rem_euclid(count) as usize;
+            self.palette_for = self.palette_query.text.clone();
         }
     }
 
@@ -6185,6 +6225,7 @@ impl State {
         }
         match found.go {
             Go::Tab(tab) => self.set_tab(tab),
+            Go::Tool(tool) => self.open_tool(tool),
             Go::Ref(to) => self.go(&to, tx),
             Go::TaskTag(tag) => {
                 self.set_tab(Tab::Tasks);
@@ -6508,6 +6549,7 @@ impl State {
         self.blender_reply.set_waker(waker.clone());
         self.preview_done.set_waker(waker.clone());
         self.git_status.set_waker(waker.clone());
+        self.bench.answer.set_waker(waker.clone());
         self.chat_reply.set_waker(waker.clone());
         self.models_reply.set_waker(waker.clone());
         self.unity_tools_reply.set_waker(waker.clone());
@@ -6524,7 +6566,7 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
-        let mut drawn = self.previews_sync();
+        let mut drawn = self.previews_sync() | self.bench_poll();
         if let Some(status) = self.git_status.take() {
             self.commit_desk.status = status.ok();
             drawn = true;
@@ -6729,7 +6771,7 @@ impl State {
             Tab::Tasks => self.task_draft.as_ref().map(|d| draft(d, "task")),
             Tab::Blocks => self.block_draft.as_ref().map(|d| draft(d, "block")),
             Tab::Documents => self.open_document().map(|d| (format!("document \"{}\"", d.title), self.assembled.text.clone())),
-            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music => None,
+            Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Dialogues | Tab::Data | Tab::Texts | Tab::Music | Tab::Tools => None,
         };
         found.filter(|(_, text)| !text.trim().is_empty() && text.len() as u64 <= ai::MAX_CONTEXT_BYTES)
     }

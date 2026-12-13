@@ -563,6 +563,7 @@ fn page_title(tab: Tab) -> &'static str {
         Tab::Documents => "GDD",
         Tab::Inbox => "Inbox",
         Tab::Stats => "Statistics",
+        Tab::Tools => "Tools",
         Tab::Log => "Dev log",
         Tab::Boards => "Boards",
         Tab::Maps => "World maps",
@@ -588,6 +589,7 @@ fn page_actions(s: &State, t: &Theme) -> Vec<El> {
         Tab::Music if s.root.is_some() => super::music::head(s, t),
         Tab::Inbox if s.root.is_some() => super::inbox::head(t),
         Tab::Log if s.root.is_some() => super::log::head(s, t),
+        Tab::Tools => super::tools::head(s, t),
         Tab::Stats if s.root.is_some() => super::stats::head(s, t),
         _ => Vec::new(),
     }
@@ -622,6 +624,7 @@ fn open_menu(s: &State, t: &Theme) -> Option<El> {
         id if s.tab == Tab::Music && s.music.open.is_some() && super::music::is_menu(id) => Some(super::music::open_menu(s, t, id)),
         "texts-more" if s.tab == Tab::Texts => Some(super::texts::more_menu(s, t)),
         "texts-ai" if s.tab == Tab::Texts => Some(super::texts::ai_menu(s, t)),
+        id if s.tab == Tab::Tools && super::tools::is_menu(id) => Some(super::tools::open_menu(s, t, id)),
         "task-sort" if s.tab == Tab::Tasks => Some(super::tasks::sort_menu(s, t)),
         _ => None,
     }
@@ -641,6 +644,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None if s.tab == Tab::Data => (super::sheets::list(s, &t), super::sheets::panel(s, &t)),
         None if s.tab == Tab::Texts => (el(), super::texts::page(s, &t)),
         None if s.tab == Tab::Music => (el(), super::music::page(s, &t)),
+        None if s.tab == Tab::Tools => (el(), super::tools::page(s, &t)),
         None if s.tab == Tab::Stats => (el(), super::stats::page(s, &t)),
         None if s.tab == Tab::Log => (el(), super::log::page(s, &t)),
         None if s.tab.canvas().is_some() => (el(), super::boards::panel(s, &t, cx.env().scale)),
@@ -653,7 +657,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = row().w_full().grow(1.0).min_h(0.0).px(12.0).pb(12.0);
     // Some have no list beside them, and some give way to the text.
     let alone = match s.tab {
-        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps | Tab::Texts | Tab::Music => true,
+        Tab::Overview | Tab::Stats | Tab::Log | Tab::Boards | Tab::Maps | Tab::Texts | Tab::Music | Tab::Tools => true,
         Tab::Dialogues => s.talk.list.is_empty() || super::dialogues::narrow(s, &t),
         Tab::Data => s.sheets.list.is_empty() || super::sheets::narrow(s, &t),
         Tab::Tasks => s.task_draft.is_none() || !super::record::list_shown(s, &t, Kind::Task),
@@ -781,6 +785,10 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.beautify();
             return true;
         }
+        if ev.is_command('f') && !s.settings_open && s.tab == Tab::Files && s.doc_check().is_some() && s.doc.as_ref().is_some_and(|d| !s.locked(&d.rel)) {
+            s.doc_tidy();
+            return true;
+        }
         return false;
     }
     if ev.is_command('s') {
@@ -788,7 +796,7 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         true
     } else if ev.is_command('n') && !s.settings_open {
         // New file in Files; elsewhere the caret goes to the "new task / block" field.
-        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps) { tx.focus(match s.tab { Tab::Documents => "document-new", Tab::Dialogues => "talk-new", Tab::Data => "sheet-name", Tab::Texts => "text-new", Tab::Music => "piece-new", _ => "record-new" }, true) }
+        if s.tab == Tab::Files { s.ask_new_file() } else if !matches!(s.tab, Tab::Overview | Tab::Inbox | Tab::Stats | Tab::Media | Tab::Generate | Tab::Log | Tab::Boards | Tab::Maps | Tab::Tools) { tx.focus(match s.tab { Tab::Documents => "document-new", Tab::Dialogues => "talk-new", Tab::Data => "sheet-name", Tab::Texts => "text-new", Tab::Music => "piece-new", _ => "record-new" }, true) }
         true
     } else if ev.is_command('o') {
         s.request(Intent::ChooseRoot, tx);

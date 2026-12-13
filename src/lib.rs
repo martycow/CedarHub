@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod app;
 pub mod audio;
+pub mod bench;
 pub mod blender;
 pub mod board;
 pub mod dialogue;
@@ -15,9 +16,11 @@ pub mod document;
 pub mod exports;
 pub mod focus;
 pub mod goals;
+pub mod scripts;
 pub mod sheets;
 pub mod texts;
 pub mod cards;
+pub mod formats;
 pub mod game;
 pub mod keys;
 pub mod generate;
@@ -29,6 +32,7 @@ pub mod settings;
 pub mod spend;
 pub mod styles;
 pub mod swatch;
+pub mod tools;
 pub mod update;
 pub mod find;
 pub mod gitlog;
@@ -562,6 +566,19 @@ pub fn build() -> App<State> {
             ("texts", samples::texts),
             // Writes every export of the samples, to try them in Unity.
             ("exports", |s| { samples::texts(s); for ask in [State::export_texts, State::export_sheets, State::export_talk] { ask(s); s.export_write(); } }),
+            ("tool-data", |s| samples::tools(s, bench::Tool::Data)),
+            ("tool-diff", |s| samples::tools(s, bench::Tool::Diff)),
+            ("tool-regex", |s| samples::tools(s, bench::Tool::Regex)),
+            ("tool-markdown", |s| samples::tools(s, bench::Tool::Markdown)),
+            ("tool-mermaid", |s| samples::tools(s, bench::Tool::Mermaid)),
+            ("tool-git", |s| samples::tools(s, bench::Tool::Git)),
+            ("tool-log", |s| samples::tools(s, bench::Tool::Log)),
+            ("tool-sql", |s| samples::tools(s, bench::Tool::Sql)),
+            ("tool-script", |s| samples::tools(s, bench::Tool::Script)),
+            ("tool-folders", |s| samples::tools(s, bench::Tool::Folders)),
+            ("tool-guid", |s| samples::tools(s, bench::Tool::Guid)),
+            ("tool-save", |s| { samples::tools(s, bench::Tool::Mermaid); s.ask_tool_save(); }),
+            ("tool-open", |s| { samples::tools(s, bench::Tool::Data); s.ask_tool_file(bench::Goes::Tool); }),
             ("piece-files", |s| { samples::music(s, studio::View::Arrange); s.export_music(); s.export_write(); }),
             ("piece", |s| samples::music(s, studio::View::Arrange)),
             ("piece-drums", |s| { samples::music(s, studio::View::Arrange); let (p, st) = (s.music.song.parts[2].id, s.music.song.states[2].id); s.pick_cell(p, st); }),

@@ -29,6 +29,8 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Day => super::focus::day(s, t),
         Prompt::Column => super::sheets::column(s, t),
         Prompt::Texts => super::texts::incoming(s, t),
+        Prompt::ToolFile => super::tools::file_dialog(s, t),
+        Prompt::ToolSave => super::tools::save_dialog(s, t),
         Prompt::Devices => super::music::devices(s, t),
         Prompt::Sound => super::music::sounds(s, t),
         Prompt::Swatches => swatches(s, t),
@@ -190,7 +192,7 @@ fn name(s: &State, t: &Theme, op: &NameOp) -> El {
 /// The batch rename dialog: a rule, and the names it gives before anything is renamed.
 fn batch(s: &State, t: &Theme, count: usize) -> El {
     let field = boxed_input(t, &s.batch_rule, "batch-rule", "Rule", "{name} {n}").autofocus()
-        .on_edit(|s: &mut State| { s.batch_error = None; &mut s.batch_rule })
+        .on_edit(|s: &mut State| { let now = s.batch_rule.text.clone(); if s.typed(&now) { s.batch_error = None; } &mut s.batch_rule })
         .on_submit(|s: &mut State, _| s.batch_rename_confirm());
     let preview = s.batch_preview();
     let mut list = col().key("batch-preview").w_full().gap(6.0);
@@ -248,7 +250,7 @@ fn picture(s: &State, t: &Theme) -> El {
             .on_press(|s: &mut State| s.picture_shown += crate::app::PICTURE_PAGE)));
     }
     let search = boxed_input(t, &s.picture_query, "picture-search", "Narrow the pictures by words of the path", "search by name or folder")
-        .on_edit(|s: &mut State| { s.picture_shown = crate::app::PICTURE_PAGE; &mut s.picture_query });
+        .on_edit(|s: &mut State| { let now = s.picture_query.text.clone(); if s.typed(&now) { s.picture_shown = crate::app::PICTURE_PAGE; } &mut s.picture_query });
     let mut sizes = segments(t, "Preview size").key("picture-tiles");
     for (id, label, help) in [("s", "S", "Small previews"), ("", "M", "Middle previews"), ("l", "L", "Large previews")] {
         sizes = sizes.child(segment(t, &format!("picture-tile:{}", if id.is_empty() { "m" } else { id }), label, s.settings.media_tile == id).label(help.to_string()).help(help.to_string())
@@ -277,7 +279,7 @@ fn picture(s: &State, t: &Theme) -> El {
 /// the words typed. Up and Down move the mark, Return does the marked line.
 fn palette(s: &State, t: &Theme) -> El {
     let found = s.palette_results();
-    let at = s.palette_at.min(found.len().saturating_sub(1));
+    let at = s.palette_mark().min(found.len().saturating_sub(1));
     let mut list = col().key("palette-list").role("listbox").label("Results").w_full().gap(1.0).padding(8.0);
     for (i, item) in found.iter().enumerate() {
         let on = i == at;
@@ -317,8 +319,8 @@ fn palette(s: &State, t: &Theme) -> El {
         ("Search and commands", "A command, a file, a task, a block, a tag, or words of a text")
     };
     let field = boxed_input(t, &s.palette_query, "palette-input", title, hint).autofocus()
-        .on_edit(|s: &mut State| { s.palette_at = 0; &mut s.palette_query })
-        .on_submit(|s: &mut State, tx| { let at = s.palette_at; s.palette_run(at, tx) });
+        .on_edit(|s: &mut State| &mut s.palette_query)
+        .on_submit(|s: &mut State, tx| { let at = s.palette_mark(); s.palette_run(at, tx) });
     let tip = |key: &str, what: &str| row().gap(6.0).items_center().child(keycap(t, key)).child(text(what.to_string()).font(t.small).color(t.muted));
     let frame = col().w_full().cut(t.panel, t.line).padding(t.dot())
         .child(row().w_full().h(48.0).px(16.0).gap(12.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line_dim)
@@ -456,7 +458,7 @@ fn unity(s: &State, t: &Theme) -> El {
     let picked = job.picked.and_then(|at| job.tools.get(at));
     let boxed = |key: &str, label: &str, edit: &TextEdit, h: f32, editable: bool| {
         let field = text_input(edit, t.mono).key(key.to_string()).label(label.to_string()).color(t.ink).w_full().caret(t.accent_hi, t.focus.alpha(0.45));
-        let field = if editable { field.on_edit(|s: &mut State| { let job = s.unity_editor.as_mut().expect("the dialog is open"); job.error = None; &mut job.arguments }) } else { field.read_only(true) };
+        let field = if editable { field.on_edit(|s: &mut State| { let now = s.unity_editor.as_ref().map(|j| j.arguments.text.clone()).unwrap_or_default(); let fresh = s.typed(&now); let job = s.unity_editor.as_mut().expect("the dialog is open"); if fresh { job.error = None; } &mut job.arguments }) } else { field.read_only(true) };
         paper(t, format!("{key}-scroll"), h, field)
     };
     let connect = |label: &str, primary: bool| button(t, "unity-connect", label, primary, false).on_press(|s: &mut State| s.unity_connect());
@@ -544,7 +546,7 @@ fn presets(s: &State, t: &Theme) -> El {
     }
     let h = tall(t, 410.0, 180.0, 400.0);
     let field = boxed_input(t, &s.preset_name, "preset-name", "Preset name", "name of a new preset")
-        .on_edit(|s: &mut State| { s.preset_error = None; &mut s.preset_name })
+        .on_edit(|s: &mut State| { let now = s.preset_name.text.clone(); if s.typed(&now) { s.preset_error = None; } &mut s.preset_name })
         .on_submit(|s: &mut State, _| s.preset_save());
     let can_save = !s.blocks.is_empty();
     let body = col().w_full().gap(14.0)
@@ -589,8 +591,10 @@ fn wizard(s: &State, t: &Theme) -> El {
         0 => {
             let field = boxed_input(t, &w.name, "wizard-name", "Project name", "the name of the game or its working title")
                 .on_edit(|s: &mut State| {
+                    let now = s.wizard.as_ref().map(|w| w.name.text.clone()).unwrap_or_default();
+                    let fresh = s.typed(&now);
                     let w = s.wizard.as_mut().expect("the wizard is open");
-                    w.error = None;
+                    if fresh { w.error = None; }
                     &mut w.name
                 })
                 .on_submit(|s: &mut State, _| s.wizard_step(true)).autofocus();

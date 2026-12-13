@@ -199,3 +199,42 @@ pub fn texts(s: &mut State) {
         s.open_text(id);
     }
 }
+
+/// The Tools section with something in each tool.
+pub fn tools(s: &mut State, tool: crate::bench::Tool) {
+    use crate::bench::Tool;
+    use rune::TextEdit;
+    let old = "{\n  \"version\": 3,\n  \"items\": [\n    { \"id\": \"lamp\", \"price\": 12, \"burns\": 90 },\n    { \"id\": \"key\", \"price\": 5 },\n    { \"id\": \"rope\", \"price\": 8 }\n  ]\n}\n";
+    let new = "{\n  \"version\": 4,\n  \"items\": [\n    { \"id\": \"key\", \"price\": 7 },\n    { \"id\": \"lamp\", \"price\": 12, \"burns\": 120, \"rare\": true },\n    { \"id\": \"map\", \"price\": 20 }\n  ]\n}\n";
+    let b = &mut s.bench;
+    b.data = TextEdit::new(new.replace("7 },", "7 }"));
+    (b.left, b.right) = (TextEdit::new(old), TextEdit::new(new));
+    (b.pattern, b.with) = (TextEdit::new(r"(?<item>\w+)\s*=\s*(\d+)"), TextEdit::new("${item}: $2"));
+    b.tried = TextEdit::new("lamp = 12\nkey=7\nrope is sold out\nmap = 20\n");
+    b.markdown = TextEdit::new("# Night watch\n\nThe lamp burns for **two** nights.\n\n- [x] Light the lamp\n- [ ] Walk the pier\n\n| Item | Price |\n|---|---|\n| Lamp | 12 |\n| Key | 7 |\n");
+    (b.name, b.space) = (TextEdit::new("PlayerHealth"), TextEdit::new("Harbour.Player"));
+    s.set_template(0);
+    s.make_guids();
+    s.bench.count = 10;
+    s.make_guids();
+    s.unity_logs = Vec::new;
+    s.open_tool(tool);
+    match tool {
+        Tool::Log => {
+            s.bench.log = Some(("Unity editor".to_string(), "Editor.log".into()));
+            s.bench.entries = crate::tools::entries("Loading project\nAssets/Scripts/Lamp.cs(12,9): warning CS0414: The field 'Lamp.glow' is assigned but its value is never used\nNullReferenceException: Object reference not set to an instance of an object\n  at Gate.Open () [0x00012] in Assets/Scripts/Gate.cs:31\n  at Player.Use () [0x00040] in Assets/Scripts/Player.cs:88\nRefresh completed in 1.2 seconds\nAssets/Scripts/Gate.cs(31,5): error CS1002: ; expected\nAssets/Scripts/Gate.cs(31,5): error CS1002: ; expected\n");
+            s.bench.levels = [true; 3];
+            s.bench.entry = Some(2);
+        }
+        Tool::Sql => if let Some(root) = &s.root { 
+            let path = root.path().join(".cedarhub/cedarhub.db");
+            s.open_database(path);
+            for _ in 0..200 { s.bench_poll(); if !s.bench.rows.rows.is_empty() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        },
+        Tool::Git => if let Some(hash) = s.commits.get(1).map(|c| c.hash.clone()) {
+            s.show_commit(Some(hash));
+            if let Some(text) = s.bench.changes.iter().find(|c| c.path.ends_with(".md") || c.path.ends_with(".cs")).cloned() { s.open_change(text); }
+        },
+        _ => {}
+    }
+}

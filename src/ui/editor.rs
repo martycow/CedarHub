@@ -121,6 +121,9 @@ pub fn more_menu(s: &State, t: &Theme) -> El {
     if s.can_format() {
         items.push(Item::new("beautify", "Beautify tables and spacing", |s, _| s.beautify()).note("Cmd Shift F"));
     }
+    if let Some((form, checked)) = s.doc_check().filter(|_| s.tab == Tab::Files) {
+        items.push(Item::new("doc-tidy", format!("Format the {}", form.label()), |s, _| s.doc_tidy()).note("Cmd Shift F").on(checked.is_ok() && s.doc.as_ref().is_some_and(|d| !s.locked(&d.rel))));
+    }
     match s.tab.kind() {
         None => {
             if let Some(doc) = &s.doc {
@@ -237,6 +240,9 @@ pub fn file_panel(s: &State, t: &Theme) -> El {
         }
     };
     let tools = (!reading && !locked).then(|| el().w_full().px(12.0).border_sides([0.0, 0.0, 1.0, 0.0], t.edge).child(toolbar(s, t, is_markdown)));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(tools).child(area).children(wiki_row(s, t));
+    // A data file says whether it can be read, and where it cannot.
+    let verdict = s.doc_check().filter(|_| !doc.edit.text.trim().is_empty()).map(|(form, checked)| row().w_full().min_h(38.0).px(16.0).py(6.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.edge)
+        .child(super::tools::verdict(t, "doc-verdict", form, &checked, |s, tx| s.doc_go(tx))));
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(tools).child(area).children(wiki_row(s, t)).children(verdict);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line_dim, t.paper, inner))
 }

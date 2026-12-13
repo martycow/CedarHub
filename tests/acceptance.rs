@@ -69,6 +69,14 @@ impl Fixture {
             "talk-speaker"
         } else if starts(&["texts-ai:"]) {
             "texts-ai"
+        } else if starts(&["tool-turn:"]) {
+            "tool-turn"
+        } else if starts(&["tool-log-file", "tool-log:"]) {
+            "tool-logs"
+        } else if starts(&["tool-template:"]) {
+            "tool-template"
+        } else if starts(&["tool-commit:"]) {
+            "tool-commit"
         } else if starts(&["status:"]) {
             "block-status"
         } else {
@@ -4169,6 +4177,12 @@ fn the_palette_finds_and_does_and_links_lead_both_ways() {
     f.cmd('k');
     assert_eq!(f.rt.state.prompt, Some(Prompt::Palette));
     assert!(f.rt.state.palette_results().iter().any(|r| r.title == "Settings") && f.rt.find("palette:0").is_some());
+    // The mark goes down line by line and stays where it was put.
+    for at in 1..=4 {
+        f.rt.key(key(Key::Down));
+        f.rt.frame(0.1);
+        assert_eq!(f.rt.state.palette_mark(), at);
+    }
     // Words find things by name, and texts by what they say, with the line that matched.
     f.enter("keeper lamp");
     let found = f.rt.state.palette_results();
@@ -5503,7 +5517,7 @@ fn the_wizard_is_left_without_a_trace() {
 fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
     let mut f = fixture();
     let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Dialogues", "Data Tables", "Localization", "Music", "Media", "Log", "Stats", "AI Concepts"]);
+    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "GDD", "Dialogues", "Data Tables", "Localization", "Music", "Media", "Log", "Stats", "Tools", "AI Concepts"]);
     f.click("tab:Overview");
     assert!(f.rt.state.game_shown());
     f.click("tab:Generate");
@@ -6214,4 +6228,167 @@ fn a_stem_made_by_ai_lands_in_its_cell() {
     let desk = &f.rt.state.music;
     assert!(desk.clip().is_some_and(|c| c.file.starts_with("Concept/")), "{:?}", desk.clip());
     assert_eq!((desk.song.part(desk.part).unwrap().name.as_str(), desk.song.state(desk.state).unwrap().name.as_str()), ("Bass", "Danger"));
+}
+
+// ── Tools ───────────────────────────────────────────────────────────────────────────────────
+
+/// A data text is checked, tidied, turned and saved; a file that is there is asked about.
+#[test]
+fn tools_check_turn_and_save_data() {
+    use cedarhub::formats::Form;
+    let mut f = fixture();
+    fs::write(f.root().join("notes/items.json"), "{\"b\":1,\n\"a\" 2}").unwrap();
+    f.click("tab:Tools");
+    assert!(f.rt.find("tool-data").is_some());
+    f.click("tool-open");
+    f.click("tool-file:notes/items.json");
+    assert_eq!(f.rt.state.bench.form, Form::Json);
+    assert_eq!(f.rt.state.bench.check().as_ref().as_ref().unwrap_err().at, Some((2, 5)));
+    f.click("tool-verdict-go");
+    assert_eq!(f.rt.state.bench.data.focus, 12);
+    f.rt.update(|s, _| s.bench.data.insert(":"));
+    f.rt.frame(0.1);
+    f.click("tool-tidy");
+    assert_eq!(f.rt.state.bench.data.text, "{\n  \"b\": 1,\n  \"a\": 2\n}\n");
+
+    // Back into the same file: the list of the export says what is replaced.
+    f.click("tool-save");
+    assert_eq!(f.rt.state.bench.save_path.text, "notes/items.json");
+    f.click("tool-save-go");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Export));
+    assert!(fs::read_to_string(f.root().join("notes/items.json")).unwrap().contains("\"a\" 2"), "nothing is written before Write");
+    f.rt.update(|s, _| s.export_write());
+    f.rt.frame(0.1);
+    assert_eq!(fs::read_to_string(f.root().join("notes/items.json")).unwrap(), "{\n  \"b\": 1,\n  \"a\": 2\n}\n");
+
+    // Another form is another file, and it is written at once where nothing stands.
+    f.click("tool-turn:toml");
+    assert_eq!(f.rt.state.bench.data.text, "b = 1\na = 2\n");
+    f.click("tool-save");
+    f.rt.update(|s, _| s.bench.save_path = rune::TextEdit::new("../out.toml"));
+    f.rt.frame(0.1);
+    f.click("tool-save-go");
+    assert!(!f.rt.state.bench.save_error.is_empty());
+    assert!(!f.root().parent().unwrap().join("out.toml").exists());
+    f.rt.update(|s, _| s.bench.save_path = rune::TextEdit::new("made/here/out.toml"));
+    f.rt.frame(0.1);
+    f.click("tool-save-go");
+    assert_eq!(fs::read_to_string(f.root().join("made/here/out.toml")).unwrap(), "b = 1\na = 2\n");
+
+    // The same check stands under a data file open in Project Files.
+    fs::write(f.root().join("notes/bad.yaml"), "a: [1, 2\nb: 3\n").unwrap();
+    f.rt.update(|s, _| { s.set_tab(Tab::Files); s.rebuild_rows(); });
+    f.rt.frame(0.1);
+    f.click_path("notes");
+    f.click_path("notes/bad.yaml");
+    assert!(f.rt.find("doc-verdict-go").is_some());
+}
+
+/// Two texts are compared, an expression is tried, folders are made, a script is written.
+#[test]
+fn tools_compare_try_and_make() {
+    use cedarhub::bench::Tool;
+    let mut f = fixture();
+    let game = f.root().join("Game");
+    fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(game.join("Assets")).unwrap();
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    let root = f.root();
+    f.rt.update(move |s, _| s.set_root(&root));
+    f.rt.frame(0.1);
+    f.click("tab:Tools");
+    f.click("tool:diff");
+    f.rt.update(|s, _| (s.bench.left, s.bench.right) = (rune::TextEdit::new("{\"a\": 1, \"b\": 2}"), rune::TextEdit::new("b: 2\na: 3\n")));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-differs:0").is_some() && f.rt.find("tool-differs:1").is_none());
+
+    f.click("tool:regex");
+    f.rt.update(|s, _| (s.bench.pattern, s.bench.tried, s.bench.with) = (rune::TextEdit::new("HP (\\d+)"), rune::TextEdit::new("hp 10, hp 7"), rune::TextEdit::new("$1")));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-no-match").is_some());
+    f.click("tool-flag:case");
+    assert!(f.rt.find("tool-match:1").is_some());
+    assert_eq!(*f.rt.state.bench.replacement(), Ok("10, 7".to_string()));
+
+    f.click("tool:folders");
+    f.rt.update(|s, _| { s.bench.outline = rune::TextEdit::new("Audio\n  Music\n  SFX\n"); s.bench.inside = rune::TextEdit::new("Docs"); });
+    f.rt.frame(0.1);
+    f.click("tool-make");
+    assert!(f.root().join("Docs/Audio/Music").is_dir() && f.root().join("Docs/Audio/SFX").is_dir());
+    let game = f.rt.state.game_dirs[0].clone();
+    f.rt.update(move |s, _| s.bench.inside = rune::TextEdit::new(cedarhub::workspace::slashed(&game)));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-folders-error").is_some(), "the game's folder stays as it is");
+
+    f.click("tool:script");
+    f.click("tool-template:window");
+    f.rt.update(|s, _| s.bench.name = rune::TextEdit::new("Level Window"));
+    f.rt.frame(0.1);
+    assert!(f.rt.find("tool-script-error").is_some());
+    f.rt.update(|s, _| s.bench.name = rune::TextEdit::new("LevelWindow"));
+    f.rt.frame(0.1);
+    f.click("tool-write");
+    assert_eq!(f.rt.state.prompt, Some(Prompt::Export));
+    f.rt.update(|s, _| s.export_write());
+    f.rt.frame(0.1);
+    let script = f.root().join(f.rt.state.export_dir("Scripts", "").0).join("Editor/LevelWindow.cs");
+    assert!(fs::read_to_string(script).unwrap().contains("class LevelWindow : EditorWindow"));
+
+    f.click("tool:guid");
+    f.click("tool-count:5");
+    assert_eq!(f.rt.state.bench.guids.lines().count(), 5);
+
+    // A tool is found by its words in the palette.
+    f.rt.update(|s, _| { s.set_tab(Tab::Overview); s.ask_palette(false); s.palette_query = rune::TextEdit::new("uuid"); });
+    assert!(f.rt.state.palette_results().iter().any(|r| r.go == cedarhub::app::Go::Tool(Tool::Guid)));
+}
+
+/// Logs, a database and the changes of the repository are read, never written.
+#[test]
+fn tools_look_inside() {
+    let mut f = fixture();
+    let root = f.root();
+    fs::write(root.join("notes/game.log"), "Start\nerror: no lamp\nerror: no lamp\nwarning: dark\n").unwrap();
+    f.rt.update(|s, _| s.unity_logs = Vec::new);
+    f.click("tab:Tools");
+    f.click("tool:log");
+    f.click("tool-log-file");
+    f.click("tool-file:notes/game.log");
+    assert_eq!(f.rt.state.bench.log_entries().iter().map(|(_, e)| (e.head.as_str(), e.times)).collect::<Vec<_>>(), [("warning: dark", 1), ("error: no lamp", 2)], "newest first, the rest hidden");
+    f.click("tool-level:Warnings");
+    assert_eq!(f.rt.state.bench.log_entries().len(), 1);
+    f.click("tool-entry:1");
+    assert!(f.rt.find("tool-copy-entry").is_some());
+
+    f.rt.update(|s, _| { s.create_record(Kind::Task, "Light the lamp"); });
+    let before = fs::read(root.join(".cedarhub/cedarhub.db")).unwrap();
+    f.click("tool:sql");
+    f.click("tool-open");
+    f.click("tool-file:.cedarhub/cedarhub.db");
+    f.settle("the tables", |s| !s.bench.rows.rows.is_empty());
+    f.click("tool-table:block");
+    f.settle("the rows", |s| s.bench.rows.columns.iter().any(|c| c == "body_md"));
+    f.rt.update(|s, _| { s.bench.sql = rune::TextEdit::new("DELETE FROM task"); s.run_sql(); });
+    f.settle("the refusal", |s| !s.bench.sql_error.is_empty());
+    assert_eq!(fs::read(root.join(".cedarhub/cedarhub.db")).unwrap(), before);
+
+    // The real git, on a repository of its own.
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success(), "{args:?}");
+    git(&["init", "--quiet"]);
+    git(&["add", "notes", "other.txt"]);
+    git(&["commit", "--quiet", "-m", "First"]);
+    fs::write(root.join("other.txt"), "another\n").unwrap();
+    fs::write(root.join("notes/new [1].md"), "one\ntwo\n").unwrap();
+    f.click("tool:git");
+    let paths: Vec<_> = f.rt.state.bench.changes.iter().map(|c| c.path.clone()).collect();
+    assert!(paths.contains(&"other.txt".to_string()) && paths.contains(&"notes/new [1].md".to_string()), "{paths:?}");
+    f.click("tool-change:other.txt");
+    use cedarhub::tools::Side;
+    assert!(f.rt.state.bench.diff.iter().any(|l| l.side == Side::Removed && l.text == "other") && f.rt.state.bench.diff.iter().any(|l| l.side == Side::Added && l.text == "another"));
+    f.click("tool-change:notes/new [1].md");
+    assert_eq!(f.rt.state.bench.diff.iter().filter(|l| l.side == Side::Added).count(), 2);
+    let hash = f.rt.state.commits[0].hash.clone();
+    f.click(&format!("tool-commit:{hash}"));
+    assert_eq!(f.rt.state.bench.commit, Some(hash));
+    assert!(f.rt.state.bench.diff.iter().any(|l| l.side == Side::Added));
 }

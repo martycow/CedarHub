@@ -2,17 +2,20 @@
 
 use rune::{Align, El, SurfaceFit, col, el, row, spacer, text};
 
+use rune_kit::ScrollBar;
+
 use super::icons::{self, icon};
 use super::kit::{Item, caption, icon_button, keycap, menu};
 use super::sprites::{self, sprite};
 use super::theme::{Cut, Theme};
+use super::view::bars;
 use crate::app::{Busy, Intent, State, Tab};
 
 /// The groups of the sidebar.
 const GROUPS: [(&str, &[Tab]); 3] = [
     ("Workspace", &[Tab::Overview, Tab::Tasks, Tab::Inbox, Tab::Files]),
     ("Design", &[Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media]),
-    ("Project", &[Tab::Log, Tab::Stats, Tab::Generate]),
+    ("Project", &[Tab::Log, Tab::Stats, Tab::Tools, Tab::Generate]),
 ];
 
 /// The width of the sidebar, open and folded.
@@ -41,6 +44,7 @@ pub fn glyph(tab: Tab) -> &'static str {
         Tab::Media => "media",
         Tab::Log => "log",
         Tab::Stats => "stats",
+        Tab::Tools => "tools",
         Tab::Generate => "concepts",
     }
 }
@@ -134,14 +138,15 @@ pub fn sidebar(s: &State, t: &Theme, scale: f32) -> El {
     col().key("sidebar").w(if folded { SIDE_FOLDED } else { SIDE }).h_full().fill(t.bar).px(8.0).pt(10.0).pb(8.0).gap(6.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.bar_line)
         .child(project_card(s, t, folded, scale))
-        .child(col().key("sidebar-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key("sidebar-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
         .child(foot)
 }
 
 /// One line of the sidebar.
 fn line(t: &Theme, key: &str, art: &str, name: &str, on: bool, folded: bool) -> El {
-    // In a low window the lines stand closer, so every section stays in sight.
-    let h = match (t.window.1 < 740.0, folded) { (false, _) => 36.0, (true, true) => 32.0, (true, false) => 30.0 };
+    // In a low window the lines stand closer, so as many sections as can be stay in sight.
+    let lines: usize = GROUPS.iter().map(|g| g.1.len()).sum();
+    let h = ((t.window.1 - if folded { 262.0 } else { 280.0 }) / lines as f32 - 2.0).floor().clamp(26.0, 36.0);
     let mut item = row().key(key.to_string()).label(name.to_string()).focusable(true).w_full().h(h).gap(11.0).items_center()
         .fill(if on { t.selected } else { t.bar.alpha(0.0) }).hover_fill(if on { t.selected } else { t.panel })
         .border_sides([0.0, 0.0, 0.0, 3.0], if on { t.accent } else { t.accent.alpha(0.0) })

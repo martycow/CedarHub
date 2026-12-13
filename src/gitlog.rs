@@ -126,6 +126,18 @@ pub fn status(repo: &Path) -> Result<Status, String> {
     said(cmd, "status").map(|out| parse_status(&out))
 }
 
+/// The most files listed as not committed.
+const MAX_CHANGES: usize = 1000;
+
+/// What is not committed yet, with every new file by its own name and not by its folder.
+pub fn changes(repo: &Path) -> Result<Vec<Change>, String> {
+    let mut cmd = git(repo);
+    cmd.args(["status", "--porcelain=v1", "--untracked-files=all", "-z"]);
+    let mut changes = said(cmd, "status").map(|out| parse_status(&out).changes)?;
+    changes.truncate(MAX_CHANGES);
+    Ok(changes)
+}
+
 fn parse_status(out: &str) -> Status {
     let mut status = Status::default();
     let mut parts = out.split('\0').filter(|p| !p.is_empty());
@@ -168,6 +180,32 @@ fn parse_files(out: &str) -> Vec<Vec<Change>> {
         }
         changes
     }).collect()
+}
+
+/// What changed in the file `path` of the repository: in the commit `hash`, or (with none) what
+/// is not committed yet. Programs a repository may name for its diffs are not run.
+pub fn diff(repo: &Path, hash: Option<&str>, path: &str, fresh: bool) -> Result<String, String> {
+    if fresh {
+        // Not in git yet: the whole file is new.
+        let file = Root::open(repo).map_err(|e| e.to_string())?;
+        let text = file.read_text(Path::new(path)).map_err(|e| e.to_string())?;
+        let count = text.lines().count();
+        return Ok(format!("new file\n@@ -0,0 +1,{count} @@\n{}", text.lines().map(|l| format!("+{l}\n")).collect::<String>()));
+    }
+    const PLAIN: [&str; 4] = ["--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+    let mut cmd = git(repo);
+    match hash {
+        Some(hash) if hash.is_empty() || !hash.bytes().all(|c| c.is_ascii_hexdigit()) => return Err(format!("{hash} is not a commit.")),
+        Some(hash) => cmd.args(["--literal-pathspecs", "show", "--format="]).args(PLAIN).args([hash, "--", path]),
+        None => cmd.args(["--literal-pathspecs", "diff"]).args(PLAIN).args(["HEAD", "--", path]),
+    };
+    said(cmd, "diff").or_else(|e| {
+        if hash.is_some() { return Err(e); }
+        // A repository without a commit has no HEAD.
+        let mut cmd = git(repo);
+        cmd.args(["--literal-pathspecs", "diff", "--cached"]).args(PLAIN).args(["--", path]);
+        said(cmd, "diff").map_err(|_| e)
+    })
 }
 
 /// Makes the folder `dir` a git repository and, when it has none, gives it a `.gitignore` that

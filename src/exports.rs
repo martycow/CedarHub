@@ -117,7 +117,7 @@ pub(crate) fn ensure_dir(root: &Root, dir: &Path) -> Result<(), FsError> {
     Ok(())
 }
 
-fn write(root: &Root, rel: &Path, body: &Body) -> Result<(), FsError> {
+pub(crate) fn write(root: &Root, rel: &Path, body: &Body) -> Result<(), FsError> {
     let dir = rel.parent().unwrap_or(Path::new(""));
     ensure_dir(root, dir)?;
     if root.size(rel).is_none() {
