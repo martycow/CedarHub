@@ -142,9 +142,8 @@ pub struct Settings {
     /// The colours of the skin the user made: 22 `#RRGGBB` joined by commas, in the order of
     /// `ui::theme::NAMES`; empty when there is none.
     pub skin_custom: String,
-    /// The sidebar shows its names (`sidebar = "open"`) or only its pictures (`"folded"`);
-    /// `None` until the user picks: then the width of the window decides.
-    pub sidebar: Option<bool>,
+    /// Preferred navigation width in points. None follows the window.
+    pub sidebar_width: Option<u16>,
     /// The projects opened last, the newest first (`recent`, joined by `|`).
     pub recent: Vec<PathBuf>,
     /// The installed app looks for new commits when it starts.
@@ -188,7 +187,7 @@ impl Default for Settings {
             image_via: String::new(),
             leonardo_model: String::new(),
             gen_style: String::new(),
-            sidebar: None,
+            sidebar_width: None,
             recent: Vec::new(),
             skin: String::new(),
             skin_custom: String::new(),
@@ -311,7 +310,8 @@ impl Settings {
                 "media_tile" => s.media_tile = if matches!(value.as_str(), "s" | "l") { value.to_string() } else { String::new() },
                 "skin_custom" => s.skin_custom = value.chars().filter(|c| c.is_ascii_hexdigit() || matches!(c, '#' | ',')).take(22 * 8).collect(),
                 "skin" => s.skin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect(),
-                "sidebar" => s.sidebar = match value.as_str() { "open" => Some(true), "folded" => Some(false), _ => None },
+                "sidebar_width" => s.sidebar_width = value.parse().ok(),
+                "sidebar" => s.sidebar_width = match value.as_str() { "open" => Some(220), "folded" => Some(60), _ => None },
                 "recent" => s.recent = value.split('|').filter(|p| !p.trim().is_empty()).map(PathBuf::from).take(RECENT).collect(),
                 "update_check" => s.update_check = value != "off",
                 "update_repo" => s.update_repo = value.chars().filter(|c| !c.is_control()).take(1024).collect(),
@@ -351,7 +351,7 @@ impl Settings {
         let mut lines: Vec<String> = fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "font_ui" | "font_text" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "board_line" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
+            .filter(|l| !matches!(key_of(l), Some("font_smoothing" | "last_root" | "h1_size" | "h2_size" | "tree_width" | "text_wrap" | "ai_provider" | "lm_studio_url" | "ai_context" | "ai_chat" | "chat_context" | "diagrams" | "hide_unsupported" | "blender_mcp" | "unity_mcp" | "image_via" | "leonardo_model" | "telegram" | "telegram_chat" | "telegram_summary" | "telegram_summary_day" | "gen_style" | "update_check" | "sidebar" | "sidebar_width" | "recent" | "update_repo" | "skin" | "skin_custom" | "block_order" | "block_folded" | "font_ui" | "font_text" | "gen_dir" | "media_tile" | "board_names" | "board_grid" | "board_line" | "model_previews" | "model_turn" | "mcp" | "mcp_proposals" | "mcp_off" | "midi_out" | "midi_in" | "midi_clock" | "audio_in" | "audio_channel" | "audio_stereo" | "audio_delay")))
             .filter(|l| !key_of(l).is_some_and(|k| k.starts_with("ai_model_")))
             .map(str::to_string)
             .collect();
@@ -434,8 +434,8 @@ impl Settings {
         if !self.skin_custom.is_empty() {
             lines.push(format!("skin_custom = {}", quote(&self.skin_custom)));
         }
-        if let Some(open) = self.sidebar {
-            lines.push(format!("sidebar = {}", quote(if open { "open" } else { "folded" })));
+        if let Some(width) = self.sidebar_width {
+            lines.push(format!("sidebar_width = {}", quote(&width.to_string())));
         }
         if !self.recent.is_empty() {
             lines.push(format!("recent = {}", quote(&self.recent.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("|"))));

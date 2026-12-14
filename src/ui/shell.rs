@@ -1,6 +1,6 @@
 //! What stands around every screen: the top bar, the sidebar, the head of a page.
 
-use rune::{Align, El, SurfaceFit, col, el, row, spacer, text};
+use rune::{Align, Cursor, Drag, El, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, row, spacer, text};
 
 use rune_kit::ScrollBar;
 
@@ -11,16 +11,10 @@ use super::theme::{Cut, Theme};
 use super::view::bars;
 use crate::app::{Busy, Intent, State, Tab};
 
-/// The groups of the sidebar.
-const GROUPS: [(&str, &[Tab]); 3] = [
-    ("Workspace", &[Tab::Overview, Tab::Tasks, Tab::Inbox, Tab::Files]),
-    ("Design", &[Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Resources, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media]),
-    ("Project", &[Tab::Log, Tab::Stats, Tab::Tools, Tab::Generate]),
-];
-
-/// The width of the sidebar, open and folded.
-pub const SIDE: f32 = 220.0;
-pub const SIDE_FOLDED: f32 = 60.0;
+const ICONS: u16 = 60;
+const MIN_LABELS: u16 = 190;
+const DEFAULT_WIDTH: u16 = 220;
+const MAX_WIDTH: u16 = 420;
 /// The width of the chat panel.
 pub const CHAT: f32 = 400.0;
 /// A window narrower than this starts with the sidebar folded.
@@ -50,9 +44,48 @@ pub fn glyph(tab: Tab) -> &'static str {
     }
 }
 
-/// Whether the sidebar shows only its pictures: as the user left it, else by the window.
-pub fn folded(s: &State, window: f32) -> bool {
-    !s.settings.sidebar.unwrap_or(window >= ROOMY)
+fn fit_width(width: f32, window: f32) -> u16 {
+    // Keep enough room for the page, even when restoring a wide sidebar on a laptop.
+    let limit = (window - 720.0).clamp(MIN_LABELS as f32, MAX_WIDTH as f32);
+    if width < ((ICONS + MIN_LABELS) / 2) as f32 { ICONS }
+    else { width.round().clamp(MIN_LABELS as f32, limit) as u16 }
+}
+
+fn sidebar_width(s: &State, window: f32) -> u16 {
+    let default = if window < ROOMY { ICONS } else { DEFAULT_WIDTH };
+    fit_width(s.sidebar_drag.or(s.settings.sidebar_width).unwrap_or(default) as f32, window)
+}
+
+fn resize_handle(t: &Theme) -> El {
+    let window = t.window.0;
+    el().key("sidebar-resize").role("separator").label("Resize sidebar")
+        .help("Drag or use Left and Right to resize. Drag left for icons only.")
+        .focusable(true).focus_ring(2.0, -2.0, t.focus).cursor(Cursor::ResizeColumn)
+        .w(10.0).pin(None, Some(0.0), Some(0.0), Some(0.0)).center().hover_fill(t.selected)
+        .child(col().gap(4.0).a11y_hidden().children((0..3).map(|_| el().size(4.0, 4.0).fill(t.line_dim))))
+        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| match d.phase {
+            Phase::Down => d.data = sidebar_width(s, window) as f32,
+            Phase::Move => s.sidebar_drag = Some(fit_width(d.data + d.dx, window)),
+            Phase::Up => {
+                if let Some(width) = s.sidebar_drag.take().filter(|_| !d.cancelled()) {
+                    s.settings.sidebar_width = Some(width);
+                    s.persist_settings();
+                }
+            }
+        })
+        .on_key(move |s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+            let width = sidebar_width(s, window);
+            let next = match ev.key {
+                Key::Left if width <= MIN_LABELS => ICONS,
+                Key::Left => (width - 16).max(MIN_LABELS),
+                Key::Right if width == ICONS => DEFAULT_WIDTH,
+                Key::Right => width + 16,
+                _ => return false,
+            };
+            s.settings.sidebar_width = Some(fit_width(next as f32, window));
+            s.persist_settings();
+            true
+        })
 }
 
 /// `inset` is what the macOS window buttons cover at the left of the bar (0 elsewhere).
@@ -118,48 +151,56 @@ fn working(s: &State, t: &Theme) -> Option<El> {
 
 /// The sections of the project at the left of the window, the project itself at their top.
 pub fn sidebar(s: &State, t: &Theme, scale: f32) -> El {
-    let folded = folded(s, t.window.0);
+    let width = sidebar_width(s, t.window.0);
+    let folded = width == ICONS;
     let mut list = col().key("tabs").role("tablist").label("Sections").focus_group().w_full().gap(2.0);
-    for (i, (name, tabs)) in GROUPS.iter().enumerate() {
+    for (i, tab) in Tab::ALL.into_iter().enumerate() {
+        let name = match tab {
+            Tab::Overview => "Project",
+            Tab::Blocks => "Game Design",
+            Tab::Dialogues => "Production",
+            Tab::Tools => "Development",
+            _ => {
+                list = list.child(section(s, t, tab, folded));
+                continue;
+            }
+        };
         list = list.child(if folded {
             if i == 0 { el().h(2.0) } else { el().w_full().px(12.0).py(if t.window.1 < 740.0 { 2.0 } else { 6.0 }).child(el().w_full().h(1.0).fill(t.bar_line)) }
         } else {
-            el().w_full().px(12.0).pt(if i == 0 { 4.0 } else if t.window.1 < 740.0 { 6.0 } else { 12.0 }).pb(if t.window.1 < 740.0 { 2.0 } else { 4.0 }).child(caption(t, name, t.muted))
+            row().w_full().px(12.0).pt(if i == 0 { 4.0 } else if t.window.1 < 740.0 { 6.0 } else { 12.0 }).pb(if t.window.1 < 740.0 { 2.0 } else { 4.0 })
+                .gap(10.0).items_center().child(caption(t, name, t.muted))
+                .child(el().grow(1.0).h(1.0).fill(t.bar_line))
         });
-        for tab in *tabs {
-            list = list.child(section(s, t, *tab, folded));
-        }
+        list = list.child(section(s, t, tab, folded));
     }
     let settings = line(t, "settings", "settings", "Settings", s.settings_open, folded).role("button")
         .on_press(|s: &mut State| s.open_settings());
-    let fold = row().key("sidebar-fold").role("button").label(if folded { "Show the names of the sections" } else { "Fold the sidebar" })
-        .help(if folded { "Show the names of the sections" } else { "Fold the sidebar to its pictures" }).focusable(true)
-        .size(32.0, 36.0).center().hover_fill(t.panel).focus_ring(2.0, -2.0, t.focus)
-        .child(icon(if folded { icons::UNFOLD } else { icons::FOLD }, (7.0, 7.0), 1.5, t.muted))
-        .on_press(move |s: &mut State| s.set_sidebar(folded));
-    let foot = if folded { col().w_full().items_center().gap(2.0).child(settings).child(fold) } else { row().w_full().items_center().child(el().grow(1.0).child(settings)).child(fold) };
-    col().key("sidebar").w(if folded { SIDE_FOLDED } else { SIDE }).h_full().fill(t.bar).px(8.0).pt(10.0).pb(8.0).gap(6.0)
+    col().key("sidebar").w(width as f32).h_full().fill(t.bar).px(8.0).pt(10.0).pb(8.0).gap(6.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.bar_line)
         .child(project_card(s, t, folded, scale))
         .child(col().key("sidebar-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(list).scroll_bar_styled(bars(t, false)))
-        .child(foot)
+        .child(settings)
+        .child(resize_handle(t))
 }
 
 /// One line of the sidebar.
 fn line(t: &Theme, key: &str, art: &str, name: &str, on: bool, folded: bool) -> El {
     // In a low window the lines stand closer, so as many sections as can be stay in sight.
-    let lines: usize = GROUPS.iter().map(|g| g.1.len()).sum();
-    let h = ((t.window.1 - if folded { 262.0 } else { 280.0 }) / lines as f32 - 2.0).floor().clamp(26.0, 36.0);
-    let mut item = row().key(key.to_string()).label(name.to_string()).focusable(true).w_full().h(h).gap(11.0).items_center()
-        .fill(if on { t.selected } else { t.bar.alpha(0.0) }).hover_fill(if on { t.selected } else { t.panel })
-        .border_sides([0.0, 0.0, 0.0, 3.0], if on { t.accent } else { t.accent.alpha(0.0) })
-        .focus_ring(2.0, -2.0, t.focus)
-        .px(if folded { 8.0 } else { 10.0 })
-        .child(sprite(art, 24.0, t.scale));
+    let lines = Tab::ALL.len();
+    let h = ((t.window.1 - if folded { 226.0 } else { 310.0 }) / lines as f32 - 2.0).floor().clamp(26.0, 36.0);
+    let clear = t.bar.alpha(0.0);
+    let mut item = row().key(key.to_string()).label(name.to_string()).focusable(true).w_full().h(h).gap(9.0).items_center()
+        .cut(if on { t.selected } else { clear }, if on { t.line_dim } else { clear })
+        .hover_fill(if on { t.selected } else { t.panel }).focus_ring(2.0, -2.0, t.focus)
+        .px(if folded { 4.0 } else { 8.0 })
+        .child(el().w(if folded { 34.0 } else { 30.0 }).h(h).center()
+            .child(sprite(art, if h >= 32.0 { 24.0 } else { 21.0 }, t.scale)));
     if folded {
         item = item.help(name.to_string());
     } else {
-        item = item.child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(if on { t.strong } else { t.body }).color(t.text).truncate()));
+        item = item.child(el().grow(1.0).min_w(0.0).child(text(name.to_string()).font(t.strong).color(if on { t.focus } else { t.text }).truncate()))
+            .children(on.then(|| icon(icons::CHEVRON_RIGHT, (3.0, 5.0), 2.0, t.focus)));
     }
     item
 }
@@ -240,7 +281,7 @@ pub fn treeline(t: &Theme) -> El {
 }
 
 fn room(s: &State, t: &Theme) -> f32 {
-    t.window.0 - if folded(s, t.window.0) { SIDE_FOLDED } else { SIDE } - 24.0
+    t.window.0 - sidebar_width(s, t.window.0) as f32 - 24.0
 }
 
 /// Whether the chat lies over the page: a window too narrow for both keeps the page whole.

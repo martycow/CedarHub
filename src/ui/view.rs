@@ -626,7 +626,7 @@ fn page_title(tab: Tab) -> &'static str {
         Tab::Overview => "Overview",
         Tab::Files => "Project files",
         Tab::Tasks => "Tasks",
-        Tab::Blocks => "Design blocks",
+        Tab::Blocks => tab.label(),
         Tab::Documents => "GDD",
         Tab::Inbox => "Inbox",
         Tab::Stats => "Statistics",

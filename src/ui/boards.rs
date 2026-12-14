@@ -552,7 +552,7 @@ pub fn panel(s: &State, t: &Theme, scale: f32) -> El {
     let frame = |inner: El| col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line_dim, t.paper, inner));
     let Some(open) = s.board.as_ref().and_then(|id| s.boards.iter().find(|b| &b.id == id)) else {
         let (title, about) = if map(s) {
-            ("No world map yet", "A world map lays the places of the game out by hand and joins them by paths. A place is a design block, so its text lives in Blocks.")
+            ("No world map yet", "A world map lays the places of the game out by hand and joins them by paths. A place is a design block, so its text lives in Design Library.")
         } else {
             ("No moodboard yet", "A moodboard is a free canvas: pictures of the project, notes, shapes and arrows, laid out by hand.")
         };

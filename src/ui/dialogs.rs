@@ -715,7 +715,7 @@ fn wizard(s: &State, t: &Theme) -> El {
                 list = list.child(choice(t, format!("wizard-preset:{}", p.name), &format!("{} ({})", p.name, p.blocks.len()), w.preset == Some(i)).help(p.about.clone())
                     .on_press(move |s: &mut State| if let Some(w) = s.wizard.as_mut() { w.preset = Some(i) }));
             }
-            let note = w.preset.and_then(|i| s.presets.get(i)).map_or("The project starts with no design blocks. A preset can be added later in Blocks.".to_string(), |p| {
+            let note = w.preset.and_then(|i| s.presets.get(i)).map_or("The project starts with no design blocks. A preset can be added later in Design Library.".to_string(), |p| {
                 let titles: Vec<&str> = p.blocks.iter().map(|b| b.title.as_str()).collect();
                 format!("{} {}", p.about, titles.join(", "))
             });
@@ -852,7 +852,7 @@ fn section(s: &State, t: &Theme) -> El {
             .on_press(move |s: &mut State| s.add_section(&id)));
     }
     if s.blocks.is_empty() {
-        list = list.child(el().padding(8.0).child(words(t, "No design blocks yet. Add them in Blocks first.", t.muted)));
+        list = list.child(el().padding(8.0).child(words(t, "No design blocks yet. Add them in Design Library first.", t.muted)));
     }
     Dialog::new("Add a section", "gdd", 600.0).about("The block is added at its newest version.")
         .open(t, |s: &mut State| s.prompt_cancel(), well(t, "pick-scroll", tall(t, 280.0, 200.0, 420.0), list), vec![close(t, "Cancel").autofocus()])

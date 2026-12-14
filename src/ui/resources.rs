@@ -65,7 +65,7 @@ fn card(s: &State, t: &Theme, block: &Block) -> El {
     };
     let status = if block.status == "none" { "" } else { crate::store::block_status(&block.status) };
     let words = about(&block.body_md);
-    let name = col().key(format!("resource:{id}")).role("button").label(format!("Open {}", block.title)).help("Open its text in Blocks").focusable(true).grow(1.0).w(0.0).min_w(0.0).gap(4.0).focus_ring(2.0, 2.0, t.focus)
+    let name = col().key(format!("resource:{id}")).role("button").label(format!("Open {}", block.title)).help("Open its text in Design Library").focusable(true).grow(1.0).w(0.0).min_w(0.0).gap(4.0).focus_ring(2.0, 2.0, t.focus)
         .child(text(block.title.clone()).font(t.heading).color(t.title).w_full().wrap_anywhere().max_lines(2))
         .child(row().gap(6.0).items_center().flex_wrap().children(type_of(&block.body_md).map(|kind| tag(t, &kind, t.paper_violet))).child(text(status).font(t.small).color(t.muted)))
         .child(text(if words.is_empty() { "No description yet".to_string() } else { words }).font(t.body).color(t.muted).w_full().wrap_anywhere().max_lines(3))

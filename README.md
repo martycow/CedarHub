@@ -25,7 +25,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. 3D models are shown turning, as views that Blender renders once, and open in a viewer with their textures. The main colours of a picture can be kept as a block or made into your own skin.
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks, and a timeline of due dates with milestones. A commit of the game that names `#12` shows in task 12.
 - **Dev log.** What happened on each day, week or month: tasks done and made, commits, generated files, and a note of your own. The commits of the project stand in a list of their own, and the ones you tick become a dev log, as a plain list or written by AI. A project without git can be made a repository.
-- **Blocks and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, the important ones marked, and each category has a page of its own. Blocks can be written as Markdown files into the repository, and an edit made there comes back as a proposal. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
+- **Design Library and GDD.** A design block describes one part of the game and keeps every version; blocks stand in categories that fold, in an order you drag, the important ones marked, and each category has a page of its own. Blocks can be written as Markdown files into the repository, and an edit made there comes back as a proposal. A design document is an ordered list of blocks; it shows which version each section came from and marks sections that are out of date.
 - **Milestones and focus.** A milestone shows what it is for, how far it has come and what is in its way. The focus screen shows one task and a timer, and the day's result goes into the dev log.
 - **Dialogues.** Trees of lines and answers with conditions, drawn as a graph, played inside CedarHub and exported as JSON with a C# script that walks through them in Unity.
 - **Data tables.** Items, enemies, quests and balance in typed columns, exported as ScriptableObject classes and one asset per row.
@@ -42,7 +42,7 @@ A desktop tool for people who make video games. It keeps the project's files, de
 
 ## Screenshots
 
-Cedar Pixel is the default menu typeface. Choose Cedar Pixel, Inter, Departure Mono, Verdana or Georgia independently for the window and documents. The [icon and type specimen](docs/ui-redesign/cedar-pixel.png) shows the current art. The full-window captures below predate this update.
+Drag the right edge of the sidebar to adjust its width or reduce it to icons. Cedar Pixel is the default menu typeface. Choose Cedar Pixel, Inter, Departure Mono, Verdana or Georgia independently for the window and documents. The [icon and type specimen](docs/ui-redesign/cedar-pixel.png) shows the current art. The full-window captures below predate this update.
 
 CedarHub has seven skins; these show the default, Twilight, and five others. The project and its pixel art are a demo made by a script. Every screen: [docs/ui-redesign](docs/ui-redesign).
 

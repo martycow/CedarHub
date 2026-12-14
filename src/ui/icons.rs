@@ -31,8 +31,6 @@ pub const CHEVRON_UP: &str = "M2 0h1v1h-1zM1 1h3v1h-3zM0 2h5v1h-5z";
 pub const CHEVRON_LEFT: &str = "M2 0h1v5h-1zM1 1h1v3h-1zM0 2h1v1h-1z";
 /// A looking glass.
 pub const SEARCH: &str = "M1 0h3v1h-3zM0 1h1v3h-1zM4 1h1v3h-1zM1 4h3v1h-3zM5 5h1v1h-1zM6 6h1v1h-1zM7 7h1v1h-1z";
-/// Fold the sidebar, and show it: a bar with an arrow to it, and from it.
-pub const FOLD: &str = "M0 0h1v7h-1zM2 3h5v1h-5zM3 2h1v3h-1zM4 1h1v5h-1z";
 pub const UNFOLD: &str = "M0 0h1v7h-1zM2 3h5v1h-5zM5 2h1v3h-1zM4 1h1v5h-1z";
 pub const CHEVRON_RIGHT: &str = "M0 0h1v5h-1zM1 1h1v3h-1zM2 2h1v1h-1z";
 

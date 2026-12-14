@@ -283,9 +283,13 @@ pub struct Timeline {
 pub const TIMELINE_DAYS: i64 = 126;
 
 impl Tab {
-    /// The sections in the order of the strip (user request 2026-12-12), the first one shown
-    /// when the app starts.
-    pub const ALL: [Tab; 18] = [Tab::Overview, Tab::Files, Tab::Tasks, Tab::Inbox, Tab::Blocks, Tab::Boards, Tab::Maps, Tab::Resources, Tab::Documents, Tab::Dialogues, Tab::Data, Tab::Texts, Tab::Music, Tab::Media, Tab::Log, Tab::Stats, Tab::Tools, Tab::Generate];
+    /// Sidebar and command palette order.
+    pub const ALL: [Tab; 18] = [
+        Tab::Overview, Tab::Files, Tab::Media, Tab::Tasks, Tab::Inbox,
+        Tab::Blocks, Tab::Documents, Tab::Boards, Tab::Maps, Tab::Resources,
+        Tab::Dialogues, Tab::Texts, Tab::Data, Tab::Music, Tab::Generate,
+        Tab::Tools, Tab::Log, Tab::Stats,
+    ];
 
     /// The name on the strip.
     pub fn label(self) -> &'static str {
@@ -294,7 +298,7 @@ impl Tab {
             Tab::Files => "Project Files",
             Tab::Tasks => "Tasks",
             Tab::Inbox => "Inbox",
-            Tab::Blocks => "Blocks",
+            Tab::Blocks => "Design Library",
             Tab::Boards => "Boards",
             Tab::Maps => "World Maps",
             Tab::Resources => "Resources",
@@ -316,6 +320,7 @@ impl Tab {
     pub fn id(self) -> &'static str {
         match self {
             Tab::Files => "Files",
+            Tab::Blocks => "Blocks",
             Tab::Generate => "Generate",
             Tab::Maps => "Maps",
             Tab::Data => "Data",
@@ -1416,6 +1421,8 @@ pub struct State {
     pub group_menu: Option<String>,
     /// Which font list is open in Settings.
     pub font_pick: Option<FontUse>,
+    /// Live resize preview, discarded on cancellation.
+    pub sidebar_drag: Option<u16>,
     /// The tag editor: the tag being renamed (whether it is a file tag, its name) with the
     /// field of the new name, and the tag whose Delete was pressed once.
     pub tag_rename: Option<(bool, String)>,
@@ -1792,6 +1799,7 @@ impl State {
             categories: Vec::new(),
             group_menu: None,
             font_pick: None,
+            sidebar_drag: None,
             tag_rename: None,
             tag_rename_edit: TextEdit::new(""),
             tag_doomed: None,
@@ -5309,7 +5317,7 @@ impl State {
         let Some(p) = self.open_proposal().cloned() else { return };
         // The block's open editor would otherwise save over the applied text, or lose edits.
         if p.action == Action::EditBlock && self.block_draft.as_ref().is_some_and(|d| Some(&d.id) == p.target.as_ref() && d.dirty()) {
-            self.error("This block is open in Blocks with unsaved edits. Save or discard them first.");
+            self.error("This block is open in Design Library with unsaved edits. Save or discard them first.");
             return;
         }
         let Some((kind, id)) = self.db(|store| store.apply_proposal(&p.id)) else {
@@ -7091,12 +7099,6 @@ impl State {
     /// Opens the menu `id`, or closes it when it is open.
     pub fn toggle_menu(&mut self, id: &str) {
         self.menu = if self.menu.as_deref() == Some(id) { None } else { Some(id.to_string()) };
-    }
-
-    /// Shows the sidebar with its names, or folds it to its pictures; the choice is kept.
-    pub fn set_sidebar(&mut self, open: bool) {
-        self.settings.sidebar = Some(open);
-        self.persist_settings();
     }
 
     /// The picture that stands for the project: the newest of its screenshots.

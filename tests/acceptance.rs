@@ -174,6 +174,10 @@ impl Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_at(cedarhub::WINDOW_SIZE, 2.0)
+}
+
+fn fixture_at(size: (f32, f32), scale: f32) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
     fs::create_dir_all(root.join("notes")).unwrap();
@@ -187,7 +191,7 @@ fn fixture() -> Fixture {
     let (settings, project) = (tmp.path().join("config/settings.toml"), root.clone());
     let mut rt = cedarhub::build()
         .init(move || State::new(Settings::default(), Some(settings), Some(project)))
-        .headless_runtime(cedarhub::WINDOW_SIZE, Env::new(true, 2.0));
+        .headless_runtime(size, Env::new(true, scale));
     // No test reaches a real provider: a model list comes from a stand-in or not at all.
     rt.state.models_runner = |_, _| Err("no network in tests".to_string());
     // Nor the Blender of this computer.
@@ -5601,7 +5605,10 @@ fn the_wizard_is_left_without_a_trace() {
 fn the_tabs_stand_in_the_order_asked_for_and_the_concepts_tab_says_what_it_is_for() {
     let mut f = fixture();
     let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-    assert_eq!(labels, ["Overview", "Project Files", "Tasks", "Inbox", "Blocks", "Boards", "World Maps", "Resources", "GDD", "Dialogues", "Data Tables", "Localization", "Music", "Media", "Log", "Stats", "Tools", "AI Concepts"]);
+    assert_eq!(labels, ["Overview", "Project Files", "Media", "Tasks", "Inbox", "Design Library", "GDD", "Boards", "World Maps", "Resources", "Dialogues", "Localization", "Data Tables", "Music", "AI Concepts", "Tools", "Log", "Stats"]);
+    let y = |key| f.rt.find(key).unwrap().1;
+    assert!(y("tab:Files") < y("tab:Media") && y("tab:Media") < y("tab:Tasks"));
+    assert!(y("tab:Blocks") < y("tab:GDD"));
     f.click("tab:Overview");
     assert!(f.rt.state.game_shown());
     f.click("tab:Generate");
@@ -5667,19 +5674,52 @@ fn updates_come_from_the_repository_picked_and_a_wrong_folder_is_refused() {
     assert_eq!(ASKED.lock().unwrap().clone(), vec![moved]);
 }
 
-/// The sidebar folds to its pictures and back, and stays as it was left.
 #[test]
-fn the_sidebar_folds_and_the_last_projects_are_one_press_away() {
+fn sidebar_fits_a_small_window_without_losing_the_saved_width() {
+    assert_eq!(Settings::parse("sidebar = \"open\"").sidebar_width, Some(220));
+    assert_eq!(Settings::parse("sidebar = \"folded\"").sidebar_width, Some(60));
+    let mut f = fixture_at((960.0, 640.0), 1.0);
+    assert_eq!(f.rt.presented("sidebar").unwrap().0[2], 60.0);
+    f.rt.update(|s, _| s.settings.sidebar_width = Some(420));
+    f.rt.frame(0.5);
+    f.rt.frame(0.5);
+    assert_eq!(f.rt.presented("sidebar").unwrap().0[2], 240.0);
+    assert_eq!(f.rt.state.settings.sidebar_width, Some(420));
+    let (x, _) = f.rt.find("sidebar-resize").unwrap();
+    assert!((230.0..240.0).contains(&x), "grip at {x}");
+    f.click("tab:Blocks");
+    assert_eq!(f.rt.state.tab, Tab::Blocks);
+}
+
+#[test]
+fn sidebar_resizes_and_the_last_projects_are_one_press_away() {
     let mut f = fixture();
-    let wide = f.rt.presented("sidebar").unwrap().0[2];
-    f.click("sidebar-fold");
-    let narrow = f.rt.presented("sidebar").unwrap().0[2];
-    assert!(narrow < wide && narrow <= 64.0, "{narrow} of {wide}");
-    assert!(fs::read_to_string(f.settings()).unwrap().contains("sidebar = \"folded\""));
+    assert!(f.rt.find("sidebar-fold").is_none());
+    let drag = |f: &mut Fixture, dx: f32| {
+        let (x, y) = f.rt.find("sidebar-resize").unwrap();
+        f.rt.pointer_down(x, y);
+        f.rt.pointer_move(x + dx / 2.0, y);
+        f.rt.pointer_move(x + dx, y);
+        f.rt.pointer_up(x + dx, y);
+        f.rt.frame(0.5);
+        f.rt.frame(0.5);
+    };
+    let width = |f: &Fixture| f.rt.presented("sidebar").unwrap().0[2];
+    drag(&mut f, 80.0);
+    assert_eq!(width(&f), 300.0);
+    assert_eq!(Settings::load(&f.settings()).sidebar_width, Some(300));
+    drag(&mut f, 400.0);
+    assert_eq!(width(&f), 420.0);
+    drag(&mut f, -350.0);
+    assert_eq!(width(&f), 60.0);
     f.click("tab:Tasks");
-    assert_eq!(f.rt.state.tab, cedarhub::app::Tab::Tasks, "the folded sidebar still switches");
-    f.click("sidebar-fold");
-    assert!(fs::read_to_string(f.settings()).unwrap().contains("sidebar = \"open\""));
+    assert_eq!(f.rt.state.tab, Tab::Tasks);
+    f.rt.update(|_, tx| tx.focus("sidebar-resize", true));
+    f.rt.frame(0.0);
+    f.rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    f.rt.frame(0.1);
+    assert_eq!(width(&f), 220.0);
+    assert_eq!(Settings::load(&f.settings()).sidebar_width, Some(220));
 
     // The card of the project lists the folders opened before, not the one that is open.
     let other = f.tmp.path().join("second");
@@ -7866,4 +7906,20 @@ fn cedar_menu_and_editor_keep_their_own_defaults() {
     assert_eq!(f.rt.state.settings.font_ui, "");
     assert!(f.rt.state.settings.font_text.is_empty());
     f.click("settings-close");
+}
+
+#[test]
+fn pixel_menu_layout_keeps_navigation_and_actions_in_the_window() {
+    for (size, scale) in [((960.0, 640.0), 1.0), ((1440.0, 900.0), 2.0), ((1720.0, 1300.0), 1.0)] {
+        let mut f = fixture_at(size, scale);
+        f.rt.update(|s, _| s.set_skin("cedar"));
+        f.rt.frame(0.1);
+        f.click("tab:Tasks");
+        for key in ["palette-open", "tab:Tasks", "task-new", "task-view:board", "settings"] {
+            let (x, y) = f.rt.find(key).unwrap_or_else(|| panic!("missing {key} at {size:?}"));
+            assert!(x >= 0.0 && x < size.0 && y >= 0.0 && y < size.1, "{key} outside {size:?} at {x}, {y}");
+        }
+        f.click("tab:Overview");
+        assert!(f.rt.find("game-banner").is_some() && f.rt.find("game-next").is_some());
+    }
 }
