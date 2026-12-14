@@ -83,6 +83,7 @@ pub fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
         .on_press(|s: &mut State| s.open_unity_editor()));
     let chat = tool("chat-toggle", "chat", "AI chat", if s.settings.chat_open { "Hide the AI chat" } else { "Show the AI chat beside the work" }, s.settings.chat_open)
         .checked(s.settings.chat_open).on_press(|s: &mut State| s.toggle_chat());
+    let note = tool("capture-open-dialog", "concepts", "Note", "Keep an idea, a task, a bug or a decision before it is gone (Cmd+J)", false).on_press(|s: &mut State| s.ask_capture());
     let keys = if cfg!(target_os = "macos") { "Cmd K" } else { "Ctrl K" };
     let search = row().key("palette-open").role("button").label("Search and commands").help("Find a file, a task, a block, a tag or a command (Cmd+K)").focusable(true)
         .w_full().max_w(440.0).h(34.0).px(12.0).gap(10.0).items_center().cut(t.bg, t.line_dim).hot(t).focus_ring(2.0, 2.0, t.focus)
@@ -104,6 +105,7 @@ pub fn top_bar(s: &State, t: &Theme, inset: f32) -> El {
             .children(super::focus::chip(s, t))
             .children(update)
             .children(unity)
+            .children(s.root.is_some().then_some(note))
             .child(chat))
 }
 

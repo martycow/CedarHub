@@ -77,6 +77,8 @@ pub fn tools(propose: bool) -> Value {
         tool("whats_next", "What to do next", "The three open tasks to take first: overdue ones, then what is in progress, then by priority and due date. Says why each is there.", json!({}), json!([])),
         tool("daily_summary", "Daily summary", "Today in the project: tasks done and added today, what is overdue or due within a week, what waits in the Inbox, and the three tasks to take next.", json!({}), json!([])),
         tool("search_project", "Search the project", "Finds the tasks, design blocks, design documents and text files that hold the words of a question, best match first, each with the line that matched. Read a hit with get_record or read_file.", json!({ "question": { "type": "string", "description": "A question or a few words." } }), json!(["question"])),
+        tool("unity_references", "Who uses a Unity asset", "For one file of the Unity project: the scenes, prefabs, materials and other assets that name it by GUID, and what it names itself; for a script, the prefabs and scenes it sits on. Read from the files; loading by path in code is not seen. For missing references and unused assets use project_check.",
+            json!({ "path": { "type": "string", "description": "A file path relative to the project root, such as Game/Assets/Player.prefab." } }), json!(["path"])),
         tool("search_media", "Search media files", "Lists the pictures, sounds, videos and 3D models of the project with their tags, stars and descriptions. Every word of the query must be in a file's name, description or tags; #tag is a tag spelled in full. With no query, every media file. At most 50 files, best rated first.",
             json!({
                 "query": { "type": "string", "description": "Words and #tags. Every one must match." },
@@ -86,6 +88,13 @@ pub fn tools(propose: bool) -> Value {
         tool("media_info", "About one media file", "What the user keeps about one picture, sound, video or model: its size, tags, stars (0 to 3), description and comments and, for a generated file, the prompt and the settings it was made with.", json!({ "path": { "type": "string", "description": "The file path relative to the project root." } }), json!(["path"])),
         tool("list_tags", "List tags", "The tags in use: those on media files and those on tasks, each with how many files or tasks carry it.", json!({}), json!([])),
         tool("list_proposals", "List waiting proposals", "The proposals that wait in the user's Inbox (from MCP clients and CedarHub's own AI): who sent each, what it would do, and its title. The user applies or rejects them in CedarHub.", json!({}), json!([])),
+        tool("find_links", "What a thing is tied to", "Everything that touches one task, design block, design document or file: links made by hand, [[...]] links in both directions, texts that only name it or that it only names, and where it stands on boards, world maps and in design documents. Use it before changing or removing something.",
+            json!({ "id": { "type": "string", "description": "The id of a task, block or document." }, "path": { "type": "string", "description": "In place of an id: a file path relative to the project root." } }), json!([])),
+        tool("project_check", "Check the project", "Loose ends of the project found by plain rules, without AI: pictures and links that lead nowhere, overdue and forgotten tasks, empty milestones and blocks, documents behind their blocks, a block and a file of one name that say different things, duplicate and leftover files. What the user marked as no problem is left out. Each line: rule, what, detail, and the id or path to read.",
+            json!({
+                "rule": { "type": "string", "enum": crate::check::Rule::ALL.map(|r| r.id()), "description": "Only findings of this rule." },
+                "offset": { "type": "integer", "minimum": 0, "description": "How many findings to pass over, to read on after the first 60." },
+            }), json!([])),
         tool("unity_status", "Unity project status", "What the Unity project inside the project folder holds, read from its files: editor version, asset counts, build scenes, packages, and what CedarHub has exported into Assets/CedarHub. It does not ask the running editor.", json!({}), json!([])),
     ]);
     if propose {
@@ -310,6 +319,116 @@ impl Server {
             };
             format!("{} | {what} | {} | from {}\n", p.created_at, p.title, p.source)
         }).collect())
+    }
+
+    /// Every tie of one thing, by kind of tie.
+    fn find_links(&self, args: &Value) -> ToolResult {
+        use crate::find::{self, Ref};
+        const EACH: usize = 50;
+        let e = |e: crate::store::StoreError| e.to_string();
+        let store = self.store()?;
+        let (tasks, blocks, documents) = match &store {
+            Some(s) => (s.tasks().map_err(e)?, s.blocks().map_err(e)?, s.documents().map_err(e)?),
+            None => Default::default(),
+        };
+        let here = match (args.get("id").and_then(Value::as_str), args.get("path").and_then(Value::as_str)) {
+            (Some(id), None) if tasks.iter().any(|t| t.id == id) => Ref::Record(Kind::Task, id.to_string()),
+            (Some(id), None) if blocks.iter().any(|b| b.id == id) => Ref::Record(Kind::Block, id.to_string()),
+            (Some(id), None) if documents.iter().any(|d| d.id == id) => Ref::Document(id.to_string()),
+            (Some(id), None) => return Err(format!("No record has the id {id}. Use list_records to find ids.")),
+            (None, Some(path)) => {
+                let rel = Server::visible(path)?;
+                if self.root.size(rel).is_none() {
+                    return Err(format!("{path} is not a file of the project."));
+                }
+                Ref::File(rel.to_path_buf())
+            }
+            _ => return Err("Give either id or path.".to_string()),
+        };
+        let name = |at: &Ref| match at {
+            Ref::File(rel) => format!("file | {}", crate::workspace::slashed(rel)),
+            Ref::Record(Kind::Task, id) => format!("task | {} | {id}", tasks.iter().find(|t| t.id == *id).map_or("", |t| &t.title)),
+            Ref::Record(_, id) => format!("block | {} | {id}", blocks.iter().find(|b| b.id == *id).map_or("", |b| &b.title)),
+            Ref::Document(id) => format!("document | {} | {id}", documents.iter().find(|d| d.id == *id).map_or("", |d| &d.title)),
+        };
+        let web = crate::mentions::web(&find::scan(&self.root), &blocks, &tasks, &documents, &crate::unity::project_dirs(&self.root));
+        let to = |pairs: &[(Ref, Ref)]| pairs.iter().filter(|(_, to)| *to == here).map(|(from, _)| name(from)).collect::<Vec<_>>();
+        let from = |pairs: &[(Ref, Ref)]| pairs.iter().filter(|(from, _)| *from == here).map(|(_, to)| name(to)).collect::<Vec<_>>();
+        let mut parts = vec![("Links to", from(&web.links)), ("Linked from", to(&web.links)), ("Names without a link", from(&web.named)), ("Named without a link in", to(&web.named))];
+        if let Some(store) = &store {
+            let (id, target) = match &here {
+                Ref::File(rel) => (store.known_file(rel).map_err(e)?, crate::workspace::slashed(rel)),
+                Ref::Record(_, id) | Ref::Document(id) => (Some(id.clone()), id.clone()),
+            };
+            let by_hand = match id {
+                Some(id) => store.linked(&id).map_err(e)?.into_iter().map(|l| format!("{} | {} | {}", l.kind.id(), l.title, l.id)).collect(),
+                None => Vec::new(),
+            };
+            parts.insert(0, ("Linked by hand", by_hand));
+            let mut places = Vec::new();
+            for kind in ["board", "map"] {
+                for board in store.boards(kind).map_err(e)? {
+                    let times = store.board_items(&board.id).map_err(e)?.iter().filter(|i| i.target == target).count();
+                    if times > 0 {
+                        places.push(format!("{kind} | {} | {times} times", board.title));
+                    }
+                }
+            }
+            for d in &documents {
+                if store.sections(&d.id).map_err(e)?.iter().any(|s| s.block_id == target) {
+                    places.push(format!("design document | {} | {}", d.title, d.id));
+                }
+            }
+            parts.push(("Stands in", places));
+        }
+        let mut out = format!("{}\n", name(&here));
+        for (title, lines) in parts.into_iter().filter(|(_, lines)| !lines.is_empty()) {
+            out.push_str(&format!("\n{title}:\n"));
+            for line in lines.iter().take(EACH) {
+                out.push_str(&format!("- {line}\n"));
+            }
+            if lines.len() > EACH {
+                out.push_str(&format!("... and {} more\n", lines.len() - EACH));
+            }
+        }
+        if out.lines().count() == 1 {
+            out.push_str("\nNothing is tied to it.\n");
+        }
+        Ok(out)
+    }
+
+    /// The project check, as Stats shows it.
+    fn project_check(&self, args: &Value) -> ToolResult {
+        use crate::check::{At, Rule};
+        const PAGE: usize = 60;
+        let rule = match args.get("rule").and_then(Value::as_str) {
+            Some(id) => Some(Rule::ALL.into_iter().find(|r| r.id() == id).ok_or(format!("rule must be one of: {}", Rule::ALL.map(|r| r.id()).join(", ")))?),
+            None => None,
+        };
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let store = self.store()?;
+        let report = crate::check::run(&self.root, store.as_ref()).map_err(|e| e.to_string())?;
+        let found: Vec<_> = report.findings.iter().filter(|f| rule.is_none_or(|r| f.rule == r)).collect();
+        let mut out = format!("{} findings", found.len());
+        if report.skipped > 0 {
+            out.push_str(&format!(" ({} more were marked as no problem by the user)", report.skipped));
+        }
+        out.push('\n');
+        for f in found.iter().skip(offset).take(PAGE) {
+            let at = match &f.at {
+                At::Ref(crate::find::Ref::File(rel)) => format!("path {}", crate::workspace::slashed(rel)),
+                At::Ref(crate::find::Ref::Record(_, id) | crate::find::Ref::Document(id)) => format!("id {id}"),
+                At::Board { map, board, .. } => format!("{} {board}", if *map { "map" } else { "board" }),
+            };
+            out.push_str(&format!("{} | {} | {} | {at}\n", f.rule.id(), f.what, f.detail));
+        }
+        if found.len() > offset + PAGE {
+            out.push_str(&format!("... {} more: call again with offset {}.\n", found.len() - offset - PAGE, offset + PAGE));
+        }
+        for note in &report.notes {
+            out.push_str(&format!("Note: {note}\n"));
+        }
+        Ok(out)
     }
 
     /// Stores a proposal in the project's inbox. This is the only write the server can make.
@@ -582,6 +701,30 @@ impl Server {
         Ok(out)
     }
 
+    fn unity_references(&self, args: &Value) -> ToolResult {
+        const EACH: usize = 100;
+        let path = args.get("path").and_then(Value::as_str).ok_or("path is required")?;
+        let rel = Server::visible(path)?;
+        let refs = crate::refs::read(&self.root).ok_or("The project folder holds no Unity project.")?;
+        if !refs.knows(rel) {
+            return Err(format!("{path} is not an asset of the Unity project (a file in Assets with a .meta file)."));
+        }
+        let mut out = String::new();
+        for (title, files) in [("Used by", refs.used_by(rel)), ("Uses", refs.uses(rel))] {
+            out.push_str(&format!("{title} ({}):\n", files.len()));
+            for file in files.iter().take(EACH) {
+                out.push_str(&format!("- {}\n", crate::workspace::slashed(file)));
+            }
+            if files.len() > EACH {
+                out.push_str(&format!("... and {} more\n", files.len() - EACH));
+            }
+        }
+        for note in &refs.notes {
+            out.push_str(&format!("Note: {note}\n"));
+        }
+        Ok(out)
+    }
+
     /// A project path from a tool argument. Hidden entries (`.cedarhub`, `.git`, `.env`) are
     /// not served; the root boundary itself is kept by `Root`.
     fn visible(path: &str) -> Result<&Path, String> {
@@ -629,6 +772,9 @@ impl Server {
             "whats_next" => self.whats_next(),
             "daily_summary" => self.daily_summary(),
             "search_project" => self.search(args),
+            "find_links" => self.find_links(args),
+            "project_check" => self.project_check(args),
+            "unity_references" => self.unity_references(args),
             "unity_status" => self.unity_status(),
             "search_media" => self.search_media(args),
             "media_info" => self.media_info(args),
@@ -803,7 +949,7 @@ mod tests {
         let v = ask(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let tools = v["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["project_overview", "list_records", "get_record", "list_files", "read_file", "whats_next", "daily_summary", "search_project", "search_media", "media_info", "list_tags", "list_proposals", "unity_status"]);
+        assert_eq!(names, ["project_overview", "list_records", "get_record", "list_files", "read_file", "whats_next", "daily_summary", "search_project", "unity_references", "search_media", "media_info", "list_tags", "list_proposals", "find_links", "project_check", "unity_status"]);
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], true, "{}", tool["name"]);
             assert_eq!(tool["inputSchema"]["type"], "object");
@@ -838,6 +984,43 @@ mod tests {
         assert_eq!(call(&server, "list_files", json!({})), ("notes/\n".to_string(), false));
         assert_eq!(call(&server, "list_files", json!({ "dir": "notes" })).0, "notes/relay.md\n");
         assert_eq!(call(&server, "read_file", json!({ "path": "notes/relay.md" })), ("# Relay\n".to_string(), false));
+    }
+
+    #[test]
+    fn every_tie_of_a_thing_is_told() {
+        let (tmp, server, block, doc) = project();
+        std::fs::write(tmp.path().join("project/notes/keeper.md"), "The night watch is long. [[relay]]\n").unwrap();
+        let (text, failed) = call(&server, "find_links", json!({ "id": block }));
+        assert!(!failed && text.starts_with(&format!("block | Night watch | {block}\n\nLinked by hand:\n- task | Record the wind")), "{text}");
+        assert!(text.contains("Named without a link in:\n- file | notes/keeper.md\n") && text.contains(&format!("Stands in:\n- design document | Game | {doc}\n")), "{text}");
+        assert!(call(&server, "find_links", json!({ "path": "notes/relay.md" })).0.contains("Linked from:\n- file | notes/keeper.md\n"));
+        for wrong in [json!({}), json!({ "id": "nope" }), json!({ "path": ".cedarhub/cedarhub.db" }), json!({ "path": "../x" })] {
+            assert!(call(&server, "find_links", wrong).1);
+        }
+    }
+
+    #[test]
+    fn a_unity_asset_tells_who_uses_it() {
+        let (tmp, server, _, _) = project();
+        assert!(call(&server, "unity_references", json!({ "path": "Game/Assets/Lamp.cs" })).1, "no Unity project yet");
+        crate::refs::tests::sample(&tmp.path().join("project"));
+        let (text, failed) = call(&server, "unity_references", json!({ "path": "Game/Assets/Lamp.prefab" }));
+        assert!(!failed);
+        assert_eq!(text, "Used by (1):\n- Game/Assets/Main.unity\nUses (1):\n- Game/Assets/Lamp.cs\n");
+        assert!(call(&server, "unity_references", json!({ "path": "notes/relay.md" })).1);
+    }
+
+    #[test]
+    fn the_check_is_answered_by_rule_and_in_pages() {
+        let (tmp, server, _block, doc) = project();
+        let (text, failed) = call(&server, "project_check", json!({}));
+        assert!(!failed && text.contains(&format!("stale_document | Game | 1 of 1 sections: Night watch | id {doc}\n")), "{text}");
+        let links: String = (0..70).map(|i| format!("[[No {i}]]\n")).collect();
+        std::fs::write(tmp.path().join("project/notes/links.md"), links).unwrap();
+        let (text, _) = call(&server, "project_check", json!({ "rule": "broken_link" }));
+        assert!(text.starts_with("70 findings\nbroken_link | notes/links.md | No 0 | path notes/links.md\n") && text.ends_with("... 10 more: call again with offset 60.\n"), "{text}");
+        assert_eq!(call(&server, "project_check", json!({ "rule": "broken_link", "offset": 60 })).0.lines().count(), 11);
+        assert!(call(&server, "project_check", json!({ "rule": "nothing" })).1);
     }
 
     #[test]
@@ -919,11 +1102,11 @@ mod tests {
         let server = Server::open(&dir, true).unwrap();
         let v = ask(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 20);
         for (i, tool) in tools.iter().enumerate() {
             let name = tool["name"].as_str().unwrap();
-            // The thirteen reading tools come first; the rest store a proposal.
-            assert_eq!(tool["annotations"]["readOnlyHint"], i < 13, "{name}");
+            // The sixteen reading tools come first; the rest store a proposal.
+            assert_eq!(tool["annotations"]["readOnlyHint"], i < 16, "{name}");
             assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
         }
         ask(&server, json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "probe", "version": "1" } } }));
@@ -1029,7 +1212,7 @@ mod tests {
         };
         // No file: everything that reads, nothing that proposes.
         let read = tool_names().iter().filter(|(_, read)| *read).count();
-        assert_eq!(read, 13);
+        assert_eq!(read, 16);
         assert_eq!(names(&server).len(), read);
         // One tool off: not listed, and refused by name.
         fs::write(&path, "mcp_off = \"read_file,nonsense\"\n").unwrap();

@@ -20,7 +20,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -69,7 +69,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 17] = ["
+const MIGRATIONS: [&str; 18] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -401,6 +401,12 @@ CREATE TABLE block_category (
     position INTEGER NOT NULL DEFAULT 0,
     level    INTEGER NOT NULL DEFAULT 0,
     color    INTEGER NOT NULL DEFAULT 0
+);
+", "
+-- Version 19: the findings of the project check the user waved off, by their keys.
+CREATE TABLE check_skip (
+    key  TEXT PRIMARY KEY,
+    at   TEXT NOT NULL
 );
 "];
 
@@ -932,13 +938,18 @@ impl Store {
         Store::open_at(root)
     }
 
-    fn open_at(root: &Root) -> Result<Store> {
-        // A `.cedarhub` that is a link out of the project must not receive the data.
+    /// The folder of the database. A `.cedarhub` that is a link out of the project must not
+    /// receive the data.
+    pub fn dir(root: &Root) -> Result<PathBuf> {
         let dir = fs::canonicalize(root.path().join(DIR))?;
         if !dir.starts_with(root.path()) {
             return Err(StoreError::Outside(PathBuf::from(DIR)));
         }
-        Store::init(Connection::open(dir.join(FILE))?)
+        Ok(dir)
+    }
+
+    fn open_at(root: &Root) -> Result<Store> {
+        Store::init(Connection::open(Store::dir(root)?.join(FILE))?)
     }
 
     /// Opens the database of `root` for reading only: nothing is created and nothing is
@@ -957,10 +968,7 @@ impl Store {
         if !Store::path(root).is_file() {
             return Ok(None);
         }
-        let dir = fs::canonicalize(root.path().join(DIR))?;
-        if !dir.starts_with(root.path()) {
-            return Err(StoreError::Outside(PathBuf::from(DIR)));
-        }
+        let dir = Store::dir(root)?;
         let flags = if write { rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE } else { rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY };
         let conn = Connection::open_with_flags(dir.join(FILE), flags)?;
         // The app may hold the file while it writes.
@@ -1418,6 +1426,30 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The findings of the project check that were waved off.
+    pub fn check_skips(&self) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare("SELECT key FROM check_skip")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn skip_check(&self, key: &str) -> Result<()> {
+        self.conn.execute(&format!("INSERT OR REPLACE INTO check_skip (key, at) VALUES (?1, {NOW})"), params![key])?;
+        Ok(())
+    }
+
+    pub fn clear_check_skips(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM check_skip", [])?;
+        Ok(())
+    }
+
+    /// How many whole days ago each task was changed last.
+    pub fn days_untouched(&self) -> Result<Vec<(String, i64)>> {
+        let mut q = self.conn.prepare("SELECT id, CAST(julianday('now') - julianday(updated_at) AS INTEGER) FROM entity WHERE kind = 'task'")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn add_block(&self, title: &str) -> Result<String> {
         let title = check_title(title)?;
         let tx = self.conn.unchecked_transaction()?;
@@ -1592,7 +1624,7 @@ impl Store {
     /// The id of the reference to the project file `rel`, created when there is none.
     pub fn file_ref(&self, rel: &Path) -> Result<String> {
         let path = crate::workspace::slashed(rel);
-        if let Some(id) = self.conn.query_row("SELECT id FROM file_ref WHERE rel_path = ?1", params![path], |r| r.get(0)).optional()? {
+        if let Some(id) = self.known_file(rel)? {
             return Ok(id);
         }
         let tx = self.conn.unchecked_transaction()?;
@@ -1600,6 +1632,11 @@ impl Store {
         self.conn.execute("INSERT INTO file_ref (id, rel_path) VALUES (?1, ?2)", params![id, path])?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// The id of a project file something is linked to, when it has one. Only reads.
+    pub fn known_file(&self, rel: &Path) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT id FROM file_ref WHERE rel_path = ?1", params![crate::workspace::slashed(rel)], |r| r.get(0)).optional()?)
     }
 
     /// The project path a file reference points to.

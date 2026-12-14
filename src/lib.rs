@@ -8,18 +8,24 @@
 pub mod ai;
 pub mod app;
 pub mod audio;
+pub mod backup;
 pub mod bench;
 pub mod blender;
 pub mod board;
+pub mod capture;
 pub mod chat;
+pub mod check;
+pub mod refs;
 pub mod relief;
 pub mod context;
 pub mod craft;
 pub mod dialogue;
 pub mod document;
+pub mod drafts;
 pub mod exports;
 pub mod focus;
 pub mod goals;
+pub mod safety;
 pub mod scripts;
 pub mod sheets;
 pub mod term;
@@ -34,6 +40,7 @@ pub mod markdown;
 pub mod http;
 pub mod macros;
 pub mod mcp;
+pub mod mentions;
 pub mod mcp_client;
 pub mod settings;
 pub mod sounds;
@@ -466,6 +473,61 @@ pub fn build_in(family: &'static str) -> App<State> {
             ("settings-ai", |s| { s.settings_page = app::SettingsPage::Ai; scene(s, false, false, true) }),
             ("settings-generation", |s| { s.settings_page = app::SettingsPage::Generation; scene(s, false, false, true) }),
             ("settings-mcp", |s| { s.settings_page = app::SettingsPage::Mcp; scene(s, false, false, true) }),
+            ("settings-data", |s| {
+                s.settings_page = app::SettingsPage::Data;
+                categories_scene(s);
+                scene(s, false, false, true);
+                s.back_up_here();
+            }),
+            ("check", |s| {
+                categories_scene(s);
+                if let Some(root) = s.root.clone() {
+                    let _ = std::fs::write(root.path().join("Docs/Night watch.md"), "# Night watch\n\nThe keeper sleeps. See [[The keeper]].\n\n![Map](../Art/old map.png)\n");
+                    s.set_tab(app::Tab::Stats);
+                    s.check.answer.cancel();
+                    s.check.shown = true;
+                    s.check.report = store::Store::open_read_only(&root).ok().and_then(|store| check::run(&root, store.as_ref()).ok());
+                }
+            }),
+            ("overview-check", |s| {
+                s.check.forget();
+                s.check.report = s.root.as_ref().and_then(|root| check::run(root, None).ok());
+                s.set_tab(app::Tab::Overview);
+                s.check.answer.cancel();
+            }),
+            ("mentions", |s| {
+                categories_scene(s);
+                let Some(store) = s.root.as_ref().and_then(|root| store::Store::open(root).ok().flatten()) else { return };
+                let _ = store.add_block_with("Keeper", "Characters", "The keeper fills the lamp before the night watch. Fog comes from the sea, and Russell hides from it.");
+                s.reload_records();
+                s.refresh_links();
+                if let Some(id) = s.blocks.iter().find(|b| b.title == "Keeper").map(|b| b.id.clone()) {
+                    s.open_record(store::Kind::Block, &id);
+                }
+            }),
+            ("unity-ties", |s| {
+                let Some(root) = s.root.clone() else { return };
+                s.check.forget();
+                s.check.report = check::run(&root, None).ok();
+                let script = s.check.report.as_ref().and_then(|r| r.unity.as_ref()).and_then(|r| r.assets.iter().filter(|a| a.path.extension().is_some_and(|x| x == "cs")).map(|a| (r.used_by(&a.path).len(), a.path.clone())).max_by_key(|(n, _)| *n));
+                if let Some((_, rel)) = script {
+                    s.set_tab(app::Tab::Files);
+                    s.open(&rel);
+                }
+            }),
+            ("capture", |s| {
+                scene(s, false, false, false);
+                s.ask_capture();
+                s.capture.text = rune::TextEdit::new("A fog that hides the gate\nIt lifts when the lamp is lit. Maybe it comes back when the oil runs out.");
+            }),
+            ("recover", |s| {
+                scene(s, true, false, false);
+                s.keep_unsaved();
+                // As after a crash: the text was kept and the window never closed.
+                s.safety = Default::default();
+                s.doc = None;
+                s.find_unsaved();
+            }),
             ("settings-updates", |s| { s.settings_page = app::SettingsPage::Updates; scene(s, false, false, true) }),
             // The wizard of a new project: its first step, and the one with the presets.
             ("wizard", |s| s.open_wizard()),
@@ -1087,12 +1149,16 @@ pub fn build_in(family: &'static str) -> App<State> {
             if let Some(next) = next {
                 tx.wake_after(next);
             }
+            let (kept, next) = s.safety_tick();
+            if let Some(next) = next {
+                tx.wake_after(next);
+            }
             let (step, next) = s.macro_tick(tx);
             if let Some(next) = next {
                 tx.wake_after(next);
             }
             let played = s.play.run.as_ref().is_some_and(|r| r.script.poll(now, tx));
-            changed | pulled | beat | second | step | played
+            changed | pulled | beat | second | kept | step | played
         }),
         ..AppSpec::new("CedarHub", WINDOW_SIZE, init, ui::view::view)
     };
@@ -1110,6 +1176,7 @@ pub fn build_in(family: &'static str) -> App<State> {
                 CloseResponse::Defer
             } else {
                 s.settle();
+                s.let_go();
                 CloseResponse::Close
             }
         })
@@ -1119,6 +1186,7 @@ pub fn build_in(family: &'static str) -> App<State> {
                 QuitResponse::Defer
             } else {
                 s.settle();
+                s.let_go();
                 QuitResponse::Quit
             }
         })

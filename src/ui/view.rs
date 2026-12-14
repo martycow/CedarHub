@@ -503,11 +503,12 @@ pub(super) fn status_tag(t: &Theme, status: &str) -> Option<El> {
     }
 }
 
-/// The `[[...]]` links of the text on screen and the texts that link to it. `None` when
-/// there are neither.
+/// The `[[...]]` links of the text on screen, the texts that link to it, and names on either
+/// side that are not links yet. `None` when there is nothing of it.
 pub(super) fn wiki_row(s: &State, t: &Theme) -> Option<El> {
     let (out, back) = (s.links_here(), s.backlinks_here());
-    if out.is_empty() && back.is_empty() {
+    let (named, named_in) = (&s.named.here, s.named_in());
+    if out.is_empty() && back.is_empty() && named.is_empty() && named_in.is_empty() {
         return None;
     }
     let chip = |key: String, name: String, to: Option<crate::find::Ref>| {
@@ -536,8 +537,58 @@ pub(super) fn wiki_row(s: &State, t: &Theme) -> Option<El> {
             }
         }
     }
+    if !named.is_empty() {
+        line = line.child(label("Named here"));
+        for (i, mention) in named.iter().take(6).enumerate() {
+            let to = mention.to.clone();
+            line = line.child(row().key(format!("wiki-add:{i}")).role("button").label(format!("Make {} a link", mention.link)).help("Make the first mention a [[link]]; nothing is written before Save").focusable(true)
+                .h(26.0).px(8.0).gap(5.0).items_center().max_w(220.0).cut(t.paper, t.paper_line).hot(t).focus_ring(2.0, 2.0, t.focus)
+                .child(text("+").font(t.strong).color(t.accent)).child(text(mention.link.clone()).font(t.body).color(t.ink_muted).truncate())
+                .on_press_tx(move |s: &mut State, tx| {
+                    s.link_mention(&to);
+                    // Back in the text, so that Undo takes the link back.
+                    tx.focus(if s.tab == Tab::Files { "editor" } else { "record-body" }, false);
+                }));
+        }
+    }
+    if !named_in.is_empty() {
+        line = line.child(label("Named in"));
+        for (i, from) in named_in.into_iter().take(6).enumerate() {
+            if let Some(name) = s.ref_title(&from) {
+                line = line.child(chip(format!("wiki-in:{i}"), name, Some(from)).help("It says this name without linking to it"));
+            }
+        }
+    }
     Some(el().w_full().px(22.0).border_sides([1.0, 0.0, 0.0, 0.0], t.edge).child(line.child(spacer())
         .child(button(t, "wiki-graph", "Graph", false, true).label("Link graph").h(26.0).px(10.0).on_press(|s: &mut State| s.ask_graph()))))
+}
+
+/// What uses a file of the Unity project, and what it uses, as chips that lead there. `None`
+/// for other files.
+pub(super) fn unity_ties(s: &State, t: &Theme, rel: &std::path::Path) -> Option<El> {
+    const SHOWN: usize = 8;
+    let (by, uses) = s.unity_ties(rel)?;
+    let mut line = row().key("unity-ties").w_full().gap(8.0).items_center().flex_wrap();
+    if by.is_empty() && uses.is_empty() {
+        return Some(line.child(text("No asset of the Unity project uses this file. Code may still do.").key("unity-ties-none").font(t.small).color(t.ink_muted).w_full().wrap_anywhere()));
+    }
+    for (name, key, files) in [("Used by", "unity-by", by), ("Uses", "unity-uses", uses)] {
+        if files.is_empty() {
+            continue;
+        }
+        line = line.child(caption(t, name, t.ink_muted));
+        for (i, path) in files.iter().take(SHOWN).enumerate() {
+            let (go, shown) = (path.to_path_buf(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            line = line.child(row().key(format!("{key}:{i}")).role("link").label(format!("Open {shown}")).help(crate::workspace::slashed(path)).focusable(true)
+                .h(26.0).px(8.0).items_center().max_w(250.0).cut(t.paper_inset, t.edge).hot(t).focus_ring(2.0, 2.0, t.focus)
+                .child(text(shown).font(t.body).color(t.ink).truncate())
+                .on_press_tx(move |s: &mut State, tx| s.go(&crate::find::Ref::File(go.clone()), tx)));
+        }
+        if files.len() > SHOWN {
+            line = line.child(text(format!("and {} more", files.len() - SHOWN)).font(t.small).color(t.ink_muted));
+        }
+    }
+    Some(line)
 }
 
 // ── Tasks and design blocks ─────────────────────────────────────────────────────────────────
@@ -755,6 +806,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.prompt == Some(Prompt::Palette) && !ev.mods.alt && !ev.mods.cmd && matches!(ev.key, Key::Up | Key::Down) {
         s.palette_step(if ev.key == Key::Up { -1 } else { 1 });
+        return true;
+    }
+    if s.prompt == Some(Prompt::Capture) && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+        s.capture_keep(false, tx);
+        return true;
+    }
+    if ev.is_command('j') && !ev.mods.shift && s.prompt.is_none() {
+        s.ask_capture();
         return true;
     }
     if s.prompt == Some(Prompt::NewTask) && s.calendar.is_none() && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {

@@ -23,6 +23,7 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Link => link(s, t),
         Prompt::Tags => tags(s, t),
         Prompt::NewTask => super::newtask::dialog(s, t),
+        Prompt::Capture => super::capture::dialog(s, t),
         Prompt::Picture => picture(s, t),
         Prompt::Palette => palette(s, t),
         Prompt::Graph => graph(s, t),
@@ -46,6 +47,7 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Presets => presets(s, t),
         Prompt::UnityEditor => unity(s, t),
         Prompt::NewProject => wizard(s, t),
+        Prompt::Recover => recover(s, t),
         _ => question(s, t, prompt),
     }
 }
@@ -96,6 +98,12 @@ fn question(s: &State, t: &Theme, prompt: &Prompt) -> El {
         }
         Prompt::ToUnity(rel) => shown("Copy into Unity", "unity", format!("Copy {} into {}/ of the Unity project? Nothing is replaced and the file here stays. Unity imports the copy and writes its .meta file when its window is next active.", rel.display(), s.unity_import_dir().unwrap_or_default().display()),
             vec![button(t, "prompt-to-unity", "Copy", true, false).on_press(|s: &mut State| s.to_unity_confirm())]),
+        Prompt::RestoreCopy(path) => {
+            let copy = s.safety.copies.iter().find(|c| &c.backup.path == path);
+            let (when, holds) = copy.map(|c| (c.when.clone(), c.holds.clone().unwrap_or_default())).unwrap_or_default();
+            shown("Restore this copy?", "files", format!("Every task, block, document, board and dialogue goes back to what it was on {when} ({holds}), and so does the project brief. Files of the project are not touched. What is there now is kept as a copy first, so this can be undone the same way."),
+                vec![button(t, "prompt-restore", "Restore", true, false).on_press(|s: &mut State| s.restore_confirm())])
+        }
         Prompt::GitInit => shown("Create a git repository", "log", format!("Run git init in {}? It adds a hidden .git folder and, when there is none, a .gitignore that leaves out what Unity and the system make anew. Nothing is committed and nothing goes online.", s.root.as_ref().map(|r| r.path().display().to_string()).unwrap_or_default()),
             vec![button(t, "prompt-git-init", "Create", true, false).on_press(|s: &mut State| s.git_init_confirm())]),
         Prompt::Update => shown("Update CedarHub", "flag", format!("Take the new commits (git pull --ff-only in {}), build a release there and replace {}? It takes a few minutes and writes outside the project: only that app is replaced. CedarHub keeps running; the new build starts when you quit and open it again.",
@@ -129,6 +137,33 @@ fn question(s: &State, t: &Theme, prompt: &Prompt) -> El {
         }
         _ => unreachable!("has a dialog of its own"),
     }
+}
+
+/// Text an earlier run left unsaved: each goes back into its editor or is let go.
+fn recover(s: &State, t: &Theme) -> El {
+    use crate::drafts::Place;
+    let mut list = col().w_full().gap(10.0);
+    for (i, u) in s.safety.found.iter().enumerate() {
+        let (what, art) = match u.place {
+            Place::File => ("File", "doc"),
+            Place::Task => ("Task", "tasks"),
+            Place::Block => ("Block", "block"),
+            Place::Game => ("Overview", "overview"),
+        };
+        let name = if u.name.trim().is_empty() { "Untitled".to_string() } else { u.name.clone() };
+        let start: String = u.main().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+        let when = crate::store::local_stamp(u.at).unwrap_or_default();
+        list = list.child(col().key(format!("unsaved:{i}")).role("group").label(format!("{what} {name}")).w_full().gap(8.0).padding(12.0).cut(t.bar, t.line_dim)
+            .child(row().w_full().gap(10.0).items_center().child(sprite(art, 16.0, t.scale))
+                .child(el().w(0.0).grow(1.0).min_w(0.0).child(text(name.clone()).font(t.strong).color(t.text).w_full().wrap_anywhere())))
+            .child(words(t, format!("{what}, {when}. {}", u.size()), t.muted))
+            .children((!start.is_empty()).then(|| words(t, start, t.text)))
+            .child(row().w_full().gap(10.0)
+                .child(button(t, &format!("unsaved-back:{i}"), "Put it back", true, false).label(format!("Put {name} back")).help("Opens it with this text, not saved yet").on_press(move |s: &mut State| s.recover(i)))
+                .child(button(t, &format!("unsaved-drop:{i}"), if s.armed == format!("unsaved:{i}") { "Press again" } else { "Let it go" }, false, false).label(format!("Let {name} go")).on_press(move |s: &mut State| s.forget_unsaved(i)))));
+    }
+    Dialog::new("Text that was not saved", "doc", 620.0).about("CedarHub stopped without closing last time. This was typed and not saved.").held()
+        .open(t, |s: &mut State| s.prompt_cancel(), list, vec![close(t, "Later").autofocus(), gap()])
 }
 
 /// The folder dialog: the project's folders. With a file, a press moves the file there; with

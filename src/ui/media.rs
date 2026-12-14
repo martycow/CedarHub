@@ -273,6 +273,9 @@ fn details(s: &State, t: &Theme, facts: &[(&'static str, &'static str, String)])
                 .on_edit(|s: &mut State| &mut s.asset_desc))
             .scroll_bar_styled(bars(t, true)));
     let mut info = col().key("asset-info").w_full().gap(18.0).child(stars).child(table).child(part("Tags", tags(s, t))).child(description);
+    if let Some(ties) = s.asset.as_ref().and_then(|a| super::view::unity_ties(s, t, &a.rel)) {
+        info = info.child(part("In Unity", ties));
+    }
     if !s.asset_meta.prompt.is_empty() {
         info = info.child(part("Generated from", col().key("asset-generated").w_full().gap(6.0)
             .child(text(s.asset_meta.prompt.clone()).key("asset-prompt").font(t.body).color(t.ink).w_full().wrap_anywhere())

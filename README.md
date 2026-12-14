@@ -19,6 +19,9 @@ A desktop tool for people who make video games. It keeps the project's files, de
 - **Projects.** An overview of the game as the first tab, a wizard for a new empty project, and the folders every project has: Art, Docs, Game, PreProduction (Concept and References), Screenshots.
 - **Files.** Browse the project folder, create, rename, move and delete files. Text is edited in place; Markdown gets a live preview (headings, tables, pictures, Mermaid diagrams) while the source stays as typed; a pasted screenshot is saved into the project and shown in the text. Nothing is written before Save.
 - **Search and links.** `Cmd+K` finds any file, task, block, tag or command, and searches the texts. `[[name]]` links one text to another; each text shows what links to it, and a graph draws all links.
+- **Nothing is lost.** Copies of the project's data are made by themselves and before every upgrade, and can be restored; text that was not saved when CedarHub stopped is offered again.
+- **Quick note.** `Cmd+J` keeps an idea, a task, a bug or a decision from any screen.
+- **Project check.** Finds loose ends by itself: broken links and pictures, overdue and forgotten tasks, copies that say different things, duplicates, lost references and unused assets of the Unity project. Names in a text that could be links are offered as links.
 - **Media.** A gallery of pictures, sounds, videos and 3D models with tags, stars, descriptions and a search. 3D models are shown turning, as views that Blender renders once, and open in a viewer with their textures. The main colours of a picture can be kept as a block or made into your own skin.
 - **Tasks.** A board by status with tags, priorities, due dates and subtasks, and a timeline of due dates with milestones. A commit of the game that names `#12` shows in task 12.
 - **Dev log.** What happened on each day, week or month: tasks done and made, commits, generated files, and a note of your own. The commits of the project stand in a list of their own, and the ones you tick become a dev log, as a plain list or written by AI. A project without git can be made a repository.
@@ -65,7 +68,7 @@ Needs Rust through rustup; `rust-toolchain.toml` pins the version. Developed on 
 |---|---|
 | `cargo run` | Opens CedarHub with the last project folder |
 | `cargo run -- <folder>` | Opens `<folder>` as the project |
-| `cargo test` | Unit and acceptance tests (348 pass, 8 need real tools and are skipped) |
+| `cargo test` | Unit and acceptance tests (368 pass, 8 need real tools and are skipped) |
 | `cargo clippy --all-targets` | Lints (no warnings) |
 | `scripts/install-app.sh` | Builds `CedarHub.app` and installs it into `/Applications` |
 | `scripts/install-app.sh --pull` | Takes the newest commits first, then the same |
@@ -75,7 +78,7 @@ The installed app can also check for new commits and update itself from Settings
 
 ## Main keys
 
-`Cmd+K` search and commands, `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Z` / `Cmd+Shift+Z` undo and redo, `Cmd+B` / `Cmd+I` bold and italic, `Cmd+Shift+F` tidy the Markdown. On Windows, Ctrl stands in for Cmd.
+`Cmd+K` search and commands, `Cmd+J` quick note, `Cmd+O` choose folder, `Cmd+S` save, `Cmd+N` new file, `Cmd+Z` / `Cmd+Shift+Z` undo and redo, `Cmd+B` / `Cmd+I` bold and italic, `Cmd+Shift+F` tidy the Markdown. On Windows, Ctrl stands in for Cmd.
 
 ## Not done yet
 

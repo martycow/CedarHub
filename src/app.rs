@@ -70,6 +70,11 @@ impl Doc {
         self.edit.text != self.baseline
     }
 
+    /// The text as it was saved or loaded last.
+    pub fn baseline(&self) -> &str {
+        &self.baseline
+    }
+
     fn output(&self) -> String {
         if self.crlf { self.edit.text.replace('\n', "\r\n") } else { self.edit.text.clone() }
     }
@@ -371,6 +376,14 @@ impl Draft {
         Draft { id: id.to_string(), kind, title: edit(title), body: edit(body), extra: edit(extra), baseline: [title.to_string(), body.to_string(), extra.to_string()], blocked: edit(""), blocked_kept: String::new(), links: Vec::new() }
     }
 
+    /// Every field, and every field as it was saved last, in one order.
+    pub fn texts(&self) -> Vec<String> {
+        [&self.title, &self.body, &self.extra, &self.blocked].map(|e| e.text.clone()).to_vec()
+    }
+    pub fn saved_texts(&self) -> Vec<String> {
+        self.baseline.iter().chain([&self.blocked_kept]).cloned().collect()
+    }
+
     /// The same with what blocks the task.
     fn blocked_by(self, why: &str) -> Draft {
         Draft { blocked: TextEdit::new(why), blocked_kept: why.to_string(), ..self }
@@ -531,6 +544,12 @@ pub enum Prompt {
     /// Tools: picks a file to open, or names one to save into.
     ToolFile,
     ToolSave,
+    /// Quick capture: an idea, a task, a bug or a decision is typed.
+    Capture,
+    /// Waits for Restore or Cancel before this copy takes the place of the project database.
+    RestoreCopy(PathBuf),
+    /// Text an earlier run left unsaved ([`crate::safety::Safety::found`]): each is restored or let go.
+    Recover,
     /// The document is dirty and `Intent` waits for Save, Discard or Cancel.
     Unsaved(Intent),
     /// The file changed on disk since it was loaded; Save waits for Overwrite, Reload or Cancel.
@@ -685,11 +704,12 @@ pub enum SettingsPage {
     Ai,
     Generation,
     Mcp,
+    Data,
     Updates,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 6] = [SettingsPage::Appearance, SettingsPage::Editor, SettingsPage::Ai, SettingsPage::Generation, SettingsPage::Mcp, SettingsPage::Updates];
+    pub const ALL: [SettingsPage; 7] = [SettingsPage::Appearance, SettingsPage::Editor, SettingsPage::Ai, SettingsPage::Generation, SettingsPage::Mcp, SettingsPage::Data, SettingsPage::Updates];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -698,6 +718,7 @@ impl SettingsPage {
             SettingsPage::Ai => "ai",
             SettingsPage::Generation => "generation",
             SettingsPage::Mcp => "mcp",
+            SettingsPage::Data => "data",
             SettingsPage::Updates => "updates",
         }
     }
@@ -710,6 +731,7 @@ impl SettingsPage {
             SettingsPage::Ai => ("AI provider", "Who answers the AI buttons and the chat. A button shows its request and asks before it is sent."),
             SettingsPage::Generation => ("Generation", "The keys and programs that make concept pictures, sounds, music and models."),
             SettingsPage::Mcp => ("MCP server", "What AI clients outside CedarHub may read and propose."),
+            SettingsPage::Data => ("Data", "Where the tasks, blocks, boards and dialogues of this project are kept, and the copies of them."),
             SettingsPage::Updates => ("Updates", "The version installed, and newer ones."),
         }
     }
@@ -785,6 +807,8 @@ pub struct ChatTurn {
 pub enum Act {
     Settings,
     Chat,
+    Capture,
+    Check,
     NewTask,
     NewFile,
     NewFolder,
@@ -809,8 +833,9 @@ pub enum Act {
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 23] = [
+pub const ACTS: [(Act, &str, &str); 25] = [
     (Act::Save, "Save", "write store cmd+s"),
+    (Act::Capture, "Quick note: idea, task, bug or decision", "capture jot thought inbox adr new create cmd+j"),
     (Act::NewTask, "New task", "create add todo card"),
     (Act::NewFile, "New file", "create add document note"),
     (Act::NewFolder, "New folder", "create add directory"),
@@ -828,6 +853,7 @@ pub const ACTS: [(Act, &str, &str); 23] = [
     (Act::EndDay, "Finish the day", "end summary dev log time spent"),
     (Act::Play, "Play or stop the music", "piece synth sequencer tune"),
     (Act::Devices, "Music devices", "midi synth keyboard audio input recorder"),
+    (Act::Check, "Check the project", "loose ends broken links missing pictures health problems duplicates"),
     (Act::TagEditor, "Edit tags", "rename delete colour"),
     (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
     (Act::Chat, "Show or hide the AI chat", "assistant panel"),
@@ -1472,6 +1498,14 @@ pub struct State {
     pub settings_open: bool,
     /// The section shown; it stays from one opening to the next.
     pub settings_page: SettingsPage,
+    /// Names in the texts that are not links yet.
+    pub named: crate::mentions::Named,
+    /// What is typed in quick capture.
+    pub capture: crate::capture::Capture,
+    /// Loose ends of the project.
+    pub check: crate::check::Checking,
+    /// Copies of the database and unsaved text.
+    pub safety: crate::safety::Safety,
     /// The focus is in a Markdown text (or on its formatting toolbar): the toolbar shows.
     pub editing: bool,
     /// The AI request the [`Prompt::Ai`] dialog shows.
@@ -1733,6 +1767,7 @@ impl State {
             task_view: TaskView::Board,
             project: Default::default(),
             wiki: Vec::new(),
+            named: Default::default(),
             links_stale: true,
             palette_query: TextEdit::new(""),
             palette_at: 0,
@@ -1809,6 +1844,9 @@ impl State {
             chat_reply: Latest::default(),
             settings_open: false,
             settings_page: SettingsPage::default(),
+            safety: Default::default(),
+            check: Default::default(),
+            capture: Default::default(),
             update_repo: crate::update::locate(""),
             editing: false,
             ai_job: None,
@@ -1942,7 +1980,7 @@ impl State {
     }
 
     /// The Markdown text field of the current section: the document, or the open record's body.
-    fn active_edit(&mut self) -> Option<&mut TextEdit> {
+    pub(crate) fn active_edit(&mut self) -> Option<&mut TextEdit> {
         match self.tab.kind() {
             None if self.tab.immediate() || self.tab == Tab::Overview => None,
             None => self.doc.as_mut().map(|d| &mut d.edit),
@@ -1968,6 +2006,7 @@ impl State {
         self.settle();
         match Root::open(path) {
             Ok(root) => {
+                self.drop_unsaved();
                 self.focus = None;
                 (self.sheets, self.texts, self.talk, self.music) = Default::default();
                 self.bench.leave();
@@ -2023,11 +2062,16 @@ impl State {
                 self.block_draft = None;
                 self.document = None;
                 self.store = None;
-                if let Some(root) = &self.root {
-                    match Store::open(root) {
-                        Ok(store) => self.store = store,
-                        Err(e) => self.error(e),
-                    }
+                self.safety_reset();
+                self.check.forget();
+                match self.backup_before_upgrade() {
+                    Ok(()) => if let Some(root) = &self.root {
+                        match Store::open(root) {
+                            Ok(store) => self.store = store,
+                            Err(e) => self.error(format!("{e}. Copies of the database are in Settings, Data")),
+                        }
+                    },
+                    Err(e) => self.error(e),
                 }
                 match self.store.as_ref().zip(self.root.as_ref()).map(|(store, root)| store.follow_moved(root)) {
                     Some(Ok(0)) | None => {}
@@ -2039,6 +2083,7 @@ impl State {
                 self.chat_forget_project();
                 // The screens that read the project when they open read the new one now.
                 self.set_tab(self.tab);
+                self.find_unsaved();
             }
             Err(e) => self.error(e),
         }
@@ -2190,10 +2235,12 @@ impl State {
             Intent::NewProject => self.open_wizard(),
             Intent::Close => {
                 self.settle();
+                self.let_go();
                 tx.close_window();
             }
             Intent::Quit => {
                 self.settle();
+                self.let_go();
                 tx.quit();
             }
         }
@@ -3411,6 +3458,10 @@ impl State {
     fn store_for_write(&mut self) -> Option<&Store> {
         if self.store.is_none() {
             let root = self.root.clone()?;
+            if let Err(e) = self.backup_before_upgrade() {
+                self.error(e);
+                return None;
+            }
             match Store::create(&root) {
                 Ok(store) => self.store = Some(store),
                 Err(e) => self.error(e),
@@ -3603,6 +3654,9 @@ impl State {
         }
         if tab == Tab::Stats {
             self.scan_files();
+        }
+        if tab == Tab::Overview && self.check.old() || tab == Tab::Stats && self.check.shown {
+            self.check_start();
         }
         if tab == Tab::Media {
             self.refresh_media();
@@ -6204,34 +6258,19 @@ impl State {
     /// Reads the project's files again and finds the `[[...]]` links of every text: files up
     /// to the search limits, the notes of tasks and the texts of blocks. Only reads.
     pub fn refresh_links(&mut self) {
-        use crate::find::{self, Ref};
+        use crate::find;
         self.project = self.root.as_ref().map(find::scan).unwrap_or_default();
         self.links_stale = false;
-        let mut wiki = Vec::new();
-        let texts = self.project.texts.iter().map(|(rel, text)| (Ref::File(rel.clone()), text.as_str()))
-            .chain(self.tasks.iter().map(|t| (Ref::Record(Kind::Task, t.id.clone()), t.notes_md.as_str())))
-            .chain(self.blocks.iter().map(|b| (Ref::Record(Kind::Block, b.id.clone()), b.body_md.as_str())));
-        for (from, text) in texts {
-            for name in find::wiki_links(text) {
-                if let Some(to) = self.resolve_link(&name).filter(|to| *to != from) {
-                    wiki.push((from.clone(), to));
-                }
-            }
-        }
-        self.wiki = wiki;
+        let game = self.root.as_ref().map(crate::unity::project_dirs).unwrap_or_default();
+        let web = crate::mentions::web(&self.project, &self.blocks, &self.tasks, &self.documents, &game);
+        self.wiki = web.links;
+        self.named.set(web.named, web.names);
         self.chat_stale();
     }
 
-    /// What a `[[name]]` link means: a block, a task or a design document by its title, else
-    /// a file by its path or name. Not case-sensitive.
+    /// What a `[[name]]` link means now.
     pub fn resolve_link(&self, name: &str) -> Option<crate::find::Ref> {
-        use crate::find::Ref;
-        let want = name.trim().to_lowercase();
-        let is = |title: &str| title.trim().to_lowercase() == want;
-        self.blocks.iter().find(|b| is(&b.title)).map(|b| Ref::Record(Kind::Block, b.id.clone()))
-            .or_else(|| self.tasks.iter().find(|t| is(&t.title)).map(|t| Ref::Record(Kind::Task, t.id.clone())))
-            .or_else(|| self.documents.iter().find(|d| is(&d.title)).map(|d| Ref::Document(d.id.clone())))
-            .or_else(|| crate::find::file_named(&self.project.paths, name).map(|rel| Ref::File(rel.clone())))
+        crate::find::resolve(name, &self.blocks, &self.tasks, &self.documents, &self.project.paths)
     }
 
     /// The name a thing goes by: a title, or a file's path. `None` when it is gone.
@@ -6477,6 +6516,8 @@ impl State {
         match act {
             Act::Settings => self.open_settings(),
             Act::Chat => self.toggle_chat(),
+            Act::Capture => self.ask_capture(),
+            Act::Check => self.show_check(true),
             Act::NewTask => self.ask_new_task(None, None),
             Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
             Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }
@@ -6871,6 +6912,8 @@ impl State {
         self.busy_tick.set_waker(waker.clone());
         self.update_check.set_waker(waker.clone());
         self.faces_reply.set_waker(waker.clone());
+        self.safety.set_waker(waker.clone());
+        self.check.answer.set_waker(waker.clone());
         self.game_tick.set_waker(waker.clone());
         self.update_install.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
@@ -6881,7 +6924,7 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
-        let mut drawn = self.previews_sync() | self.bench_poll() | self.web_poll();
+        let mut drawn = self.previews_sync() | self.bench_poll() | self.web_poll() | self.check_poll() | self.mentions_poll();
         if let Some(status) = self.git_status.take() {
             self.commit_desk.status = status.ok();
             drawn = true;
@@ -7078,6 +7121,7 @@ impl State {
         }
         self.palette_fill();
         self.load_ai_fields();
+        self.load_copies();
         for key in MediaKey::EVERY {
             self.media_keys[key.index()].edit = TextEdit::new("").secure();
             self.media_key_request(key, KeyOp::Check);

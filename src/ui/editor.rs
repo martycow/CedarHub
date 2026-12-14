@@ -243,6 +243,7 @@ pub fn file_panel(s: &State, t: &Theme) -> El {
     // A data file says whether it can be read, and where it cannot.
     let verdict = s.doc_check().filter(|_| !doc.edit.text.trim().is_empty()).map(|(form, checked)| row().w_full().min_h(38.0).px(16.0).py(6.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.edge)
         .child(super::tools::verdict(t, "doc-verdict", form, &checked, |s, tx| s.doc_go(tx))));
-    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(tools).child(area).children(wiki_row(s, t)).children(verdict);
+    let inner = col().w_full().grow(1.0).min_h(0.0).child(header).children(tools).child(area).children(wiki_row(s, t))
+        .children(super::view::unity_ties(s, t, &doc.rel).map(|ties| el().w_full().px(22.0).py(8.0).border_sides([1.0, 0.0, 0.0, 0.0], t.edge).child(ties))).children(verdict);
     col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line_dim, t.paper, inner))
 }

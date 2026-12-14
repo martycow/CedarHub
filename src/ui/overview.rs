@@ -50,7 +50,7 @@ fn rule(t: &Theme) -> El {
 }
 
 /// A word that leads somewhere.
-fn link(t: &Theme, key: &str, label: &str) -> El {
+pub fn link(t: &Theme, key: &str, label: &str) -> El {
     row().key(key.to_string()).role("link").label(label.to_string()).focusable(true).h(28.0).px(6.0).gap(8.0).items_center()
         .hover_fill(t.selected).focus_ring(2.0, 0.0, t.focus)
         .child(text(label.to_string()).font(t.strong).color(t.accent_hi))
@@ -246,7 +246,9 @@ fn dashboard(s: &State, t: &Theme) -> [El; 3] {
 
 fn game_panel(s: &State, t: &Theme, page: &GamePage, scale: f32) -> El {
     let width = super::shell::content_width(s, t) - 12.0;
-    let left = [next_up(s, t), brief(s, t, page), screenshots(s, t, page, scale)];
+    let mut left = vec![next_up(s, t)];
+    left.extend(super::check::line_of_overview(s, t));
+    left.extend([brief(s, t, page), screenshots(s, t, page, scale)]);
     let right = dashboard(s, t);
     let columns = if width > 760.0 {
         row().w_full().gap(12.0).items_start()

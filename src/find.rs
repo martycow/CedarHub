@@ -134,6 +134,17 @@ pub fn file_named<'a>(paths: &'a [PathBuf], name: &str) -> Option<&'a PathBuf> {
         .or_else(|| paths.iter().find(|p| p.file_name().is_some_and(|n| is(n.to_string_lossy().into_owned())) || p.file_stem().is_some_and(|n| is(n.to_string_lossy().into_owned()))))
 }
 
+/// What a `[[name]]` link means: a block, a task or a design document by its title, else a
+/// file by its path or name. Not case-sensitive.
+pub fn resolve(name: &str, blocks: &[crate::store::Block], tasks: &[crate::store::Task], documents: &[crate::store::Document], paths: &[PathBuf]) -> Option<Ref> {
+    let want = name.trim().to_lowercase();
+    let is = |title: &str| title.trim().to_lowercase() == want;
+    blocks.iter().find(|b| is(&b.title)).map(|b| Ref::Record(Kind::Block, b.id.clone()))
+        .or_else(|| tasks.iter().find(|t| is(&t.title)).map(|t| Ref::Record(Kind::Task, t.id.clone())))
+        .or_else(|| documents.iter().find(|d| is(&d.title)).map(|d| Ref::Document(d.id.clone())))
+        .or_else(|| file_named(paths, name).map(|rel| Ref::File(rel.clone())))
+}
+
 /// A Mermaid flowchart of the links: one node per thing, one line per pair. Titles lose the
 /// characters Mermaid reads as syntax.
 pub fn graph(edges: &[(String, String)]) -> String {

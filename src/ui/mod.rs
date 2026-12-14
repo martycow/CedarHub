@@ -1,7 +1,9 @@
 //! Rune views. All state changes go through `crate::app`.
 
 mod boards;
+mod capture;
 mod chat;
+mod check;
 mod dialog;
 mod dialogs;
 mod documents;

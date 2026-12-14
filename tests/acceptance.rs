@@ -7410,3 +7410,262 @@ fn the_window_and_the_texts_have_fonts_of_their_own() {
     assert!(f.rt.state.font_pick.is_none());
     assert_eq!(f.error(), None);
 }
+
+impl Fixture {
+    fn safety(&mut self) {
+        self.rt.update(|s, _| { s.safety_tick(); });
+        self.rt.frame(0.0);
+    }
+    /// CedarHub as it starts again with the same settings and project, after `self` stopped
+    /// without closing.
+    /// A second start of CedarHub. The state is large and a debug build copies it about, so it
+    /// is not kept on the small stack of a test.
+    fn again(&self) -> Box<State> {
+        Box::new(State::new(Settings::default(), Some(self.settings()), Some(self.root())))
+    }
+    fn until_backed_up(&mut self) {
+        for _ in 0..400 {
+            self.safety();
+            if !self.rt.state.safety.working() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("no copy was made");
+    }
+}
+
+#[test]
+fn text_typed_before_a_crash_is_offered_again() {
+    let mut f = fixture();
+    f.rt.update(|s, _| s.set_tab(Tab::Tasks));
+    f.rt.frame(0.0);
+    f.add("Light the lamp");
+    f.rt.update(|s, _| s.set_tab(Tab::Files));
+    f.rt.frame(0.0);
+    f.click_path("notes");
+    f.click_path("notes/relay.md");
+    f.rt.update(|s, _| {
+        s.doc.as_mut().unwrap().edit.insert("The lamp hums. ");
+        s.task_draft.as_mut().unwrap().body.insert("Needs oil");
+    });
+    f.safety();
+    assert_eq!(f.disk("notes/relay.md"), "# Relay\n", "nothing is saved on its own");
+    let task = f.rt.state.tasks[0].id.clone();
+    f.db().delete(&task).unwrap();
+
+    let mut s = f.again();
+    assert_eq!(s.prompt, Some(Prompt::Recover));
+    assert_eq!(s.safety.found.len(), 2);
+    let at = s.safety.found.iter().position(|u| u.name == "relay.md").unwrap();
+    s.recover(at);
+    assert_eq!(s.tab, Tab::Files);
+    let doc = s.doc.as_ref().unwrap();
+    assert!(doc.edit.text.starts_with("The lamp hums. ") && doc.dirty());
+    assert_eq!(s.prompt, Some(Prompt::Recover), "the task still waits");
+    // A task that is gone gives its text to a new file.
+    s.recover(0);
+    assert_eq!(s.prompt, None);
+    assert_eq!(f.disk("Docs/Light the lamp (recovered).md"), "Needs oil");
+    // What is back in its editor is unsaved again, and a second crash does not take it.
+    drop(s);
+    let s = f.again();
+    assert_eq!(s.safety.found.len(), 1);
+    drop(s);
+
+    // Saved, or given up at closing: nothing is offered.
+    f.cmd('s');
+    f.rt.update(|s, _| s.let_go());
+    f.safety();
+    let mut s = f.again();
+    assert_eq!(s.safety.found.len(), 0);
+    assert_eq!(s.prompt, None);
+    s.let_go();
+}
+
+#[test]
+fn the_database_is_copied_and_a_copy_comes_back() {
+    let mut f = fixture();
+    f.rt.update(|s, _| s.set_tab(Tab::Tasks));
+    f.rt.frame(0.0);
+    f.add("Light the lamp");
+    f.until_backed_up();
+    f.click("settings");
+    f.click("settings-page:data");
+    assert_eq!(f.rt.state.safety.copies.len(), 1, "one by itself");
+    f.click("backup-now");
+    f.until_backed_up();
+    assert_eq!(f.rt.state.safety.copies.len(), 2);
+    assert_eq!(f.rt.state.safety.copies[0].holds.as_deref(), Ok("1 task"));
+    let name = f.rt.state.safety.copies[0].backup.path.file_name().unwrap().to_string_lossy().into_owned();
+
+    f.click("settings-close");
+    f.add("Open the gate");
+    assert_eq!(f.db().tasks().unwrap().len(), 2);
+    f.click("settings");
+    f.click(&format!("backup-restore:{name}"));
+    f.click("prompt-restore");
+    assert!(f.error().is_none(), "{:?}", f.error());
+    assert_eq!(f.db().tasks().unwrap().len(), 1);
+    assert_eq!(f.rt.state.tasks.len(), 1);
+    assert_eq!(f.rt.state.safety.copies[0].holds.as_deref(), Ok("2 tasks"), "what was there is kept");
+}
+
+#[test]
+fn an_older_database_is_copied_before_it_is_upgraded() {
+    let f = fixture();
+    Store::create(&cedarhub::workspace::Root::open(&f.root()).unwrap()).unwrap().add_block("Lamp").unwrap();
+    let db = f.root().join(".cedarhub/cedarhub.db");
+    // Version 17, as 0.25.0 left it.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("DROP TABLE block_category; DROP TABLE check_skip; PRAGMA user_version = 17").unwrap();
+    drop(conn);
+    // When the copy cannot be made, the database stays as it is.
+    let backups = f.settings().with_file_name("backups");
+    fs::create_dir_all(f.settings().parent().unwrap()).unwrap();
+    fs::write(&backups, "in the way").unwrap();
+    let s = f.again();
+    assert!(matches!(&s.notice, Some(Notice::Error(e)) if e.contains("was not opened")), "{:?}", s.notice);
+    assert!(s.blocks.is_empty());
+    let version = || rusqlite::Connection::open(&db).unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(version(), 17);
+    fs::remove_file(&backups).unwrap();
+    let mut s = f.again();
+    assert_eq!((version(), s.blocks.len()), (cedarhub::store::SCHEMA_VERSION, 1));
+    s.load_copies();
+    assert_eq!(s.safety.copies.iter().map(|c| (c.backup.schema, c.backup.why.label())).collect::<Vec<_>>(), [(17, "Before an upgrade")]);
+}
+
+#[test]
+fn the_check_names_loose_ends_and_leads_there() {
+    let mut f = fixture();
+    fs::write(f.root().join("notes/relay.md"), "# Relay\n\nSee [[Nobody]].\n").unwrap();
+    f.rt.update(|s, _| s.set_tab(Tab::Tasks));
+    f.rt.frame(0.0);
+    f.add("Light the lamp");
+    let wait = |f: &mut Fixture| {
+        for _ in 0..400 {
+            f.rt.update(|s, _| { s.poll(); });
+            if !f.rt.state.check.answer.is_pending() {
+                return f.rt.frame(0.0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the check did not end");
+    };
+    // The Overview says how it stands and leads to the list.
+    f.rt.update(|s, _| s.set_tab(Tab::Overview));
+    wait(&mut f);
+    f.click("game-check-open");
+    wait(&mut f);
+    assert_eq!(f.rt.state.tab, Tab::Stats);
+    let key = "broken_link:notes/relay.md:Nobody";
+    f.click(&format!("check-open:{key}"));
+    assert_eq!(f.rt.state.doc.as_ref().unwrap().name, "relay.md");
+    f.rt.update(|s, _| s.show_check(true));
+    wait(&mut f);
+    f.click(&format!("check-skip:{key}"));
+    assert!(f.rt.find(&format!("check-open:{key}")).is_none());
+    f.click("check-again");
+    wait(&mut f);
+    assert!(f.rt.find(&format!("check-open:{key}")).is_none(), "it stays away");
+    f.click("check-unskip");
+    wait(&mut f);
+    assert!(f.rt.find(&format!("check-open:{key}")).is_some());
+    f.click("stats-view:numbers");
+    assert!(f.rt.find("stats-tracker").is_some());
+}
+
+#[test]
+fn a_thought_is_kept_from_anywhere() {
+    let mut f = fixture();
+    f.click_path("notes");
+    f.click_path("notes/relay.md");
+    f.cmd('j');
+    f.click("capture-keep");
+    assert!(f.rt.find("capture-error").is_some(), "nothing was typed");
+    f.click("capture-text");
+    f.enter("Fog at the gate\nIt lifts when the lamp is lit.");
+    // Closed and opened again, it is still there.
+    f.rt.update(|s, _| s.prompt_cancel());
+    f.cmd('j');
+    f.click("capture-tie");
+    f.click("capture-keep");
+    assert!(f.error().is_none(), "{:?}", f.error());
+    let block = f.db().blocks().unwrap().remove(0);
+    assert_eq!((block.title.as_str(), block.category.as_str(), block.body_md.as_str()), ("Fog at the gate", "Ideas", "It lifts when the lamp is lit."));
+    assert_eq!(f.db().linked(&block.id).unwrap()[0].title, "notes/relay.md");
+    assert_eq!(f.rt.state.tab, Tab::Files, "the work goes on where it was");
+
+    f.cmd('j');
+    f.click("capture:bug");
+    f.click("capture-text");
+    f.enter("The gate opens twice");
+    f.click("capture-open");
+    let task = f.db().tasks().unwrap().remove(0);
+    assert_eq!((task.title.as_str(), task.status.as_str(), task.tags.as_slice()), ("The gate opens twice", "todo", ["bug".to_string()].as_slice()));
+    assert_eq!(f.rt.state.task_draft.as_ref().unwrap().id, task.id);
+    f.cmd('j');
+    f.click("capture:decision");
+    f.click("capture-text");
+    f.enter("No double jump");
+    f.click("capture-keep");
+    let made = f.db().blocks().unwrap().into_iter().find(|b| b.title == "No double jump").unwrap();
+    assert!(made.category == "Decisions" && made.body_md.starts_with("Decided 20"));
+}
+
+#[test]
+fn a_name_in_a_text_becomes_a_link_by_one_press() {
+    let mut f = fixture();
+    f.rt.update(|s, _| s.set_tab(Tab::Blocks));
+    f.rt.frame(0.0);
+    let lamp = f.add("Lamp oil");
+    let keeper = f.add("Keeper");
+    f.click("record-body");
+    f.enter("Fills the lamp oil at dusk.");
+    f.cmd('s');
+    f.rt.frame(0.0);
+    assert!(f.rt.find("wiki-add:0").is_some(), "{:?}", f.rt.state.named.here);
+    f.click("wiki-add:0");
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().body.text, "Fills the [[Lamp oil|lamp oil]] at dusk.");
+    assert_eq!(f.db().blocks().unwrap().iter().find(|b| b.id == keeper).unwrap().body_md, "Fills the lamp oil at dusk.", "nothing is written before Save");
+    f.rt.frame(0.0);
+    assert!(f.rt.find("wiki-add:0").is_none() && f.rt.find("wiki-to:0").is_some());
+    // Undo takes it back, and the other block says who names it.
+    f.rt.update(|s, _| s.undo());
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().body.text, "Fills the lamp oil at dusk.");
+    f.rt.update(|s, tx| s.go(&cedarhub::find::Ref::Record(Kind::Block, lamp.clone()), tx));
+    f.rt.frame(0.0);
+    f.click("wiki-in:0");
+    assert_eq!(f.rt.state.block_draft.as_ref().unwrap().id, keeper);
+}
+
+#[test]
+fn a_script_of_the_game_shows_what_uses_it() {
+    let mut f = fixture();
+    let put = |rel: &str, text: &str| {
+        let at = f.root().join("Game").join(rel);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    };
+    let (script, prefab) = ("a".repeat(32), "b".repeat(32));
+    put("ProjectSettings/ProjectVersion.txt", "m_EditorVersion: 6000.6.4f1\n");
+    put("Assets/Lamp.cs", "class Lamp {}\n");
+    put("Assets/Lamp.cs.meta", &format!("guid: {script}\n"));
+    put("Assets/Lamp.prefab", &format!("%YAML 1.1\n  m_Script: {{fileID: 1, guid: {script}, type: 3}}\n"));
+    put("Assets/Lamp.prefab.meta", &format!("guid: {prefab}\n"));
+    f.rt.update(|s, _| s.show_check(true));
+    for _ in 0..400 {
+        f.rt.update(|s, _| { s.poll(); });
+        if f.rt.state.check.report.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    f.rt.update(|s, tx| s.go(&cedarhub::find::Ref::File(PathBuf::from("Game/Assets/Lamp.cs")), tx));
+    f.rt.frame(0.0);
+    f.click("unity-by:0");
+    assert_eq!(f.rt.state.doc.as_ref().unwrap().name, "Lamp.prefab");
+    f.rt.frame(0.0);
+    assert!(f.rt.find("unity-uses:0").is_some());
+}

@@ -20,6 +20,7 @@ fn glyph(page: SettingsPage) -> &'static str {
         SettingsPage::Ai => "chat",
         SettingsPage::Generation => "concepts",
         SettingsPage::Mcp => "code",
+        SettingsPage::Data => "files",
         SettingsPage::Updates => "flag",
     }
 }
@@ -48,6 +49,7 @@ pub fn dialog(s: &State, t: &Theme) -> El {
         SettingsPage::Ai => ai(s, t),
         SettingsPage::Generation => generation(s, t),
         SettingsPage::Mcp => mcp(s, t),
+        SettingsPage::Data => data(s, t),
         SettingsPage::Updates => updates(s, t),
     };
     let version = text(format!("CedarHub {}", crate::VERSION)).key("settings-version").font(t.small).color(t.muted);
@@ -382,6 +384,44 @@ fn mcp(s: &State, t: &Theme) -> El {
 }
 
 /// The version, looking for newer ones, and the repository they come from.
+/// The copies of the project database, and text an earlier run left unsaved.
+fn data(s: &State, t: &Theme) -> El {
+    let Some(root) = &s.root else {
+        return words(t, "Open a project to see its data.", t.muted).key("data-none");
+    };
+    let kept = crate::store::Store::path(root);
+    let place = s.copies_place().map(|p| p.display().to_string()).unwrap_or_default();
+    let mut out = col().w_full()
+        .child(setting(t, "Database", "Tasks, blocks, documents, boards, dialogues, tables, texts and music of this project are in this one file.",
+            words(t, if s.store.is_some() { kept.display().to_string() } else { "None yet: it is made with the first task or block.".to_string() }, t.text).key("data-file")));
+    if !s.safety.found.is_empty() {
+        let n = s.safety.found.len();
+        out = out.child(setting(t, "Unsaved text", "Typed before CedarHub stopped without closing.",
+            row().child(button(t, "data-unsaved", &if n == 1 { "Look at 1 text...".to_string() } else { format!("Look at {n} texts...") }, true, false).on_press(|s: &mut State| s.ask_recover()))));
+    }
+    let busy = s.safety.working();
+    let now = col().w_full().gap(8.0)
+        .child(row().gap(12.0).items_center()
+            .child(button(t, "backup-now", if busy { "Copying..." } else { "Back up now" }, true, false).disabled(busy || s.store.is_none()).opacity(if s.store.is_none() { 0.45 } else { 1.0 }).on_press(|s: &mut State| s.backup_now())))
+        .child(words(t, format!("In {place}"), t.muted).key("backup-place"));
+    out = out.child(setting(t, "Copies", "Made by itself when the data changed, at most every four hours, and before every upgrade and restore. Old ones thin out: one a day for two weeks, then one a week for half a year.", now));
+    if s.safety.copies.is_empty() {
+        return out.child(words(t, "No copies yet.", t.muted).key("backup-none").py(14.0));
+    }
+    let mut list = col().key("backup-list").role("list").label("Copies of the database").w_full();
+    for c in &s.safety.copies {
+        let (path, name) = (c.backup.path.clone(), c.backup.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let (said, color) = match &c.holds { Ok(holds) => (holds.clone(), t.muted), Err(e) => (e.clone(), t.danger) };
+        list = list.child(row().key(format!("backup:{name}")).role("listitem").w_full().gap(14.0).py(8.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.line_dim)
+            .child(el().w(176.0).child(text(c.when.clone()).font(t.mono).color(t.text)))
+            .child(col().w(0.0).grow(1.0).min_w(0.0).gap(2.0)
+                .child(text(c.backup.why.label()).font(t.body).color(t.text))
+                .child(text(format!("{said} - {}", crate::stats::size(c.backup.bytes))).font(t.small).color(color).w_full().wrap_anywhere()))
+            .children(c.holds.is_ok().then(|| small_button(t, format!("backup-restore:{name}"), "Restore...", &format!("Restore the copy of {}", c.when)).on_press(move |s: &mut State| s.ask_restore(&path)))));
+    }
+    out.child(list)
+}
+
 fn updates(s: &State, t: &Theme) -> El {
     let repo = match &s.update_repo {
         Ok(repo) => words(t, repo.display().to_string(), t.text).key("update-repo"),

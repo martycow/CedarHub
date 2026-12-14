@@ -366,7 +366,7 @@ fn cut(text: &str, most: usize) -> String {
 }
 
 /// The words of a text with where each starts.
-fn split(text: &str) -> impl Iterator<Item = (&str, usize)> {
+pub(crate) fn split(text: &str) -> impl Iterator<Item = (&str, usize)> {
     let mut from = 0;
     text.split(|c: char| !c.is_alphanumeric()).filter_map(move |word| {
         let at = from;
@@ -434,7 +434,7 @@ fn stem(word: &str) -> String {
 }
 
 /// Whether a word of a message is the word of a name, in any of its forms.
-fn same(word: &str, name: &str) -> bool {
+pub(crate) fn same(word: &str, name: &str) -> bool {
     word == name || (name.chars().count() >= 3 && word.chars().count() >= 3 && (stem(word) == stem(name) || crate::cards::same_word(word, name)))
 }
 

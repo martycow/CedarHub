@@ -4,7 +4,7 @@
 use rune::{Color, El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::ScrollBar;
 
-use super::kit::{button, empty, tag_chip};
+use super::kit::{button, empty, segment, segments, tag_chip};
 use super::overview::status_colors;
 use super::shell;
 use super::sprites::sprite;
@@ -17,7 +17,15 @@ use crate::{stats, store};
 
 pub fn head(s: &State, t: &Theme) -> Vec<El> {
     let as_of = if s.today.is_empty() { "As of the last refresh".to_string() } else { format!("As of {}", s.today) };
+    let mut views = segments(t, "What Stats shows").key("stats-views");
+    for (on, id, name) in [(false, "numbers", "Numbers"), (true, "check", "Check")] {
+        views = views.child(segment(t, &format!("stats-view:{id}"), name, s.check.shown == on).on_press(move |s: &mut State| s.show_check(on)));
+    }
+    if s.check.shown {
+        return vec![views, button(t, "check-again", "Check again", false, false).help("Look through the project again").on_press(|s: &mut State| s.check_start())];
+    }
     vec![
+        views,
         text(as_of).font(t.body).color(t.muted).help("Hidden entries (names starting with a dot) and links are not counted."),
         button(t, "stats-refresh", "Refresh", false, false).help("Read the records and count the files again").on_press(|s: &mut State| s.refresh_stats()),
     ]
@@ -98,6 +106,9 @@ pub fn page(s: &State, t: &Theme) -> El {
     if s.root.is_none() {
         let inner = col().w_full().grow(1.0).center().child(empty(t, "stats-none", "No project yet", "Choose a project folder first.", false));
         return col().grow(1.0).h_full().min_w(0.0).child(t.frame(t.line_dim, t.panel, inner));
+    }
+    if s.check.shown {
+        return super::check::page(s, t);
     }
     let quiet = |n: usize| if n == 0 { t.muted } else { t.text };
     let alarm = |n: usize| if n == 0 { t.muted } else { t.danger };
