@@ -7302,6 +7302,133 @@ fn a_map_has_heights_and_the_wheel_button_moves_it() {
 }
 
 #[test]
+fn heights_go_to_unity_and_come_back() {
+    let mut f = fixture();
+    let game = f.root().join("Game");
+    fs::create_dir_all(game.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(game.join("Assets")).unwrap();
+    fs::write(game.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.4f1\n").unwrap();
+    f.click("tab:Stats");
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("North shore");
+    f.key(Key::Enter);
+    f.click("board-relief:Island");
+    let island = f.rt.state.desk.relief.as_deref().cloned().unwrap();
+
+    f.click("board-relief:unity");
+    f.click("terrain-width:2000");
+    f.click("terrain-side:257");
+    f.click("terrain-files");
+    let dir = game.join("Assets/CedarHub/Terrain");
+    assert!(!dir.exists(), "nothing is written before Write");
+    f.click("export-write");
+    assert_eq!(f.error(), None);
+    assert_eq!(fs::read(dir.join("North shore.raw")).unwrap().len(), 257 * 257 * 2);
+    assert!(dir.join("Editor/CedarHubTerrainImporter.cs").is_file());
+    let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("North shore.json")).unwrap()).unwrap();
+    assert!(info["width"] == 2000.0 && info["resolution"] == 257 && info["lowest"] == -115.0);
+    // The choice is remembered by the files.
+    f.click("board-relief:unity");
+    assert_eq!((f.rt.state.terrain.width, f.rt.state.terrain.side), (2000, 257));
+    f.click("prompt-cancel");
+
+    // Taken in again over another landscape: the same island, and Undo gives the other back.
+    f.click("board-relief:Plain");
+    let plain = f.rt.state.desk.relief.as_deref().cloned();
+    f.rt.update(|s, _| s.heightmap_path(&dir.join("North shore.raw")));
+    f.rt.frame(0.0);
+    assert_eq!(f.rt.state.desk.relief.as_deref().cloned(), plain, "nothing changes before the press");
+    f.click("terrain-take");
+    let back = f.rt.state.desk.relief.as_deref().cloned().unwrap();
+    assert!(back.metres == 10 && (back.at([2640.0, 1760.0]) - island.at([2640.0, 1760.0])).abs() < 0.5 && back.at([0.0, 0.0]) < 0.0);
+    f.click("board-undo");
+    assert_eq!(f.rt.state.desk.relief.as_deref().cloned(), plain);
+
+    // What is no heightmap says so.
+    fs::write(f.root().join("bad.raw"), b"12345").unwrap();
+    let bad = f.root().join("bad.raw");
+    f.rt.update(|s, _| s.heightmap_path(&bad));
+    assert!(f.error().unwrap().contains("square") && f.rt.state.prompt.is_none());
+}
+
+#[test]
+fn a_map_is_looked_at_aslant_and_things_get_a_height() {
+    let mut f = fixture();
+    f.click("tab:Maps");
+    f.click("board-new");
+    f.enter("North shore");
+    f.key(Key::Enter);
+    f.click("board-relief:Island");
+    f.click("board-place");
+    f.enter("Lighthouse");
+    f.key(Key::Enter);
+    let id = f.rt.state.board_items[0].id;
+    f.rt.update(|s, _| s.board_pick_only(Some(id)));
+    f.rt.frame(0.0);
+
+    // Its own height, kept in the project; the usual one again; and back by Undo.
+    assert_eq!(f.rt.state.board_tall(), Some((3.0, false)));
+    f.click("board-tall:more");
+    f.click("board-tall:more");
+    assert_eq!(f.rt.state.board_tall(), Some((6.0, true)));
+    let board = f.rt.state.board.clone().unwrap();
+    assert_eq!(f.db().board_items(&board).unwrap()[0].tall, 6.0);
+    f.click("board-tall:less");
+    assert_eq!(f.rt.state.board_tall(), Some((4.0, true)));
+    f.click("board-tall:usual");
+    assert_eq!(f.rt.state.board_tall(), Some((3.0, false)));
+    f.click("board-undo");
+    assert_eq!(f.db().board_items(&board).unwrap()[0].tall, 4.0);
+
+    // Aslant: the tools of the map are away, the picture fills its room.
+    f.click("map-look:tilt");
+    f.settle("the map to be laid out", |s| s.desk.tilt.shown().is_some());
+    assert!(f.rt.find("board-undo").is_none() && f.rt.find("board-put").is_none());
+    let ([x, y, w, h], _) = f.rt.presented("tilt-stage").unwrap();
+    let cedarhub::tilt::Shown { size, names, .. } = f.rt.state.desk.tilt.shown().unwrap();
+    assert!((size.0 as f32 - w).abs() < 2.0 && (size.1 as f32 - h).abs() < 2.0, "{size:?} in {w} x {h}");
+    assert_eq!(names[0].0.text, "Lighthouse");
+
+    // The hand turns and tilts it, Shift moves it, keys and buttons do the same.
+    let before = f.rt.state.desk.tilt.view;
+    f.rt.pointer_move(x + w / 2.0, y + h * 0.7);
+    f.rt.pointer_down(x + w / 2.0, y + h * 0.7);
+    f.rt.pointer_move(x + w / 2.0 + 30.0, y + h * 0.7 + 10.0);
+    f.rt.pointer_move(x + w / 2.0 + 60.0, y + h * 0.7 + 30.0);
+    f.rt.frame(0.0);
+    f.rt.pointer_up(x + w / 2.0 + 60.0, y + h * 0.7 + 30.0);
+    let turned = f.rt.state.desk.tilt.view;
+    assert!(turned.yaw != before.yaw && turned.pitch > before.pitch && turned.at == before.at, "{before:?} {turned:?}");
+    f.click("tilt-left");
+    f.click("tilt-more");
+    f.click("tilt-tall:High");
+    let view = f.rt.state.desk.tilt.view;
+    assert!(view.zoom > 1.0 && view.tall == 2.0 && view.yaw != turned.yaw);
+    f.click("tilt-reset");
+    assert_eq!(f.rt.state.desk.tilt.view, cedarhub::tilt::View { tall: 2.0, ..Default::default() });
+
+    // Esc goes back to the map from above, wherever the focus is.
+    f.key(Key::Escape);
+    assert!(!f.rt.state.tilted());
+    f.click("map-look:tilt");
+    f.settle("the map again", |s| s.desk.tilt.shown().is_some());
+
+    // A name leads to its thing on the map. Nothing of the map was changed by looking.
+    f.click(&format!("tilt-name:{id}"));
+    assert!(!f.rt.state.tilted() && f.rt.state.board_pick == Some(id));
+    assert_eq!(f.db().board_items(&board).unwrap()[0].tall, 4.0);
+    assert_eq!(f.error(), None);
+
+    // A board of pictures has no such look.
+    f.click("tab:Boards");
+    f.click("board-new");
+    f.enter("Mood");
+    f.key(Key::Enter);
+    assert!(f.rt.find("map-look:tilt").is_none());
+}
+
+#[test]
 fn categories_take_an_order_and_a_look() {
     let mut f = fixture();
     f.click("tab:Blocks");
@@ -7523,7 +7650,7 @@ fn an_older_database_is_copied_before_it_is_upgraded() {
     let db = f.root().join(".cedarhub/cedarhub.db");
     // Version 17, as 0.25.0 left it.
     let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch("DROP TABLE block_category; DROP TABLE check_skip; PRAGMA user_version = 17").unwrap();
+    conn.execute_batch("DROP TABLE block_category; DROP TABLE check_skip; ALTER TABLE board_item DROP COLUMN tall; PRAGMA user_version = 17").unwrap();
     drop(conn);
     // When the copy cannot be made, the database stays as it is.
     let backups = f.settings().with_file_name("backups");

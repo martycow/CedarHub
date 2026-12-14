@@ -20,7 +20,7 @@ use crate::workspace::Root;
 pub const DIR: &str = ".cedarhub";
 pub const FILE: &str = "cedarhub.db";
 
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 const SCHEMA: &str = "
 CREATE TABLE entity (
     id         TEXT PRIMARY KEY,
@@ -69,7 +69,7 @@ CREATE TABLE link (
 
 /// Changes since schema version 1, applied in order to a database that is older: entry `i`
 /// takes it from version `i + 1` to `i + 2`.
-const MIGRATIONS: [&str; 18] = ["
+const MIGRATIONS: [&str; 19] = ["
 CREATE TABLE document (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -408,6 +408,10 @@ CREATE TABLE check_skip (
     key  TEXT PRIMARY KEY,
     at   TEXT NOT NULL
 );
+", "
+-- Version 20: how high a thing of a world map stands when the map is seen aslant, in contour
+-- steps; 0 for the usual height of its kind.
+ALTER TABLE board_item ADD COLUMN tall REAL NOT NULL DEFAULT 0;
 "];
 
 /// How many colours a tag can have; the UI maps the number to a colour.
@@ -621,6 +625,8 @@ pub struct BoardItem {
     pub level: i64,
     /// What a place of a world map is: 0 for nothing in particular, else one of `board::MARKS`.
     pub mark: i64,
+    /// How high it stands, in contour steps; 0 for the usual height of its kind (`tilt::usual`).
+    pub tall: f64,
 }
 
 /// A path of a world map between two things, `a` the one with the smaller id.
@@ -1769,8 +1775,8 @@ impl Store {
     }
 
     pub fn board_items(&self, board: &str) -> Result<Vec<BoardItem>> {
-        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y, w, h, color, text_size, align, look, ink, locked, level, mark FROM board_item WHERE board_id = ?1 ORDER BY id")?;
-        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)?, w: r.get(6)?, h: r.get(7)?, color: r.get(8)?, text_size: r.get(9)?, align: r.get(10)?, look: r.get(11)?, ink: r.get(12)?, locked: r.get(13)?, level: r.get(14)?, mark: r.get(15)? }))?;
+        let mut q = self.conn.prepare("SELECT id, kind, target, body, x, y, w, h, color, text_size, align, look, ink, locked, level, mark, tall FROM board_item WHERE board_id = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![board], |r| Ok(BoardItem { id: r.get(0)?, kind: r.get(1)?, target: r.get(2)?, body: r.get(3)?, x: r.get(4)?, y: r.get(5)?, w: r.get(6)?, h: r.get(7)?, color: r.get(8)?, text_size: r.get(9)?, align: r.get(10)?, look: r.get(11)?, ink: r.get(12)?, locked: r.get(13)?, level: r.get(14)?, mark: r.get(15)?, tall: r.get(16)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1794,7 +1800,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         for i in items {
             let body: String = i.body.chars().take(MAX_BOARD_TEXT).collect();
-            tx.execute("UPDATE board_item SET x = ?2, y = ?3, w = ?4, h = ?5, color = ?6, body = ?7, text_size = ?8, align = ?9, look = ?10, ink = ?11, locked = ?12, level = ?13, mark = ?14 WHERE id = ?1", params![i.id, i.x, i.y, i.w, i.h, i.color, body, i.text_size, i.align, i.look, i.ink, i.locked, i.level, i.mark])?;
+            tx.execute("UPDATE board_item SET x = ?2, y = ?3, w = ?4, h = ?5, color = ?6, body = ?7, text_size = ?8, align = ?9, look = ?10, ink = ?11, locked = ?12, level = ?13, mark = ?14, tall = ?15 WHERE id = ?1", params![i.id, i.x, i.y, i.w, i.h, i.color, body, i.text_size, i.align, i.look, i.ink, i.locked, i.level, i.mark, i.tall])?;
         }
         tx.commit()?;
         Ok(())
@@ -1823,7 +1829,7 @@ impl Store {
         tx.execute("DELETE FROM board_line WHERE board_id = ?1", params![board])?;
         tx.execute("DELETE FROM board_item WHERE board_id = ?1", params![board])?;
         for i in items {
-            tx.execute("INSERT INTO board_item (id, board_id, kind, target, body, x, y, w, h, color, text_size, align, look, ink, locked, level, mark) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)", params![i.id, board, i.kind, i.target, i.body, i.x, i.y, i.w, i.h, i.color, i.text_size, i.align, i.look, i.ink, i.locked, i.level, i.mark])?;
+            tx.execute("INSERT INTO board_item (id, board_id, kind, target, body, x, y, w, h, color, text_size, align, look, ink, locked, level, mark, tall) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)", params![i.id, board, i.kind, i.target, i.body, i.x, i.y, i.w, i.h, i.color, i.text_size, i.align, i.look, i.ink, i.locked, i.level, i.mark, i.tall])?;
         }
         for l in lines {
             tx.execute("INSERT INTO board_line (id, board_id, kind, points, color, width, a, b) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![l.id, board, l.kind, points_text(&l.points), l.color, l.width, l.a, l.b])?;

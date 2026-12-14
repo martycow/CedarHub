@@ -22,6 +22,14 @@ pub const DISPLAY_FONT: &[u8] = include_bytes!("../../assets/fonts/CedarDisplay.
 /// Departure Mono's native size: 550 units per em and 50 units per font pixel.
 const GRID_PX: f32 = 11.0;
 
+/// The colours of tags, the same in every skin.
+const TAGS: [&str; 8] = ["#B5461C", "#2F6E62", "#7A5AA8", "#8A6A1E", "#3D6FA8", "#A83D5E", "#5E7A2F", "#5E6B66"];
+
+/// The colours of a board as they are on the ground of a map: a dark ink, then those of tags.
+pub fn board_colors() -> Vec<[u8; 3]> {
+    std::iter::once("#2B2440").chain(TAGS).map(|s| std::array::from_fn(|k| u8::from_str_radix(&s[1 + k * 2..3 + k * 2], 16).unwrap_or(0))).collect()
+}
+
 fn hex(s: &str) -> Color {
     rune::color::hex(s).expect("valid theme colour")
 }
@@ -267,7 +275,7 @@ impl Theme {
             edge: if dark_paper { c(5) } else { c(11).alpha(0.6) },
             ridge: [c(20), c(21)],
             ridge_rgb: [20, 21].map(|i: usize| u32::from_str_radix(p[i].trim_start_matches('#'), 16).unwrap_or(0)),
-            tags: [hex("#B5461C"), hex("#2F6E62"), hex("#7A5AA8"), hex("#8A6A1E"), hex("#3D6FA8"), hex("#A83D5E"), hex("#5E7A2F"), hex("#5E6B66")],
+            tags: TAGS.map(hex),
             on_tag: hex("#FFF8EA"),
             dark_paper,
             danger: hex("#FF8A9B"),

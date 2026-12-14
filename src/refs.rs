@@ -17,7 +17,7 @@ const PACKAGE_ENTRIES: usize = 400_000;
 /// Files Unity writes as text, or that are text themselves, and that can name others.
 const NAMING: [&str; 33] = ["unity", "prefab", "asset", "mat", "controller", "overridecontroller", "anim", "playable", "mask", "physicmaterial", "physicsmaterial", "physicsmaterial2d", "rendertexture", "lighting", "mixer", "spriteatlas", "spriteatlasv2", "terrainlayer", "fontsettings", "flare", "guiskin", "preset", "signal", "brush", "asmdef", "asmref", "shadergraph", "shadersubgraph", "vfx", "vfxoperator", "uxml", "uss", "tss"];
 /// What code, other shaders or people use by name: nothing in the files tells whether they do.
-const BY_NAME: [&str; 22] = ["cs", "asmdef", "asmref", "rsp", "dll", "so", "bundle", "a", "mm", "shader", "compute", "cginc", "hlsl", "glslinc", "txt", "md", "json", "xml", "pdf", "inputactions", "unity", "shadersubgraph"];
+const BY_NAME: [&str; 23] = ["raw", "cs", "asmdef", "asmref", "rsp", "dll", "so", "bundle", "a", "mm", "shader", "compute", "cginc", "hlsl", "glslinc", "txt", "md", "json", "xml", "pdf", "inputactions", "unity", "shadersubgraph"];
 /// Folders whose files are taken by name or by Unity itself.
 const SPECIAL: [&str; 7] = ["Resources", "StreamingAssets", "Editor", "Editor Default Resources", "Gizmos", "Plugins", "AddressableAssetsData"];
 

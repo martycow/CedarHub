@@ -89,18 +89,61 @@ pub fn opossum(px: f32) -> El {
 }
 
 /// A small generator of even numbers: the forest is the same at every start.
-struct Dice(u32);
+pub(crate) struct Dice(u32);
 
 impl Dice {
+    pub(crate) fn new(seed: u32) -> Dice {
+        Dice(seed.max(1))
+    }
     fn next(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         self.0
     }
-    fn upto(&mut self, n: u32) -> i32 {
+    pub(crate) fn upto(&mut self, n: u32) -> i32 {
         (self.next() % n.max(1)) as i32
     }
+}
+
+/// A picture that is drawn into another one: clear pixels have no colour.
+pub(crate) struct Bitmap {
+    w: usize,
+    h: usize,
+    px: Vec<[u8; 4]>,
+}
+
+impl Bitmap {
+    /// The colour at a place from 0 to 1 across and down.
+    pub(crate) fn at(&self, x: f32, y: f32) -> Option<[u8; 3]> {
+        if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+            return None;
+        }
+        let [r, g, b, a] = self.px[(y * self.h as f32) as usize * self.w + (x * self.w as f32) as usize];
+        (a > 0).then_some([r, g, b])
+    }
+}
+
+/// A pine alone; there are three.
+pub(crate) fn tree(n: u32) -> Bitmap {
+    let (mut c, mut dice) = (Canvas::new(17, 27), Dice(0x7EE5 + n * 77));
+    c.pine(8, 26, 25, if n == 2 { 0x24523F } else { 0x183A30 }, [0x4FA37C, 0x6FBF8A, 0x5FB084][n as usize % 3], &mut dice);
+    c.bitmap()
+}
+
+/// The 16 x 16 sprite `name`.
+pub(crate) fn icon(name: &str) -> Bitmap {
+    let rows = rows(name);
+    let w = rows.first().map_or(1, |r| r.chars().count());
+    let px = rows.iter().flat_map(|r| r.chars()).map(|c| rgb(c).map_or([0; 4], |[r, g, b]| [r, g, b, 255])).collect::<Vec<_>>();
+    if px.is_empty() { Bitmap { w: 1, h: 1, px: vec![[0; 4]] } } else { Bitmap { w, h: px.len() / w, px } }
+}
+
+/// The picture of a lake or a waterfall, as [`land`] shows it.
+pub(crate) fn land_bitmap(kind: &str, w: f32, h: f32) -> Bitmap {
+    let px = if w * h > 1_500_000.0 { 4.0 } else { 2.0 };
+    let (w, h) = ((w / px).round().max(12.0) as i32, (h / px).round().max(12.0) as i32);
+    if kind == "lake" { lake(w, h) } else { fall(w, h) }.bitmap()
 }
 
 /// A canvas of colours with a clear ground.
@@ -113,6 +156,9 @@ struct Canvas {
 impl Canvas {
     fn new(w: i32, h: i32) -> Canvas {
         Canvas { w, h, px: vec![[0; 4]; (w * h) as usize] }
+    }
+    fn bitmap(self) -> Bitmap {
+        Bitmap { w: self.w as usize, h: self.h as usize, px: self.px }
     }
     fn dot(&mut self, x: i32, y: i32, c: u32) {
         if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
@@ -334,7 +380,7 @@ fn wood(w: i32, h: i32) -> Pixels {
 }
 
 /// A waterfall, `w` x `h` pixels: rock at both sides, the water between, foam at its foot.
-fn fall(w: i32, h: i32) -> Pixels {
+fn fall(w: i32, h: i32) -> Canvas {
     let (mut c, mut dice) = (Canvas::new(w, h), Dice(0xFA11));
     let (bank, pool) = ((w / 5).clamp(3, 18), (h / 5).clamp(5, 22));
     let foot = h - pool;
@@ -377,12 +423,12 @@ fn fall(w: i32, h: i32) -> Pixels {
             }
         }
     }
-    c.pixels()
+    c
 }
 
 /// A lake, `w` x `h` pixels: a shore of sand that goes in and out, shallow water, and the deep in
 /// the colour of rivers, so that one that ends here flows into it.
-fn lake(w: i32, h: i32) -> Pixels {
+fn lake(w: i32, h: i32) -> Canvas {
     let (mut c, mut dice) = (Canvas::new(w, h), Dice(0x1A6E));
     let (half_w, half_h) = (w as f32 / 2.0, h as f32 / 2.0);
     // How many pixels a place lies inside the shore.
@@ -422,7 +468,7 @@ fn lake(w: i32, h: i32) -> Pixels {
             c.bar(x, y + 1, 3, 1, 0x3F7A58);
         }
     }
-    c.pixels()
+    c
 }
 
 /// Hills, `w` x `h` pixels: round heights one behind another, lit from the left. What lies
@@ -515,7 +561,7 @@ pub fn land(kind: &str, w: f32, h: f32) -> El {
     let key = format!("{kind}:{gw}x{gh}");
     let found = LANDS.with(|l| l.borrow().iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone()));
     let pixels = found.unwrap_or_else(|| {
-        let made = match kind { "forest" => wood(gw, gh), "lake" => lake(gw, gh), "hills" => hills(gw, gh), "mountains" => mountains(gw, gh), _ => fall(gw, gh) };
+        let made = match kind { "forest" => wood(gw, gh), "lake" => lake(gw, gh).pixels(), "hills" => hills(gw, gh), "mountains" => mountains(gw, gh), _ => fall(gw, gh).pixels() };
         LANDS.with(|l| {
             let mut l = l.borrow_mut();
             if l.len() >= crate::store::MAX_BOARD_ITEMS as usize {
@@ -558,7 +604,7 @@ mod tests {
         assert_eq!(twilight(320, 70).to_rgba(), twilight(320, 70).to_rgba());
         for (w, h) in [(12, 12), (22, 110), (165, 110), (1320, 30)] {
             let size = (w as u32, h as u32);
-            assert_eq!([wood(w, h).size(), fall(w, h).size(), lake(w, h).size(), hills(w, h).size(), mountains(w, h).size()], [size; 5]);
+            assert_eq!([wood(w, h).size(), fall(w, h).pixels().size(), lake(w, h).pixels().size(), hills(w, h).size(), mountains(w, h).size()], [size; 5]);
         }
     }
 }

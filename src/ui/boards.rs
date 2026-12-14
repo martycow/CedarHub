@@ -59,7 +59,10 @@ pub fn head(s: &State, t: &Theme) -> Vec<El> {
     }
     let short: String = if open.title.chars().count() > 22 { open.title.chars().take(21).chain(['…']).collect() } else { open.title.clone() };
     out.push(menu_button(s, t, "boards", &short, if map(s) { "The open map; press to open another or to make one" } else { "The open board; press to open another or to make one" }, false));
-    out.push(menu_button(s, t, "board-put", "+ Add", if map(s) { "Put something on the map" } else { "Put something on the board" }, false).cut(t.accent.alpha(0.12), t.accent));
+    // What is put on the map is put there from above.
+    if !s.tilted() {
+        out.push(menu_button(s, t, "board-put", "+ Add", if map(s) { "Put something on the map" } else { "Put something on the board" }, false).cut(t.accent.alpha(0.12), t.accent));
+    }
     out.push(more_button(s, t, "board-more", "More for this board", false));
     out
 }
@@ -161,6 +164,10 @@ pub fn relief_menu(s: &State, t: &Theme) -> El {
         Item::head("Lay a whole landscape"),
         ready("Island", Ready::Island).note("again: another"), ready("Valley", Ready::Valley), ready("Mountain land", Ready::Mountains), ready("Plain", Ready::Plain),
     ];
+    items.extend([Item::head("Unity and files"), Item::new("board-relief:file", "Take heights from a file...", |s, tx| s.ask_heightmap(tx))]);
+    if s.desk.relief.is_some() {
+        items.push(Item::new("board-relief:unity", "Heights for Unity...", |s, _| s.ask_terrain()));
+    }
     if let Some(relief) = &s.desk.relief {
         let part = |name: &str, part: i64| Item::new(format!("board-relief:{name}"), name, move |s, _| s.relief_show(part)).mark(relief.show & part != 0);
         items.extend([
@@ -268,7 +275,7 @@ pub fn arrange_menu(s: &State, t: &Theme) -> El {
 }
 
 /// A tool of the floating bar: a picture, with its name as the tooltip.
-fn tool_button(t: &Theme, key: &str, name: &str, art: &[&str], on: bool) -> El {
+pub(super) fn tool_button(t: &Theme, key: &str, name: &str, art: &[&str], on: bool) -> El {
     let clear = t.bar.alpha(0.0);
     el().key(key.to_string()).label(name.to_string()).help(name.to_string()).focusable(true)
         .size(34.0, 34.0).center().cut(if on { t.accent.alpha(0.18) } else { clear }, if on { t.accent } else { clear }).hot(t).focus_ring(2.0, 0.0, t.focus)
@@ -276,7 +283,7 @@ fn tool_button(t: &Theme, key: &str, name: &str, art: &[&str], on: bool) -> El {
 }
 
 /// A bar that floats over the canvas.
-fn floating(t: &Theme) -> El {
+pub(super) fn floating(t: &Theme) -> El {
     row().padding(4.0).gap(2.0).items_center().cut(t.bar, t.line_dim)
 }
 
@@ -333,6 +340,8 @@ fn zoom(s: &State, t: &Theme) -> El {
         .child(el().key("board-fit").role("button").label("Fit: show everything on the board").help("Show everything on the board").focusable(true).h(34.0).px(10.0).center().focus_ring(2.0, 0.0, t.focus)
             .child(text("Fit").font(t.body).color(t.text))
             .on_press_tx(|s: &mut State, tx| s.board_fit(tx)))
+        .children(map(s).then(|| divider(t.line_dim, 22.0).mx(4.0)))
+        .children(map(s).then(|| super::tilt::switch(t, false)))
 }
 
 /// A square of colour to pick.
@@ -428,6 +437,17 @@ fn context(s: &State, t: &Theme, room: f32) -> Option<El> {
         if !free.is_empty() {
             first = first.child(small_button(t, "board-remove".to_string(), "Remove", "Take the picked things off the board; the files of pictures stay (Delete)").on_press(|s: &mut State| s.board_remove()));
         }
+    }
+    // How high the picked things stand when the map is seen aslant.
+    if let Some((tall, own)) = s.board_tall().filter(|_| map(s)) {
+        let metres = tall * s.desk.relief.as_ref().map_or(10, |r| r.metres) as f64;
+        let shown = if metres < 10.0 { format!("{}", (metres * 10.0).round() / 10.0) } else { format!("{metres:.0}") };
+        first = first.child(row().key("board-tall").role("group").label(format!("Height in 3D: {shown} metres")).items_center().gap(2.0)
+            .child(el().px(4.0).child(caption(t, "Height, m", t.muted)))
+            .child(tool_button(t, "board-tall:less", "Lower in the 3D view", icons::MINUS, false).role("button").on_press(|s: &mut State| s.board_set_tall(-1)))
+            .child(el().key("board-tall:usual").role("button").label("The usual height").help(if own { "Press for the usual height of its kind" } else { "The usual height of its kind" }).focusable(true).min_w(40.0).h(34.0).center().focus_ring(2.0, 0.0, t.focus)
+                .child(text(shown).key("board-tall-value").font(t.mono_small).color(if own { t.text } else { t.muted })).on_press(|s: &mut State| s.board_set_tall(0)))
+            .child(tool_button(t, "board-tall:more", "Higher in the 3D view", icons::PLUS_ART, false).role("button").on_press(|s: &mut State| s.board_set_tall(1))));
     }
     let marks = places.first().filter(|_| map(s)).map(|item| {
         let mut marks = segments(t, "What the place is").key("board-marks");
@@ -542,6 +562,9 @@ pub fn panel(s: &State, t: &Theme, scale: f32) -> El {
         return frame(col().w_full().grow(1.0).center().padding(24.0).gap(4.0)
             .child(super::kit::empty(t, "board-empty", title, if s.root.is_some() { about } else { "Choose a project folder first." }, true)).children(make));
     };
+    if s.tilted() {
+        return frame(super::tilt::panel(s, t));
+    }
     let room = shell::content_width(s, t) - 2.0 * 12.0;
     let z = s.desk.zoom.0;
     let seen = s.desk.seen.clone();

@@ -280,6 +280,8 @@ pub struct Desk {
     /// The heights of a world map, what is drawn of them, and which landscape came last.
     pub relief: Option<Rc<Relief>>,
     pub drawn: Drawn,
+    /// The map seen aslant.
+    pub tilt: crate::tilt::Tilt,
     pub relief_seed: u32,
     /// The brushes of the relief press hard.
     pub strong: bool,
@@ -382,7 +384,7 @@ pub fn resize(r: Rect, ratio: Option<f32>, others: &[Rect]) -> [f32; 2] {
     }
 }
 
-fn distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+pub(crate) fn distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let long = dx * dx + dy * dy;
     let f = if long == 0.0 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / long).clamp(0.0, 1.0) };
@@ -608,10 +610,14 @@ pub fn spanned(a: [f32; 2], b: [f32; 2]) -> Rect {
 }
 
 impl State {
+    pub(crate) fn board_snap(&self) -> Snap {
+        Snap { items: self.board_items.clone(), lines: self.desk.lines.clone(), edges: self.board_edges.clone(), relief: self.desk.relief.clone() }
+    }
+
     /// Notes what the board holds after it was read: a change since the last reading is one
     /// step of Undo. Typing a text and one sweep of the eraser are a step each, when they end.
     pub(crate) fn board_remember(&mut self) {
-        let now = Snap { items: self.board_items.clone(), lines: self.desk.lines.clone(), edges: self.board_edges.clone(), relief: self.desk.relief.clone() };
+        let now = self.board_snap();
         let outside = std::mem::take(&mut self.desk.history.outside);
         let history = &mut self.desk.history;
         if history.board != self.board {
@@ -1110,6 +1116,16 @@ impl State {
         let zoom = (room[0] / (high[0] - low[0]).max(1.0)).min(room[1] / (high[1] - low[1]).max(1.0)).clamp(ZOOMS[0], 1.0);
         self.desk.zoom = Zoom(zoom);
         let to = [0, 1].map(|k| (low[k] * zoom - (room[k] - (high[k] - low[k]) * zoom).max(0.0) / 2.0).max(0.0));
+        self.desk.seen.set((to, window));
+        tx.scroll_to_instant("board-scroll", to[0], to[1]);
+    }
+
+    /// Scrolls the canvas so that a thing stands in its middle.
+    pub fn board_show(&mut self, id: i64, tx: &mut Tx) {
+        let Some(at) = self.board_item(id).map(|i| middle(self.board_rect(i))) else { return };
+        self.desk.zoom = Zoom(self.desk.zoom.0.max(0.67));
+        let (z, (_, window)) = (self.desk.zoom.0, self.desk.seen.get());
+        let to = [(at[0] * z + MARGIN.0 - window[0] / 2.0).max(0.0), (at[1] * z + MARGIN.1 - window[1] / 2.0).max(0.0)];
         self.desk.seen.set((to, window));
         tx.scroll_to_instant("board-scroll", to[0], to[1]);
     }

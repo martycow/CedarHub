@@ -110,7 +110,7 @@ fn lower(name: &str) -> String {
 }
 
 /// `name` as the name of a file or folder on every system.
-fn clean(name: &str) -> String {
+pub(crate) fn clean(name: &str) -> String {
     let name: String = name.trim().chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c }).take(80).collect();
     let name = name.trim_start_matches('.').trim_end_matches(['.', ' ']).trim().to_string();
     if name.is_empty() { "Untitled".to_string() } else { name }

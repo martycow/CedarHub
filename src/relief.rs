@@ -43,6 +43,7 @@ pub const LINES: i64 = 2;
 pub const SHADE: i64 = 4;
 pub const NUMBERS: i64 = 8;
 pub const SCALE: i64 = 16;
+pub const ALL: i64 = COLOURS | LINES | SHADE | NUMBERS | SCALE;
 
 /// The bands of colour: from which contour step on, and the colour. Blue below the sea, green
 /// lowland, yellow and brown heights, as school maps have them.
@@ -97,7 +98,7 @@ fn noise(x: i32, y: i32, seed: u32) -> f32 {
 }
 
 /// Smooth noise between 0 and 1, about one hill to every unit.
-fn waves(x: f32, y: f32, seed: u32) -> f32 {
+pub(crate) fn waves(x: f32, y: f32, seed: u32) -> f32 {
     let (cx, cy) = (x.floor(), y.floor());
     let ease = |f: f32| f * f * (3.0 - 2.0 * f);
     let (fx, fy) = (ease(x - cx), ease(y - cy));
@@ -107,13 +108,13 @@ fn waves(x: f32, y: f32, seed: u32) -> f32 {
 }
 
 /// Several sizes of [`waves`] over each other.
-fn rough(x: f32, y: f32, seed: u32) -> f32 {
+pub(crate) fn rough(x: f32, y: f32, seed: u32) -> f32 {
     (0..4).map(|k| waves(x * 2f32.powi(k), y * 2f32.powi(k), seed + k as u32) * 0.5f32.powi(k)).sum::<f32>() / 1.875
 }
 
 impl Relief {
     pub fn new(ready: Ready, seed: u32) -> Relief {
-        let mut made = Relief { cells: vec![0; COLS * ROWS], metres: 10, show: COLOURS | LINES | SHADE | NUMBERS | SCALE };
+        let mut made = Relief { cells: vec![0; COLS * ROWS], metres: 10, show: ALL };
         for row in 0..ROWS {
             for col in 0..COLS {
                 // The canvas is 3 units wide and 2 high.
@@ -143,12 +144,26 @@ impl Relief {
         (bytes.len() == COLS * ROWS * 2).then(|| Relief { cells: bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect(), metres: metres.clamp(1, 1000), show })
     }
 
+    /// From a height for every cell, in contour steps, row by row from the north-west.
+    pub fn from_heights(heights: impl Iterator<Item = f32>, metres: i64, show: i64) -> Relief {
+        let mut made = Relief { cells: vec![0; COLS * ROWS], metres, show };
+        for (n, height) in heights.take(COLS * ROWS).enumerate() {
+            made.set(n % COLS, n / COLS, height);
+        }
+        made
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         self.cells.iter().flat_map(|c| c.to_le_bytes()).collect()
     }
 
     fn set(&mut self, col: usize, row: usize, height: f32) {
         self.cells[row * COLS + col] = (height.clamp(LOWEST, HIGHEST) * PARTS).round() as i16;
+    }
+
+    /// The height kept for the cell `n`, counted row by row.
+    pub fn kept(&self, n: usize) -> f32 {
+        self.cells[n] as f32 / PARTS
     }
 
     /// The height kept for a cell; beyond the edge that of the nearest one.
@@ -385,7 +400,7 @@ impl State {
         self.desk.relief.as_ref().is_some_and(|r| r.show & COLOURS != 0)
     }
 
-    fn relief_store(&mut self, relief: Option<Rc<Relief>>) {
+    pub(crate) fn relief_store(&mut self, relief: Option<Rc<Relief>>) {
         let Some(board) = self.board.clone() else { return };
         self.db(|store| store.save_board_relief(&board, relief.as_deref()));
         self.refresh_boards();

@@ -544,6 +544,9 @@ pub enum Prompt {
     /// Tools: picks a file to open, or names one to save into.
     ToolFile,
     ToolSave,
+    /// Heights of a map for Unity: how large it is there. Then heights from a file.
+    TerrainOut,
+    TerrainIn,
     /// Blocks as Markdown files: what would be written is shown.
     Mirror,
     /// Quick capture: an idea, a task, a bug or a decision is typed.
@@ -1508,6 +1511,8 @@ pub struct State {
     pub capture: crate::capture::Capture,
     /// Blocks as Markdown files, while its dialog is open.
     pub mirror: crate::mirror::Shown,
+    /// Heights on their way to Unity or from a file.
+    pub terrain: crate::terrain::Shown,
     /// Loose ends of the project.
     pub check: crate::check::Checking,
     /// Copies of the database and unsaved text.
@@ -1854,6 +1859,7 @@ impl State {
             check: Default::default(),
             capture: Default::default(),
             mirror: Default::default(),
+            terrain: Default::default(),
             update_repo: crate::update::locate(""),
             editing: false,
             ai_job: None,
@@ -6922,6 +6928,7 @@ impl State {
         self.faces_reply.set_waker(waker.clone());
         self.safety.set_waker(waker.clone());
         self.check.answer.set_waker(waker.clone());
+        self.desk.tilt.set_waker(waker.clone());
         self.game_tick.set_waker(waker.clone());
         self.update_install.set_waker(waker.clone());
         self.key_reply.set_waker(waker);
@@ -6932,7 +6939,7 @@ impl State {
 
     /// Lands the answers of background work; true when one arrived.
     pub fn poll(&mut self) -> bool {
-        let mut drawn = self.previews_sync() | self.bench_poll() | self.web_poll() | self.check_poll() | self.mentions_poll();
+        let mut drawn = self.previews_sync() | self.bench_poll() | self.web_poll() | self.check_poll() | self.mentions_poll() | self.tilt_sync();
         if let Some(status) = self.git_status.take() {
             self.commit_desk.status = status.ok();
             drawn = true;

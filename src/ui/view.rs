@@ -866,6 +866,10 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let board = s.tab.canvas().is_some() && !s.settings_open && !tx.focused().is_some_and(|key| ["board-typing", "board-new", "board-place", "board-rename-field", "board-path-name"].iter().any(|k| key.ends_with(k)));
+    if board && s.tilted() && s.menu.is_none() && s.prompt.is_none() && ev.key == Key::Escape && !tx.focused().is_some_and(|key| key.ends_with("chat-input")) {
+        s.tilt_toggle();
+        return true;
+    }
     // A way that is drawn from point to point: Return ends it, Backspace takes a point back.
     if board && s.desk.run.is_some() && s.menu.is_none() && !ev.mods.cmd && !ev.mods.ctrl && !tx.focused().is_some_and(|key| key.ends_with("chat-input")) {
         match ev.key {

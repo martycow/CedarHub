@@ -29,7 +29,9 @@ pub mod safety;
 pub mod scripts;
 pub mod sheets;
 pub mod term;
+pub mod terrain;
 pub mod texts;
+pub mod tilt;
 pub mod cards;
 pub mod formats;
 pub mod game;
@@ -258,6 +260,67 @@ fn records_scene(s: &mut State, tab: app::Tab) {
     if let Some((kind, id)) = first {
         s.open_record(kind, &id);
     }
+}
+
+/// A whole map seen aslant: heights, land, ways, places and bodies of several heights.
+fn tilt_scene(s: &mut State, ready: Option<relief::Ready>) {
+    s.set_tab(app::Tab::Maps);
+    s.board_new = rune::TextEdit::new("Harbour island");
+    s.add_board();
+    if let Some(ready) = ready {
+        s.relief_start(ready);
+    }
+    let put = |s: &mut State, kind: &str, target: &str, rect: [f32; 4], color: i64, body: &str, tall: f64| {
+        s.board_put(kind, target, rect, 0, 1);
+        s.desk.text = None;
+        if let Some(item) = s.board_items.last_mut() {
+            (item.body, item.tall, item.color) = (body.to_string(), tall, color);
+            let item = item.clone();
+            s.db(|store| store.save_board_items(&[item]));
+            s.refresh_boards();
+        }
+    };
+    put(s, "forest", "", [1250.0, 1900.0, 900.0, 620.0], 0, "Old cedars", 0.0);
+    put(s, "forest", "", [3000.0, 800.0, 620.0, 420.0], 0, "", 5.0);
+    put(s, "mountains", "", [2000.0, 900.0, 900.0, 700.0], 0, "The Teeth", 0.0);
+    put(s, "hills", "", [3300.0, 1400.0, 700.0, 460.0], 0, "Low hills", 0.0);
+    put(s, "lake", "", [2500.0, 1950.0, 560.0, 400.0], 0, "Mirror lake", 0.0);
+    put(s, "shape", "rectangle", [3250.0, 2150.0, 220.0, 130.0], 1, "Cannery", 0.0);
+    put(s, "shape", "rectangle", [3520.0, 2200.0, 110.0, 110.0], 3, "Radio house", 8.0);
+    put(s, "shape", "ellipse", [3330.0, 2370.0, 130.0, 130.0], 4, "Tank", 4.0);
+    put(s, "npc", "", [2350.0, 2500.0, 110.0, 0.0], 0, "Ferryman", 0.0);
+    put(s, "save", "", [3050.0, 2300.0, 110.0, 0.0], 0, "Lamp", 0.0);
+    for (kind, width, points) in [
+        ("road", 44.0, vec![[2200.0, 2640.0], [2500.0, 2560.0], [2900.0, 2480.0], [3230.0, 2330.0], [3600.0, 2360.0]]),
+        ("river", 40.0, vec![[2600.0, 1560.0], [2660.0, 1700.0], [2740.0, 1980.0]]),
+        ("river", 66.0, vec![[2780.0, 2320.0], [2800.0, 2500.0], [2760.0, 2760.0], [2800.0, 3300.0]]),
+        ("bridge", 58.0, vec![[2690.0, 2530.0], [2900.0, 2480.0]]),
+        ("trail", 12.0, vec![[2200.0, 2640.0], [1900.0, 2560.0], [1700.0, 2300.0], [1500.0, 1800.0]]),
+        ("cliff", 22.0, vec![[1500.0, 1500.0], [1300.0, 1300.0], [1400.0, 1000.0]]),
+    ] {
+        if let Some(board) = s.board.clone() {
+            let line = store::BoardLine { id: 0, kind: kind.to_string(), points, color: 0, width, a: None, b: None };
+            s.db(|store| store.add_board_line(&board, &line));
+        }
+    }
+    s.refresh_boards();
+    s.board_place = rune::TextEdit::new("Lighthouse");
+    s.board_add_place();
+    if let Some(item) = s.board_items.last_mut() {
+        (item.x, item.y, item.tall) = (3800.0, 1900.0, 12.0);
+        let item = item.clone();
+        s.db(|store| store.save_board_items(&[item]));
+        s.refresh_boards();
+    }
+    s.tilt_toggle();
+    // The room of the picture is known only after a frame; a smaller window says its own.
+    let room = std::env::var("CEDARHUB_ROOM").ok().and_then(|r| r.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+    let (w, h) = room.unwrap_or((1194.0, 757.0));
+    s.tilt_size(w, h);
+    while s.desk.tilt.working() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    s.tilt_sync();
 }
 
 /// A world map of water and relief, with a road half drawn from point to point.
@@ -675,6 +738,24 @@ pub fn build_in(family: &'static str) -> App<State> {
             ("heights-menu", |s| {
                 heights_scene(s, relief::Ready::Island);
                 s.toggle_menu("board-relief");
+            }),
+            ("heights-unity", |s| {
+                heights_scene(s, relief::Ready::Island);
+                s.ask_terrain();
+            }),
+            ("heights-unity-files", |s| {
+                heights_scene(s, relief::Ready::Island);
+                s.ask_terrain();
+                s.terrain_files();
+            }),
+            ("heights-file", |s| {
+                heights_scene(s, relief::Ready::Valley);
+                let file = std::env::temp_dir().join("cedarhub-sample-heights.png");
+                let hill = |x: u32, y: u32, cx: f32, cy: f32, r: f32| (1.0 - (x as f32 - cx).hypot(y as f32 - cy) / r).max(0.0).powi(2);
+                let picture = image::GrayImage::from_fn(512, 512, |x, y| image::Luma([((hill(x, y, 180.0, 220.0, 260.0) + hill(x, y, 360.0, 300.0, 200.0) * 0.7).min(1.0) * 255.0) as u8]));
+                if picture.save(&file).is_ok() {
+                    s.heightmap_path(&file);
+                }
             }),
             ("relief-menu", |s| {
                 relief_scene(s);
@@ -1115,6 +1196,25 @@ pub fn build_in(family: &'static str) -> App<State> {
             }),
             // A world map of ways, land and marks, and the resources they name (written into
             // `<folder>` when it has no resources).
+            ("tilt", |s| tilt_scene(s, Some(relief::Ready::Island))),
+            ("tilt-valley", |s| tilt_scene(s, Some(relief::Ready::Valley))),
+            ("tilt-plain", |s| tilt_scene(s, None)),
+            ("tilt-near", |s| {
+                tilt_scene(s, Some(relief::Ready::Island));
+                s.tilt_view(|v| tilt::View { at: [3200.0, 2150.0], zoom: 4.0, yaw: 0.5, ..v });
+            }),
+            ("tilt-height", |s| {
+                tilt_scene(s, Some(relief::Ready::Island));
+                s.tilt_toggle();
+                let id = s.board_items.iter().find(|i| i.body == "Radio house").map(|i| i.id);
+                s.board_pick_only(id);
+            }),
+            ("tilt-place", |s| {
+                tilt_scene(s, Some(relief::Ready::Island));
+                s.tilt_toggle();
+                let id = s.board_items.iter().find(|i| i.kind == "block").map(|i| i.id);
+                s.board_pick_only(id);
+            }),
             ("elements", |s| elements_scene(s)),
             ("resources", |s| {
                 elements_scene(s);
