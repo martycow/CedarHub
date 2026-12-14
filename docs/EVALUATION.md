@@ -27,7 +27,7 @@ Value: how much time or loss it saves on the real project now. Cost: S under a d
 | Unity references: GUIDs, missing, unused, who uses what (Asset Dependency Graph, Scene Dependencies) | Missing | Build, read only | Unity does not answer it without a search package | P1 | - | L | `.meta` and YAML read from disk, cached |
 | TODO scanner of the game's code | Missing | Later, into the check | IDEs list them already | P2 | Unity references | S | a rule of the project check |
 | Duplicate files | Missing | Build into the check | several source versions pile up | P2 | check | S | size, then content |
-| Blocks kept as Markdown in the repository | Partial | Build | cloud agents and git do not see the database | P2 | check | M | one-way export of chosen blocks, marked as made from CedarHub |
+| Blocks kept as Markdown in the repository | Done in 0.28.0 | Build | cloud agents and git do not see the database | P2 | check | M | one-way export of chosen blocks, marked as made from CedarHub |
 | Time Machine, Change history | Partial | Later | versions of blocks and backups cover most | P2 | backups | M | compare with a backup |
 | Semantic search | Missing | Later | waits for a local embedding model; words work at this size | P2 | Hermes | M | local only |
 | Playtest sessions, feedback, heatmaps, build comparison | Missing | Defer | there is no build to play | P2 | a playable level | L | a session as a block with tasks from it |
@@ -50,6 +50,6 @@ Value: how much time or loss it saves on the real project now. Cost: S under a d
 ## Order
 
 1. Done in 0.27.0: data safety, project check, quick capture, mentions and backlinks, Unity references.
-2. Blocks kept as Markdown in the repository (one-way, marked).
+2. Done in 0.28.0: blocks kept as Markdown in the repository.
 3. Comparing the project with a copy (Time Machine).
 4. Then look again at what the real project uses.

@@ -41,6 +41,7 @@ pub mod http;
 pub mod macros;
 pub mod mcp;
 pub mod mentions;
+pub mod mirror;
 pub mod mcp_client;
 pub mod settings;
 pub mod sounds;
@@ -494,6 +495,40 @@ pub fn build_in(family: &'static str) -> App<State> {
                 s.check.report = s.root.as_ref().and_then(|root| check::run(root, None).ok());
                 s.set_tab(app::Tab::Overview);
                 s.check.answer.cancel();
+            }),
+            ("mirror-ask", |s| {
+                s.set_tab(app::Tab::Blocks);
+                s.ask_mirror();
+            }),
+            ("mirror-written", |s| {
+                s.set_tab(app::Tab::Blocks);
+                s.ask_mirror();
+                s.mirror_write();
+                s.ask_mirror();
+            }),
+            ("mirror", |s| {
+                categories_scene(s);
+                let Some(store) = s.root.as_ref().and_then(|root| store::Store::open(root).ok().flatten()) else { return };
+                let keeper = store.add_block_with("Keeper", "Characters", "The keeper fills the lamp before the night watch.");
+                let _ = store.add_block_with("Tide", "Mechanics", "The tide opens the lower path twice a night.");
+                s.reload_records();
+                s.ask_mirror();
+                s.mirror_write();
+                // As if one file was edited in the repository, and one block here.
+                if let (Some(root), Ok(id)) = (&s.root, keeper) {
+                    let rel = s.mirror.plan.rows.iter().find(|r| r.id == id).map(|r| r.path.clone()).unwrap_or_default();
+                    if let Ok(text) = root.read_text(&rel) {
+                        let _ = root.write_text(&rel, &text.replace("fills the lamp", "cleans and fills the lamp"));
+                    }
+                }
+                let _ = store.add_block_with("Foghorn", "Items", "Heard from every place of the island.");
+                if let Some(mut b) = s.blocks.iter().find(|b| b.title == "Tide").cloned() {
+                    b.body_md.push_str(" It is never early.");
+                    let _ = store.save_block(&b);
+                }
+                s.reload_records();
+                s.notice = None;
+                s.ask_mirror();
             }),
             ("mentions", |s| {
                 categories_scene(s);

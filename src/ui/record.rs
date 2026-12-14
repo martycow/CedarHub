@@ -104,6 +104,10 @@ pub fn sort_menu(s: &State, t: &Theme) -> El {
     items.push(Item::head("Add"));
     items.push(Item::new("block-presets", "A preset of empty blocks...", |s, _| s.open_presets()));
     items.push(Item::new("block-card", "A card: character, object, place", |s, _| s.new_card()));
+    if !s.blocks.is_empty() {
+        items.push(Item::head("Repository"));
+        items.push(Item::new("block-mirror", "Blocks as Markdown files...", |s, _| s.ask_mirror()));
+    }
     menu(t, "block-sort", "Blocks", Align::End, items)
 }
 

@@ -23,6 +23,7 @@ pub fn prompt(s: &State, t: &Theme, prompt: &Prompt) -> El {
         Prompt::Link => link(s, t),
         Prompt::Tags => tags(s, t),
         Prompt::NewTask => super::newtask::dialog(s, t),
+        Prompt::Mirror => super::mirror::dialog(s, t),
         Prompt::Capture => super::capture::dialog(s, t),
         Prompt::Picture => picture(s, t),
         Prompt::Palette => palette(s, t),

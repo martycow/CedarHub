@@ -13,6 +13,14 @@ The hand-off page: read this first when you go on. Why each thing was chosen: [E
 | Names offered as links, `find_links` in MCP | `mentions.rs` | 2 unit, 1 MCP, 1 acceptance |
 | Unity references, `unity_references` in MCP | `refs.rs` | 2 unit, 1 MCP, 1 acceptance |
 
+## Done (version 0.28.0, 2026-12-14)
+
+| Slice | Code | Tests |
+|---|---|---|
+| Blocks as Markdown files in `Docs/Blocks`, edits there through the Inbox | `mirror.rs`, `ui/mirror.rs` | 2 unit, 1 acceptance |
+
+Fixed on the way: the test of notes played on a MIDI keyboard failed now and then on a busy computer, because drawing the window counted as time.
+
 ## Not verified
 
 - A real window: every picture looked at was headless. A real crash, a full disk, Windows.
@@ -27,11 +35,11 @@ The hand-off page: read this first when you go on. Why each thing was chosen: [E
 
 ## Next
 
-1. Blocks as Markdown in the repository, so git and cloud agents see them.
-2. Compare the project with a copy.
-3. Look at what the real project uses before building more.
+1. Compare the project with a copy.
+2. Look at what the real project uses before building more.
 
 ## Needs the user
 
+- Writing the blocks of the real project into its repository: nothing was written there. Its `AGENTS.md` should then name `Docs/Blocks`.
 - The project check finds overdue tasks, unfilled blocks and lost Unity references in the real project: these are the user's to settle.
 - Music with a real synth, paid generators with real keys.

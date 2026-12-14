@@ -6236,15 +6236,19 @@ fn keys_played_over_the_loop_become_notes() {
     f.rt.frame(0.1);
     f.click("cell:Lead:Calm");
     f.click("music-keys");
-    let press = |f: &mut Fixture, bytes: [u8; 3]| {
-        rig.lock().unwrap().keys.push((std::time::Instant::now(), bytes));
+    // The key is pressed the moment the frames are played: drawing the window in between would
+    // count as time on a busy computer.
+    let press_after = |f: &mut Fixture, frames: usize, bytes: [u8; 3]| {
+        {
+            let mut rig = rig.lock().unwrap();
+            rig.play(frames);
+            rig.keys.push((std::time::Instant::now(), bytes));
+        }
         f.music_for(&rig, 0);
     };
     // Half a beat in: the third sixteenth, for a quarter note.
-    f.music_for(&rig, 24_000);
-    press(&mut f, [0x90, 72, 90]);
-    f.music_for(&rig, 48_000);
-    press(&mut f, [0x80, 72, 0]);
+    press_after(&mut f, 24_000, [0x90, 72, 90]);
+    press_after(&mut f, 48_000, [0x80, 72, 0]);
     let notes = f.rt.state.music.clip().unwrap().notes.clone();
     assert_eq!(notes.iter().map(|n| (n.at, n.key, n.len, n.vel)).collect::<Vec<_>>(), [(2, 72, 4, 90)]);
     f.click("music-keys");
@@ -7427,7 +7431,8 @@ impl Fixture {
         for _ in 0..400 {
             self.safety();
             if !self.rt.state.safety.working() {
-                return;
+                // The copy may have been ready just after the look above: take it in.
+                return self.safety();
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -7668,4 +7673,63 @@ fn a_script_of_the_game_shows_what_uses_it() {
     assert_eq!(f.rt.state.doc.as_ref().unwrap().name, "Lamp.prefab");
     f.rt.frame(0.0);
     assert!(f.rt.find("unity-uses:0").is_some());
+}
+
+#[test]
+fn blocks_become_files_of_the_repository_and_an_edit_there_comes_back_through_the_inbox() {
+    let mut f = fixture();
+    f.rt.update(|s, _| s.set_tab(Tab::Blocks));
+    f.rt.frame(0.0);
+    f.add("Night watch");
+    f.add("Gate");
+    let store = f.db();
+    let mut watch = store.blocks().unwrap().into_iter().find(|b| b.title == "Night watch").unwrap();
+    (watch.category, watch.body_md) = ("Mechanics".to_string(), "Eight hours in the dark.".to_string());
+    store.save_block(&watch).unwrap();
+    let blocks = f.root().join("Docs/Blocks");
+    let open = |f: &mut Fixture| {
+        f.rt.update(|s, _| { s.refresh_inbox(); });
+        f.click("menu:block-sort");
+        f.click("block-mirror");
+    };
+
+    // The dialog only shows; Write writes.
+    open(&mut f);
+    assert!(!blocks.exists());
+    assert_eq!(f.rt.state.mirror.plan.rows.len(), 2);
+    f.click("mirror-write");
+    let file = blocks.join("Mechanics/Night watch.md");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.ends_with("# Night watch\n\nEight hours in the dark.\n"), "{text}");
+    assert!(fs::read_to_string(blocks.join("README.md")).unwrap().contains("Nothing written yet: Gate."));
+    // Nothing is said twice: a search finds the block and not its file, and no check names it.
+    let files = cedarhub::find::scan(f.rt.state.root.as_ref().unwrap());
+    assert!(files.paths.iter().any(|p| p.ends_with("Night watch.md")) && !files.texts.iter().any(|(p, _)| p.ends_with("Night watch.md")));
+    let late = |f: &Fixture| cedarhub::check::run(f.rt.state.root.as_ref().unwrap(), Some(&f.db())).unwrap().findings.into_iter().filter(|x| x.at == cedarhub::check::At::Mirror).map(|x| x.detail).collect::<Vec<_>>();
+    assert!(late(&f).is_empty());
+
+    // An agent edits the file: it is kept, and its text goes through the Inbox.
+    fs::write(&file, text.replace("Eight", "Nine")).unwrap();
+    assert_eq!(late(&f), ["Blocks: 1 edited in the repository"]);
+    open(&mut f);
+    f.click("mirror-take:Mechanics/Night watch.md");
+    assert!(f.rt.find("mirror-take:Mechanics/Night watch.md").is_none(), "it waits in the Inbox");
+    f.click("prompt-cancel");
+    assert!(fs::read_to_string(&file).unwrap().contains("Nine hours"));
+    f.rt.update(|s, _| s.set_tab(Tab::Inbox));
+    f.rt.frame(0.0);
+    f.click("proposal-apply");
+    let now = f.db().blocks().unwrap().into_iter().find(|b| b.id == watch.id).unwrap();
+    assert_eq!((now.body_md.as_str(), now.version), ("Nine hours in the dark.", 3));
+
+    // Then the file is of the new version again; a deleted block takes its file along.
+    f.rt.update(|s, _| s.set_tab(Tab::Blocks));
+    f.rt.frame(0.0);
+    open(&mut f);
+    f.click("mirror-write");
+    assert!(fs::read_to_string(&file).unwrap().contains(" v3 -->") && late(&f).is_empty());
+    f.db().delete(&watch.id).unwrap();
+    open(&mut f);
+    f.click("mirror-write");
+    assert!(!file.exists());
 }

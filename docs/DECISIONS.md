@@ -4,6 +4,8 @@ Newest first. Earlier ones are in [PLAN.md](PLAN.md) and, by feature, in [REFERE
 
 | Date | Decision | Why |
 |---|---|---|
+| 2026-12-14 | Files of blocks go one way; an edit in the repository becomes a proposal in the Inbox | one source for each text, and the gate for changes from outside exists already |
+| 2026-12-14 | What is written and left out is read from the files themselves, not from a new table | no schema change; the same answer after a clone or a branch switch |
 | 2026-12-13 | The check only names problems and repairs nothing; a waved-off finding is kept by its content, so a changed one comes back | the user decides; AGENTS.md forbids silent changes |
 | 2026-12-13 | Unity references come from files on disk, not from the editor | works with Unity closed, needs no package in the game |
 | 2026-12-13 | A TODO scanner is left out of the check for now | IDEs list TODO comments already |

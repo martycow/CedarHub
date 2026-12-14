@@ -17,6 +17,7 @@ mod generate;
 mod inbox;
 mod log;
 mod media;
+mod mirror;
 mod music;
 mod newtask;
 mod resources;

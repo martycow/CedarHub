@@ -418,6 +418,7 @@ impl Server {
             let at = match &f.at {
                 At::Ref(crate::find::Ref::File(rel)) => format!("path {}", crate::workspace::slashed(rel)),
                 At::Ref(crate::find::Ref::Record(_, id) | crate::find::Ref::Document(id)) => format!("id {id}"),
+                At::Mirror => format!("path {}", f.what),
                 At::Board { map, board, .. } => format!("{} {board}", if *map { "map" } else { "board" }),
             };
             out.push_str(&format!("{} | {} | {} | {at}\n", f.rule.id(), f.what, f.detail));
@@ -679,7 +680,9 @@ impl Server {
                     continue;
                 }
                 seen += 1;
-                if let Ok(text) = self.root.read_text(&entry.rel) {
+                if let Ok(text) = self.root.read_text(&entry.rel)
+                    && !crate::mirror::is_mirror(&text)
+                {
                     look(format!("file | {}", crate::workspace::slashed(&entry.rel)), &entry.name, &text);
                 }
             }

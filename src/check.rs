@@ -68,7 +68,7 @@ impl Rule {
             Rule::UnityMissing => "Unity: references to something gone",
             Rule::Overdue => "Overdue tasks",
             Rule::StaleDocument => "Design documents behind their blocks",
-            Rule::OldExport => "Exported documents out of date",
+            Rule::OldExport => "Exported files out of date",
             Rule::Twin => "One name, two different texts",
             Rule::Idle => "In progress, but untouched",
             Rule::EmptyMilestone => "Milestones without tasks",
@@ -88,7 +88,7 @@ impl Rule {
             Rule::UnityMissing => "A script, a picture or another asset was deleted, or its .meta file was lost. Unity shows it as Missing.",
             Rule::Overdue => "Do it, move the date, or let it go.",
             Rule::StaleDocument => "Open it and press \"Update all\" to take the newest versions.",
-            Rule::OldExport => "Export it again, so the file says what the document says.",
+            Rule::OldExport => "Write them again, so the files say what the documents and blocks say.",
             Rule::Twin => "A block and a file with the same name say different things. Keep one, or make one link to the other.",
             Rule::Idle => "Go on with it, or put it back into To do.",
             Rule::EmptyMilestone => "Put tasks under it, or it says nothing about how far it is.",
@@ -110,6 +110,8 @@ impl Rule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum At {
     Ref(Ref),
+    /// The blocks written as Markdown files.
+    Mirror,
     /// A thing on a board or (`map`) a world map.
     Board { map: bool, board: String, item: i64 },
 }
@@ -301,6 +303,14 @@ fn records(root: &Root, store: &Store, files: &Files, out: &mut Vec<Finding>) ->
             out.push(finding(Rule::OldExport, why, format!("{why}: {path}")));
         }
     }
+    let (mirror, _) = crate::mirror::plan(root, store, None, &Default::default())?;
+    if let Some(behind) = mirror.behind().filter(|_| mirror.used) {
+        // Other blocks, or other versions of them, are another finding.
+        let mut state: Vec<String> = blocks.iter().map(|b| format!("{}{}", b.id, b.version)).collect();
+        state.sort();
+        let what = workspace::slashed(&mirror.dir);
+        out.push(Finding { rule: Rule::OldExport, key: format!("{}:{what}:{}", Rule::OldExport.id(), document::fingerprint(&format!("{state:?}{behind}"))), what, detail: format!("Blocks: {behind}"), at: At::Mirror });
+    }
     let exports: Vec<&str> = documents.iter().filter_map(|d| Some(d.exported.as_ref()?.0.as_str())).collect();
     for b in &blocks {
         let bare = is_bare(&b.body_md);
@@ -466,6 +476,7 @@ impl crate::app::State {
     pub fn check_open(&mut self, at: &At, tx: &mut rune::Tx) {
         match at {
             At::Ref(to) => self.go(to, tx),
+            At::Mirror => self.ask_mirror(),
             At::Board { map, board, item } => {
                 self.set_tab(if *map { crate::app::Tab::Maps } else { crate::app::Tab::Boards });
                 self.open_board(board);

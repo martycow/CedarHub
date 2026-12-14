@@ -49,6 +49,8 @@ pub fn scan(root: &Root) -> Files {
             let text_file = entry.rel.extension().and_then(|x| x.to_str()).is_some_and(|x| ["md", "txt", "mmd"].contains(&x.to_lowercase().as_str()));
             if text_file && out.texts.len() < TEXT_FILES && root.size(&entry.rel).is_some_and(|n| n <= TEXT_FILE_BYTES)
                 && let Ok(text) = root.read_text(&entry.rel)
+                // The text of a block, written out: the block itself is read.
+                && !crate::mirror::is_mirror(&text)
             {
                 out.texts.push((entry.rel.clone(), text));
             }

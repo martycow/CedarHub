@@ -544,6 +544,8 @@ pub enum Prompt {
     /// Tools: picks a file to open, or names one to save into.
     ToolFile,
     ToolSave,
+    /// Blocks as Markdown files: what would be written is shown.
+    Mirror,
     /// Quick capture: an idea, a task, a bug or a decision is typed.
     Capture,
     /// Waits for Restore or Cancel before this copy takes the place of the project database.
@@ -809,6 +811,7 @@ pub enum Act {
     Chat,
     Capture,
     Check,
+    Mirror,
     NewTask,
     NewFile,
     NewFolder,
@@ -833,7 +836,7 @@ pub enum Act {
 }
 
 /// The commands the palette offers: what each does, and the words it is found by.
-pub const ACTS: [(Act, &str, &str); 25] = [
+pub const ACTS: [(Act, &str, &str); 26] = [
     (Act::Save, "Save", "write store cmd+s"),
     (Act::Capture, "Quick note: idea, task, bug or decision", "capture jot thought inbox adr new create cmd+j"),
     (Act::NewTask, "New task", "create add todo card"),
@@ -853,6 +856,7 @@ pub const ACTS: [(Act, &str, &str); 25] = [
     (Act::EndDay, "Finish the day", "end summary dev log time spent"),
     (Act::Play, "Play or stop the music", "piece synth sequencer tune"),
     (Act::Devices, "Music devices", "midi synth keyboard audio input recorder"),
+    (Act::Mirror, "Blocks as Markdown files", "export blocks repository git agents docs markdown mirror"),
     (Act::Check, "Check the project", "loose ends broken links missing pictures health problems duplicates"),
     (Act::TagEditor, "Edit tags", "rename delete colour"),
     (Act::CollapseTree, "Collapse the project tree", "fold hierarchy"),
@@ -1502,6 +1506,8 @@ pub struct State {
     pub named: crate::mentions::Named,
     /// What is typed in quick capture.
     pub capture: crate::capture::Capture,
+    /// Blocks as Markdown files, while its dialog is open.
+    pub mirror: crate::mirror::Shown,
     /// Loose ends of the project.
     pub check: crate::check::Checking,
     /// Copies of the database and unsaved text.
@@ -1847,6 +1853,7 @@ impl State {
             safety: Default::default(),
             check: Default::default(),
             capture: Default::default(),
+            mirror: Default::default(),
             update_repo: crate::update::locate(""),
             editing: false,
             ai_job: None,
@@ -6518,6 +6525,7 @@ impl State {
             Act::Chat => self.toggle_chat(),
             Act::Capture => self.ask_capture(),
             Act::Check => self.show_check(true),
+            Act::Mirror => self.ask_mirror(),
             Act::NewTask => self.ask_new_task(None, None),
             Act::NewFile => { self.set_tab(Tab::Files); self.ask_new_file() }
             Act::NewFolder => { self.set_tab(Tab::Files); self.ask_new_dir() }

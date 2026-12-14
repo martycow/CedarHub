@@ -27,6 +27,7 @@ pub fn summary(report: &Report) -> String {
 
 fn kind(f: &Finding) -> &'static str {
     match &f.at {
+        At::Mirror => "Folder",
         At::Board { map: true, .. } => "Map",
         At::Board { .. } => "Board",
         At::Ref(Ref::File(_)) => "File",
