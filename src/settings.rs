@@ -113,7 +113,7 @@ pub struct Settings {
     /// The categories folded in the list of blocks, in lower case, joined by `|`.
     pub block_folded: String,
     /// The typeface of the window, and the one of texts in the editor: the name of a family,
-    /// empty for Inter.
+    /// empty for Cedar Pixel in the window and Inter in the editor.
     pub font_ui: String,
     pub font_text: String,
     /// The project folder generated files are saved into, with `/`; empty for the usual
@@ -293,8 +293,8 @@ impl Settings {
                     s.block_order = by.to_setting(descending);
                 }
                 "block_folded" => s.block_folded = value.chars().filter(|c| !c.is_control()).take(4000).collect(),
-                "font_ui" if crate::fonts::usable(&value) => s.font_ui = value,
-                "font_text" if crate::fonts::usable(&value) => s.font_text = value,
+                "font_ui" if crate::fonts::family(&value).is_some() => s.font_ui = value,
+                "font_text" if crate::fonts::family(&value).is_some() => s.font_text = value,
                 "midi_out" => s.midi_out = value,
                 "midi_in" => s.midi_in = value,
                 "midi_clock" => s.midi_clock = value == "on",

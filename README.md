@@ -42,6 +42,8 @@ A desktop tool for people who make video games. It keeps the project's files, de
 
 ## Screenshots
 
+Cedar Pixel is the default menu typeface. Choose Cedar Pixel, Inter, Departure Mono, Verdana or Georgia independently for the window and documents. The [icon and type specimen](docs/ui-redesign/cedar-pixel.png) shows the current art. The full-window captures below predate this update.
+
 CedarHub has seven skins; these show the default, Twilight, and five others. The project and its pixel art are a demo made by a script. Every screen: [docs/ui-redesign](docs/ui-redesign).
 
 | | |
@@ -92,4 +94,4 @@ The installed app can also check for new commits and update itself from Settings
 - [docs/PLAN.md](docs/PLAN.md): the plan by stages and the open questions.
 - [AGENTS.md](AGENTS.md): rules for AI agents that work on this repository.
 
-Built with Rust and [Rune](https://github.com/anomalyco/rune); the fonts are Departure Mono (MIT) and Inter (SIL OFL).
+Built with Rust and [Rune](https://github.com/anomalyco/rune); the fonts are Departure Mono, its Cedar Display and Cedar Pixel derivatives (MIT), and Inter (SIL OFL).

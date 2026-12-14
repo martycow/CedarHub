@@ -1,7 +1,6 @@
 //! Theme tokens: palettes, text styles and the frames with pixel-cut corners.
 //!
-//! Two typefaces share the work: Inter for what is read (labels, texts, fields, buttons) and
-//! Departure Mono, the pixel font, for titles, counters, keys, code and Markdown tables.
+//! Cedar Pixel for controls, Inter for long texts, Departure Mono for code and Cedar Display for headings.
 
 use rune::{Color, El, Family, ScrollSpec, Shape, TextStyle, col, el};
 use rune_kit::{ScrollBar, ScrollBarStyle};
@@ -15,6 +14,14 @@ pub const READ_FONTS: [&[u8]; 3] = [
     include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
 ];
 pub const READ_FAMILY: &str = "Inter";
+/// Proportional UI strikes. Their 16 and 14 pixel grids fit both 1x and 2x displays.
+pub const UI_FAMILY: &str = "Cedar Pixel";
+pub const MINI_FAMILY: &str = "Cedar Pixel Mini";
+pub const UI_FONTS: [&[u8]; 3] = [
+    include_bytes!("../../assets/fonts/CedarPixel-Regular.ttf"),
+    include_bytes!("../../assets/fonts/CedarPixel-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/CedarPixelMini-Regular.ttf"),
+];
 /// The typeface of titles: Departure Mono made heavier and set on its own widths by
 /// `scripts/make-display-font.py`.
 pub const DISPLAY_FONT: &[u8] = include_bytes!("../../assets/fonts/CedarDisplay.ttf");
@@ -198,13 +205,13 @@ pub struct Theme {
     pub paper_warn: Color,
     pub paper_good: Color,
     pub paper_violet: Color,
-    /// Inter 12.5 pt: hints and metadata.
+    /// Small pixel strike: hints and metadata.
     pub small: TextStyle,
-    /// Inter 15 pt: body and labels.
+    /// Menu strike: body and labels.
     pub body: TextStyle,
-    /// Inter 15 pt, half bold: names of things, the word on a button.
+    /// Semibold menu strike: names of things, the word on a button.
     pub strong: TextStyle,
-    /// Inter 12.5 pt, half bold and spaced out: the caption of a group, in capitals.
+    /// Spaced small strike: the caption of a group, in capitals.
     pub caption: TextStyle,
     /// The same two for texts: what is written in the editor and read in its preview. They have a
     /// typeface of their own ([`Theme::set_fonts`]).
@@ -245,6 +252,8 @@ impl Theme {
             TextStyle::new(size, 400.0).family(Family::Named(FAMILY)).lh(lh.max(size.ceil()))
         };
         let read = |size: f32, weight: f32, lh: f32| TextStyle::new(size, weight).family(Family::Named(READ_FAMILY)).lh(lh);
+        let menu = |weight| TextStyle::new(16.0, weight).family(Family::Named(UI_FAMILY)).lh(22.0);
+        let mini = TextStyle::new(14.0, 400.0).family(Family::Named(MINI_FAMILY)).lh(16.0);
         let title = |pt: f32, lh: f32| TextStyle { weight: 700.0, ..style(pt, lh) };
         let c = |i: usize| hex(p[i]);
         // Paper darker than its ink: the colours with a meaning are the bright ones there too.
@@ -287,10 +296,10 @@ impl Theme {
             paper_warn: on_paper("#FFD979", "#7A5200"),
             paper_good: on_paper("#87E6AD", "#1F6B42"),
             paper_violet: on_paper("#C0B0F8", "#5A3FA8"),
-            small: read(12.5, 400.0, 16.0),
-            body: read(15.0, 400.0, 22.0),
-            strong: read(15.0, 600.0, 22.0),
-            caption: read(12.5, 600.0, 16.0).tracking(1.2),
+            small: mini,
+            body: menu(400.0),
+            strong: menu(600.0),
+            caption: mini.tracking(1.0),
             read: read(15.0, 400.0, 22.0),
             read_strong: read(15.0, 600.0, 22.0),
             mono: style(16.5, 22.0),
@@ -302,24 +311,27 @@ impl Theme {
         }
     }
 
-    /// Sets the window in the family `ui` and the texts of the editor in `text`; an empty name
-    /// is Inter. The pixel font keeps to the sizes of its grid. Titles, code and numbers stay.
+    /// Empty choices keep the window in Cedar Pixel and text in Inter.
     pub fn set_fonts(&mut self, ui: &str, text: &str) {
         let scale = self.scale;
-        let set = |style: &mut TextStyle, name: &str, pixels: f32| {
-            if name.is_empty() {
-                return;
-            }
-            style.family = Family::Named(crate::fonts::lasting(name));
+        let set = |style: &mut TextStyle, name: &'static str, pixels: f32| {
+            style.family = Family::Named(name);
             if name == FAMILY {
                 style.size = snap_size(pixels, scale);
+            } else if name == UI_FAMILY {
+                style.size = 16.0;
             }
         };
-        for (style, pixels) in [(&mut self.small, 11.0), (&mut self.caption, 11.0), (&mut self.body, 16.5), (&mut self.strong, 16.5)] {
-            set(style, ui, pixels);
+        if let Some(ui) = crate::fonts::family(ui).filter(|&face| face != UI_FAMILY) {
+            for (style, size, pixels) in [(&mut self.small, 12.5, 11.0), (&mut self.caption, 12.5, 11.0), (&mut self.body, 15.0, 16.5), (&mut self.strong, 15.0, 16.5)] {
+                style.size = size;
+                set(style, ui, pixels);
+            }
         }
-        for style in [&mut self.read, &mut self.read_strong] {
-            set(style, text, 16.5);
+        if let Some(text) = crate::fonts::family(text) {
+            for style in [&mut self.read, &mut self.read_strong] {
+                set(style, text, 16.5);
+            }
         }
     }
 

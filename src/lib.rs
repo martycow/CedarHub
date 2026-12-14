@@ -495,13 +495,14 @@ fn sample_commits() -> Vec<gitlog::Commit> {
 
 /// The app without its state: tests give it a state with [`App::init`].
 pub fn build() -> App<State> {
-    build_in(ui::theme::READ_FAMILY)
+    build_in(ui::theme::UI_FAMILY)
 }
 
 /// The same with the typeface of what names none (tooltips).
 pub fn build_in(family: &'static str) -> App<State> {
     let spec = AppSpec::<State> {
-        fonts: &[ui::theme::FONT, ui::theme::READ_FONTS[0], ui::theme::READ_FONTS[1], ui::theme::READ_FONTS[2], ui::theme::DISPLAY_FONT],
+        fonts: &[ui::theme::FONT, ui::theme::READ_FONTS[0], ui::theme::READ_FONTS[1], ui::theme::READ_FONTS[2], ui::theme::DISPLAY_FONT,
+            ui::theme::UI_FONTS[0], ui::theme::UI_FONTS[1], ui::theme::UI_FONTS[2]],
         // A text field takes only these two: its titles are the bold face of the second one.
         families: (family, ui::theme::FAMILY),
         min_size: Some((960.0, 600.0)),
@@ -523,16 +524,15 @@ pub fn build_in(family: &'static str) -> App<State> {
             // The other sections of the settings.
             ("settings-editor", |s| { s.settings_page = app::SettingsPage::Editor; scene(s, false, false, true) }),
             // The list of typefaces, for the window and for the editor.
-            ("settings-font", |s| { scene(s, false, false, true); s.faces = Some(fonts::installed()); s.pick_font(app::FontUse::Window) }),
+            ("settings-font", |s| { scene(s, false, false, true); s.pick_font(app::FontUse::Window) }),
             ("settings-font-text", |s| {
-                s.settings.font_text = "PT Serif".into();
+                s.settings.font_text = "Georgia".into();
                 s.settings_page = app::SettingsPage::Editor;
                 scene(s, false, false, true);
-                s.faces = Some(fonts::installed());
                 s.pick_font(app::FontUse::Text);
             }),
             // The same screens in other typefaces.
-            ("fonts", |s| { (s.settings.font_ui, s.settings.font_text) = ("Avenir Next".into(), "PT Serif".into()); scene(s, false, false, false) }),
+            ("fonts", |s| { (s.settings.font_ui, s.settings.font_text) = ("Verdana".into(), "Georgia".into()); scene(s, false, false, false) }),
             ("fonts-pixel", |s| { (s.settings.font_ui, s.settings.font_text) = (ui::theme::FAMILY.into(), ui::theme::FAMILY.into()); scene(s, false, false, false) }),
             ("settings-ai", |s| { s.settings_page = app::SettingsPage::Ai; scene(s, false, false, true) }),
             ("settings-generation", |s| { s.settings_page = app::SettingsPage::Generation; scene(s, false, false, true) }),

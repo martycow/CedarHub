@@ -7503,40 +7503,33 @@ fn categories_take_an_order_and_a_look() {
 
 #[test]
 fn the_window_and_the_texts_have_fonts_of_their_own() {
-    use cedarhub::fonts::Face;
     let mut f = fixture();
-    let face = |name: &str, cyrillic| Face { name: name.to_string(), cyrillic };
-    f.rt.state.font_lister = || vec![Face { name: "Harbour Sans".to_string(), cyrillic: false }];
+    let check_choices = |f: &Fixture| {
+        for face in ["Cedar Pixel", "Inter", "Departure Mono", "Verdana", "Georgia"] {
+            assert!(f.rt.find(&format!("font-pick:{face}")).is_some(), "{face}");
+        }
+        assert!(f.rt.find("font-pick:Menlo").is_none());
+        assert!(f.rt.find("font-find").is_none());
+    };
     let kept = |f: &Fixture| {
         let s = Settings::load(&f.tmp.path().join("config/settings.toml"));
         (s.font_ui, s.font_text)
     };
     f.click("settings");
-    // The fonts of this computer are read once the list is opened.
     f.click("font:ui");
-    for _ in 0..200 {
-        if f.rt.state.faces.is_some() { break; }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        f.rt.update(|s, _| { s.poll(); });
-    }
-    assert_eq!(f.rt.state.faces, Some(vec![face("Harbour Sans", false)]));
-    f.rt.state.faces = Some(vec![face("Harbour Sans", false), face("Menlo", true)]);
-    f.rt.frame(0.0);
-    assert!(f.rt.find("font-pick:Inter").is_some() && f.rt.find("font-pick:Departure Mono").is_some() && f.rt.find("font-pick:Harbour Sans").is_some());
-    f.click("font-find");
-    f.enter("men");
-    assert!(f.rt.find("font-pick:Harbour Sans").is_none());
-    f.click("font-pick:Menlo");
-    assert_eq!(kept(&f), ("Menlo".to_string(), String::new()));
+    check_choices(&f);
+    f.click("font-pick:Verdana");
+    assert_eq!(kept(&f), ("Verdana".to_string(), String::new()));
     f.click("font:ui");
     assert!(f.rt.find("font-list").is_none());
 
     f.click("settings-page:editor");
     f.click("font:text");
+    check_choices(&f);
     f.click("font-pick:Departure Mono");
-    assert_eq!(kept(&f), ("Menlo".to_string(), "Departure Mono".to_string()));
+    assert_eq!(kept(&f), ("Verdana".to_string(), "Departure Mono".to_string()));
     f.click("font-reset:text");
-    assert_eq!(kept(&f), ("Menlo".to_string(), String::new()));
+    assert_eq!(kept(&f), ("Verdana".to_string(), String::new()));
     f.click("settings-close");
     assert!(f.rt.state.font_pick.is_none());
     assert_eq!(f.error(), None);
@@ -7859,4 +7852,18 @@ fn blocks_become_files_of_the_repository_and_an_edit_there_comes_back_through_th
     open(&mut f);
     f.click("mirror-write");
     assert!(!file.exists());
+}
+
+#[test]
+fn cedar_menu_and_editor_keep_their_own_defaults() {
+    let mut f = fixture();
+    f.click("settings");
+    f.click("font:ui");
+    assert!(f.rt.find("font-pick:Cedar Pixel").is_some());
+    f.click("font-pick:Inter");
+    assert_eq!(f.rt.state.settings.font_ui, "Inter");
+    f.click("font-reset:ui");
+    assert_eq!(f.rt.state.settings.font_ui, "");
+    assert!(f.rt.state.settings.font_text.is_empty());
+    f.click("settings-close");
 }

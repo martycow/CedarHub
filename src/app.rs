@@ -1414,13 +1414,8 @@ pub struct State {
     /// in lower case).
     pub categories: Vec<crate::store::Category>,
     pub group_menu: Option<String>,
-    /// Settings: which typeface is being picked, what narrows the list, and the installed ones
-    /// once they are read (`font_lister` finds them; tests put a stand-in there).
+    /// Which font list is open in Settings.
     pub font_pick: Option<FontUse>,
-    pub font_find: TextEdit,
-    pub faces: Option<Vec<crate::fonts::Face>>,
-    pub font_lister: fn() -> Vec<crate::fonts::Face>,
-    faces_reply: Latest<Vec<crate::fonts::Face>>,
     /// The tag editor: the tag being renamed (whether it is a file tag, its name) with the
     /// field of the new name, and the tag whose Delete was pressed once.
     pub tag_rename: Option<(bool, String)>,
@@ -1797,10 +1792,6 @@ impl State {
             categories: Vec::new(),
             group_menu: None,
             font_pick: None,
-            font_find: TextEdit::new(""),
-            faces: None,
-            font_lister: crate::fonts::installed,
-            faces_reply: Latest::default(),
             tag_rename: None,
             tag_rename_edit: TextEdit::new(""),
             tag_doomed: None,
@@ -2990,7 +2981,7 @@ impl State {
         self.persist_settings();
     }
 
-    /// The typeface picked for `what`; empty for Inter.
+    /// The typeface picked for `what`; empty for the default.
     pub fn font(&self, what: FontUse) -> &str {
         match what {
             FontUse::Window => &self.settings.font_ui,
@@ -2998,26 +2989,20 @@ impl State {
         }
     }
 
-    /// Settings: opens the list of typefaces for `what`, or closes it. The installed ones are
-    /// read the first time, off the UI thread.
     pub fn pick_font(&mut self, what: FontUse) {
         self.font_pick = if self.font_pick == Some(what) { None } else { Some(what) };
-        self.font_find = TextEdit::new("");
-        if self.font_pick.is_some() && self.faces.is_none() && !self.faces_reply.is_pending() {
-            let lister = self.font_lister;
-            self.faces_reply.request((), move |()| lister());
-        }
     }
 
-    /// Settings: takes the typeface `name` (empty for Inter) for `what`, at once.
+    /// Settings: takes the typeface `name` (empty for the default) for `what`, at once.
     pub fn set_font(&mut self, what: FontUse, name: &str, tx: &mut Tx) {
-        use crate::ui::theme::{FAMILY, READ_FAMILY};
-        let name = if name == READ_FAMILY || !crate::fonts::usable(name) { "" } else { name };
+        use crate::ui::theme::{FAMILY, READ_FAMILY, UI_FAMILY};
+        let default = match what { FontUse::Window => UI_FAMILY, FontUse::Text => READ_FAMILY };
+        let name = crate::fonts::family(name).filter(|&face| face != default).unwrap_or_default();
         match what {
             FontUse::Window => {
                 self.settings.font_ui = name.to_string();
                 // Tooltips and the like, which name no family, follow too.
-                tx.set_font_families(if name.is_empty() { READ_FAMILY } else { name }, FAMILY);
+                tx.set_font_families(if name.is_empty() { UI_FAMILY } else { name }, FAMILY);
             }
             FontUse::Text => self.settings.font_text = name.to_string(),
         }
@@ -6925,7 +6910,6 @@ impl State {
         self.unity_call_reply.set_waker(waker.clone());
         self.busy_tick.set_waker(waker.clone());
         self.update_check.set_waker(waker.clone());
-        self.faces_reply.set_waker(waker.clone());
         self.safety.set_waker(waker.clone());
         self.check.answer.set_waker(waker.clone());
         self.desk.tilt.set_waker(waker.clone());
@@ -6957,10 +6941,6 @@ impl State {
         // The pictures take turns only while the page is in sight.
         if self.game_shown() && self.game_page.as_ref().is_some_and(GamePage::turns) && !self.game_tick.is_pending() {
             self.game_tick.request((), |()| std::thread::sleep(std::time::Duration::from_secs(GamePage::TURN_SECONDS)));
-        }
-        if let Some(faces) = self.faces_reply.take() {
-            self.faces = Some(faces);
-            changed = true;
         }
         if let Some(found) = self.update_check.take() {
             self.update = match found {

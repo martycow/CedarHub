@@ -69,40 +69,41 @@ def heavier(rows):
     return [[a or b for a, b in zip(row + [False], [False] + row)] for row in rows]
 
 
-outlines, metrics = {}, {}
-for name in order:
-    rows, low = grid(name)
-    pen = TTGlyphPen(None)
-    if not rows:
-        outlines[name], metrics[name] = pen.glyph(), (4 * PIXEL, 0)
-        continue
-    rows = heavier(rows)
-    for y, row in enumerate(rows):
-        x = 0
-        while x < len(row):
-            end = x
-            while end < len(row) and row[end]:
-                end += 1
-            if end > x:
-                (a, b), (c, d) = ((x + 1) * PIXEL, (end + 1) * PIXEL), ((low + y) * PIXEL, (low + y + 1) * PIXEL)
-                pen.moveTo((a, c)); pen.lineTo((a, d)); pen.lineTo((b, d)); pen.lineTo((b, c)); pen.closePath()
-            x = end + 1
-    outlines[name] = pen.glyph()
-    metrics[name] = ((len(rows[0]) + 2) * PIXEL, PIXEL)
+if __name__ == "__main__":
+    outlines, metrics = {}, {}
+    for name in order:
+        rows, low = grid(name)
+        pen = TTGlyphPen(None)
+        if not rows:
+            outlines[name], metrics[name] = pen.glyph(), (4 * PIXEL, 0)
+            continue
+        rows = heavier(rows)
+        for y, row in enumerate(rows):
+            x = 0
+            while x < len(row):
+                end = x
+                while end < len(row) and row[end]:
+                    end += 1
+                if end > x:
+                    (a, b), (c, d) = ((x + 1) * PIXEL, (end + 1) * PIXEL), ((low + y) * PIXEL, (low + y + 1) * PIXEL)
+                    pen.moveTo((a, c)); pen.lineTo((a, d)); pen.lineTo((b, d)); pen.lineTo((b, c)); pen.closePath()
+                x = end + 1
+        outlines[name] = pen.glyph()
+        metrics[name] = ((len(rows[0]) + 2) * PIXEL, PIXEL)
 
-font = FontBuilder(source["head"].unitsPerEm, isTTF=True)
-font.setupGlyphOrder(order)
-font.setupCharacterMap(chosen)
-font.setupGlyf(outlines)
-font.setupHorizontalMetrics(metrics)
-font.setupHorizontalHeader(ascent=source["hhea"].ascent, descent=source["hhea"].descent)
-font.setupNameTable({
-    "familyName": "Departure Mono", "styleName": "Bold", "uniqueFontIdentifier": "CedarDisplay-Bold", "fullName": "Cedar Display",
-    "psName": "CedarDisplay-Bold", "version": "Version 1.0", "copyright": "Made from Departure Mono, Copyright (c) 2024 Helena Zhang & Tobias Fried",
-    "licenseDescription": source["name"].getDebugName(13) or "", "licenseInfoURL": source["name"].getDebugName(14) or "",
-})
-font.setupOS2(sTypoAscender=source["hhea"].ascent, sTypoDescender=source["hhea"].descent, usWinAscent=source["hhea"].ascent + 100, usWinDescent=-source["hhea"].descent, usWeightClass=700, fsSelection=0x20)
-font.font["head"].macStyle = 1
-font.setupPost()
-font.save(FONTS / "CedarDisplay.ttf")
-print(f"{len(order)} glyphs")
+    font = FontBuilder(source["head"].unitsPerEm, isTTF=True)
+    font.setupGlyphOrder(order)
+    font.setupCharacterMap(chosen)
+    font.setupGlyf(outlines)
+    font.setupHorizontalMetrics(metrics)
+    font.setupHorizontalHeader(ascent=source["hhea"].ascent, descent=source["hhea"].descent)
+    font.setupNameTable({
+        "familyName": "Departure Mono", "styleName": "Bold", "uniqueFontIdentifier": "CedarDisplay-Bold", "fullName": "Cedar Display",
+        "psName": "CedarDisplay-Bold", "version": "Version 1.0", "copyright": "Made from Departure Mono, Copyright (c) 2024 Helena Zhang & Tobias Fried",
+        "licenseDescription": source["name"].getDebugName(13) or "", "licenseInfoURL": source["name"].getDebugName(14) or "",
+    })
+    font.setupOS2(sTypoAscender=source["hhea"].ascent, sTypoDescender=source["hhea"].descent, usWinAscent=source["hhea"].ascent + 100, usWinDescent=-source["hhea"].descent, usWeightClass=700, fsSelection=0x20)
+    font.font["head"].macStyle = 1
+    font.setupPost()
+    font.save(FONTS / "CedarDisplay.ttf")
+    print(f"{len(order)} glyphs")
